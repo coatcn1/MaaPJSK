@@ -15,6 +15,8 @@ HIDDEN_SLIDE_FRAGMENT_GUARD = os.environ.get('MAAPJSK_HIDDEN_SLIDE_FRAGMENT_GUAR
 # 两个修复候选分别冻结，便于独立验收；默认入口和既有候选保持原合同。
 SUS_EASING_DIRECTION_GUARD = os.environ.get('MAAPJSK_SUS_EASING_DIRECTION_GUARD') == '1'
 NONJUDGEMENT_SLIDE_GUARD = os.environ.get('MAAPJSK_NONJUDGEMENT_SLIDE_GUARD') == '1'
+# 方向通道可独立构成可判滑键；候选默认关闭并按进程冻结。
+STANDALONE_FLICK_GUARD = os.environ.get('MAAPJSK_STANDALONE_FLICK_GUARD') == '1'
 
 
 @dataclass(frozen=True)
@@ -138,6 +140,13 @@ def parse_sus(text: str) -> Chart:
     flick_directions: dict[tuple[Fraction, int], int] = {}
     easing_directions: dict[tuple[Fraction, int], int] = {}
     slide_rows: dict[str, list[tuple[Fraction, int, int, int]]] = {}
+    standalone_flicks: dict[tuple[Fraction, int], tuple[int, int]] = {}
+    standalone_conflicts: set[tuple[Fraction, int]] = set()
+    decorative_nodes: set[tuple[Fraction, int]] = set()
+    if STANDALONE_FLICK_GUARD:
+        for measure, channel, body in rows:
+            if len(channel) == 3 and channel[0] == "9" and 2 <= int(channel[1], 36) <= 13:
+                decorative_nodes.update((position, int(channel[1], 36)) for position, _ in positions(measure, body))
     for measure, channel, body in rows:
         if channel == "08" or channel[0] == "9":
             continue
@@ -169,6 +178,11 @@ def parse_sus(text: str) -> Chart:
                 # 同一节点允许分别定义缓动与滑键，不能让后出现的缓动覆盖真实滑键。
                 target = flick_directions if kind in {1, 3, 4} else easing_directions
                 target[position, lane] = kind
+                if STANDALONE_FLICK_GUARD and kind in {1, 3, 4}:
+                    key = position, lane
+                    if key in standalone_flicks and standalone_flicks[key] != (kind, width):
+                        standalone_conflicts.add(key)
+                    standalone_flicks[key] = kind, width
             else:
                 if kind not in {1, 2, 3, 4, 5}:
                     raise ValueError("未知滑条节点类型")
@@ -258,6 +272,16 @@ def parse_sus(text: str) -> Chart:
         if kind == 3 and not direction:
             direction = 1
         gestures.append(Gesture((Point(seconds(position), lane, width, kind),), "trace" if kind in {5, 6} else "tap", direction, kind in {2, 6}))
+    if STANDALONE_FLICK_GUARD:
+        for (position, lane), (direction, width) in standalone_flicks.items():
+            # 原短音与长条节点已消费其方向；不能因独立补全再派发一次 DOWN。
+            if (position, lane) in shorts or (position, lane) in consumed:
+                continue
+            if ((position, lane) in standalone_conflicts or (position, lane) in decorative_nodes
+                    or (position, lane) in easing_directions):
+                # 新候选只补来源明确的独立滑键；歧义保持旧行为，不扩大整谱拒绝范围。
+                continue
+            gestures.append(Gesture((Point(seconds(position), lane, width, 3, direction),), "tap", direction))
     if not gestures or any(not math.isfinite(gesture.start) for gesture in gestures):
         raise ValueError("SUS 没有可演奏音符或开始时间无效")
     return Chart(tuple(sorted(gestures, key=lambda gesture: gesture.start)), ticks,

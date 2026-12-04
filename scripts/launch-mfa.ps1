@@ -216,14 +216,17 @@ if ($StageOnly) { return }
 if ($env:MAAPJSK_SUS_EASING_DIRECTION_GUARD -ne '0') { $env:MAAPJSK_SUS_EASING_DIRECTION_GUARD = '1' }
 if ($env:MAAPJSK_NONJUDGEMENT_SLIDE_GUARD -ne '0') { $env:MAAPJSK_NONJUDGEMENT_SLIDE_GUARD = '1' }
 if ($env:MAAPJSK_TRACE_CONTACT_CHAIN_GUARD -ne '0') { $env:MAAPJSK_TRACE_CONTACT_CHAIN_GUARD = '1' }
+if ($env:MAAPJSK_STANDALONE_FLICK_GUARD -ne '0') { $env:MAAPJSK_STANDALONE_FLICK_GUARD = '1' }
 if ($env:MAAPJSK_COOPERATIVE_TITLE_GRAYSCALE -ne '0') { $env:MAAPJSK_COOPERATIVE_TITLE_GRAYSCALE = '1' }
 if ($env:MAAPJSK_SHARED_COVER_OPENING_IDENTITY -ne '0') { $env:MAAPJSK_SHARED_COVER_OPENING_IDENTITY = '1' }
 if ($env:MAAPJSK_GOLD_TAP_PAIR_GUARD -ne '0') { $env:MAAPJSK_GOLD_TAP_PAIR_GUARD = '1' }
 if ($env:MAAPJSK_GOLD_TAP_SINGLE_FOLLOWER_GUARD -ne '0') { $env:MAAPJSK_GOLD_TAP_SINGLE_FOLLOWER_GUARD = '1' }
+if ($env:MAAPJSK_GOLD_TAP_BLUE_CONTEXT_GUARD -ne '0') { $env:MAAPJSK_GOLD_TAP_BLUE_CONTEXT_GUARD = '1' }
 $easingStatus = if ($env:MAAPJSK_SUS_EASING_DIRECTION_GUARD -eq '1') { '开启' } else { '回退' }
 $hiddenChainStatus = if ($env:MAAPJSK_NONJUDGEMENT_SLIDE_GUARD -eq '1') { '开启' } else { '回退' }
 $traceContactStatus = if ($env:MAAPJSK_TRACE_CONTACT_CHAIN_GUARD -eq '1') { '开启' } else { '回退' }
-Write-Host "本次开发版启动：SUS 缓动/滑键分离=$easingStatus；无判定隐藏链修复=$hiddenChainStatus；TRACE 接触链=$traceContactStatus。"
+$standaloneFlickStatus = if ($env:MAAPJSK_STANDALONE_FLICK_GUARD -eq '1') { '开启' } else { '回退' }
+Write-Host "本次开发版启动：SUS 缓动/滑键分离=$easingStatus；无判定隐藏链修复=$hiddenChainStatus；TRACE 接触链=$traceContactStatus；独立滑键=$standaloneFlickStatus。"
 
 $env:PATH = "$(Split-Path -Parent $Python);$env:PATH"
 $env:MAAPJSK_TEMPLATE_CONFIG = Join-Path $targetRoot 'config\maapjsk-templates.json'

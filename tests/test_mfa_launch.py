@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @unittest.skipUnless(shutil.which("powershell"), "需要 PowerShell 检查部署进程门禁")
 class MfaLaunchTests(unittest.TestCase):
     def probe_launch_environment(self, easing=None, hidden_chain=None, trace_contacts=None, *, title_gray=None,
-                                 gold_pair=None, single_follower=None):
+                                 gold_pair=None, single_follower=None, blue_context=None, standalone_flick=None):
         probe = """import json
 from types import SimpleNamespace
 from project_sekai import sus_chart, chart_player
@@ -59,14 +59,17 @@ if ($pjskLaunch[-1].Extent.Text -notmatch '^Start-Process ') { throw '未找到�
                      "MAAPJSK_ERASED_SLIDE_GUARD", "MAAPJSK_HIDDEN_SLIDE_FRAGMENT_GUARD",
                      "MAAPJSK_TRACE_CONTACT_CHAIN_GUARD", "MAAPJSK_COOPERATIVE_TITLE_GRAYSCALE",
                      "MAAPJSK_GOLD_TAP_PAIR_GUARD", "MAAPJSK_GOLD_TAP_SINGLE_FOLLOWER_GUARD",
-                     "MAAPJSK_GOLD_TAP_HEAD_GUARD", "MAAPJSK_GOLD_TAP_FOLLOWERS_GUARD"):
+                     "MAAPJSK_GOLD_TAP_HEAD_GUARD", "MAAPJSK_GOLD_TAP_FOLLOWERS_GUARD",
+                     "MAAPJSK_GOLD_TAP_BLUE_CONTEXT_GUARD", "MAAPJSK_STANDALONE_FLICK_GUARD"):
             env.pop(name, None)
         for name, value in (("MAAPJSK_SUS_EASING_DIRECTION_GUARD", easing),
                             ("MAAPJSK_NONJUDGEMENT_SLIDE_GUARD", hidden_chain),
                             ("MAAPJSK_TRACE_CONTACT_CHAIN_GUARD", trace_contacts),
                             ("MAAPJSK_COOPERATIVE_TITLE_GRAYSCALE", title_gray),
                             ("MAAPJSK_GOLD_TAP_PAIR_GUARD", gold_pair),
-                            ("MAAPJSK_GOLD_TAP_SINGLE_FOLLOWER_GUARD", single_follower)):
+                            ("MAAPJSK_GOLD_TAP_SINGLE_FOLLOWER_GUARD", single_follower),
+                            ("MAAPJSK_GOLD_TAP_BLUE_CONTEXT_GUARD", blue_context),
+                            ("MAAPJSK_STANDALONE_FLICK_GUARD", standalone_flick)):
             if value is not None:
                 env[name] = value
         result = subprocess.run(["powershell", "-NoProfile", "-Command", script], cwd=ROOT,
@@ -77,30 +80,35 @@ if ($pjskLaunch[-1].Extent.Text -notmatch '^Start-Process ') { throw '未找到�
     def test_normal_launcher_enables_both_semantic_repairs_without_parameters(self):
         self.assertEqual(self.probe_launch_environment(),
                          {"easing": True, "hidden_chain": True, "trace_contacts": True, "title_gray": True,
-                          "start_anchor_version": 30, "version": 50, "flick": 0})
+                          "start_anchor_version": 33, "version": 178, "flick": 0})
 
     def test_launcher_preserves_explicit_independent_rollbacks(self):
-        for easing, hidden_chain, version in (("0", None, 42), (None, "0", 44), ("0", "0", 36)):
+        for easing, hidden_chain, version in (("0", None, 170), (None, "0", 172), ("0", "0", 164)):
             with self.subTest(easing=easing, hidden_chain=hidden_chain):
                 self.assertEqual(self.probe_launch_environment(easing, hidden_chain),
                                  {"easing": easing != "0", "hidden_chain": hidden_chain != "0", "trace_contacts": True,
-                                  "title_gray": True, "start_anchor_version": 30,
+                                  "title_gray": True, "start_anchor_version": 33,
                                   "version": version, "flick": 2 if easing == "0" else 0})
 
     def test_trace_contacts_can_roll_back_without_disabling_sus_repairs(self):
         self.assertEqual(self.probe_launch_environment(trace_contacts="0"),
                          {"easing": True, "hidden_chain": True, "trace_contacts": False, "title_gray": True,
-                          "start_anchor_version": 30, "version": 18, "flick": 0})
+                          "start_anchor_version": 33, "version": 146, "flick": 0})
+
+    def test_standalone_flick_rolls_back_without_disabling_other_repairs(self):
+        self.assertEqual(self.probe_launch_environment(standalone_flick="0")["version"], 50)
+        self.assertEqual(self.probe_launch_environment(standalone_flick="1")["version"], 178)
 
     def test_opening_repairs_have_independent_rollbacks(self):
         grayscale_off = self.probe_launch_environment(title_gray="0")
         self.assertFalse(grayscale_off["title_gray"])
-        self.assertEqual(grayscale_off["start_anchor_version"], 30)
-        self.assertEqual(self.probe_launch_environment(single_follower="0")["start_anchor_version"], 29)
+        self.assertEqual(grayscale_off["start_anchor_version"], 33)
+        self.assertEqual(self.probe_launch_environment(blue_context="0")["start_anchor_version"], 30)
+        self.assertEqual(self.probe_launch_environment(single_follower="0")["start_anchor_version"], 32)
         pair_off = self.probe_launch_environment(gold_pair="0")
         self.assertTrue(pair_off["title_gray"])
-        self.assertEqual(pair_off["start_anchor_version"], 28)
-        self.assertEqual((grayscale_off["version"], pair_off["version"]), (50, 50))
+        self.assertEqual(pair_off["start_anchor_version"], 31)
+        self.assertEqual((grayscale_off["version"], pair_off["version"]), (178, 178))
 
     def check_guard(self, stage_only, processes):
         script = r"""[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding

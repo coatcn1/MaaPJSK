@@ -12,21 +12,27 @@ import cv2
 import numpy as np
 
 from .sus_chart import (Chart, Gesture, Point, slide_x, ERASED_SLIDE_GUARD, HIDDEN_SLIDE_FRAGMENT_GUARD,
-                        SUS_EASING_DIRECTION_GUARD, NONJUDGEMENT_SLIDE_GUARD)
+                        SUS_EASING_DIRECTION_GUARD, NONJUDGEMENT_SLIDE_GUARD, STANDALONE_FLICK_GUARD)
 from .opening_head import (trace_opening_head_guard_requested, trace_head_candidates, trace_head_geometry,
                            trace_source_proof, TracePhaseContext, trace_core_mask, trace_projection_scale)
 
-# 隐藏、缓动与接触链合同分别占用版本区间，避免混用旧校准。
+# 隐藏、缓动、接触链及独立滑键合同分别占用版本区间，避免混用旧校准。
 TRACE_CONTACT_CHAIN_GUARD = os.environ.get('MAAPJSK_TRACE_CONTACT_CHAIN_GUARD') == '1'
 TOUCH_PLAN_VERSION = ((10 if NONJUDGEMENT_SLIDE_GUARD else 8 if HIDDEN_SLIDE_FRAGMENT_GUARD
                        else 6 if ERASED_SLIDE_GUARD else 4) + (8 if SUS_EASING_DIRECTION_GUARD else 0)
-                      + (32 if TRACE_CONTACT_CHAIN_GUARD else 0))
+                      + (32 if TRACE_CONTACT_CHAIN_GUARD else 0)
+                      + (128 if STANDALONE_FLICK_GUARD else 0))
 SLIDE_NODE_TOUCH_PLAN_VERSION = TOUCH_PLAN_VERSION + 1
 GOLD_TAP_PAIR_GUARD = (os.environ.get('MAAPJSK_GOLD_TAP_PAIR_GUARD') == '1'
                       and os.environ.get('MAAPJSK_GOLD_TAP_HEAD_GUARD') != '0'
                       and os.environ.get('MAAPJSK_GOLD_TAP_FOLLOWERS_GUARD') != '0')
 GOLD_TAP_SINGLE_FOLLOWER_GUARD = GOLD_TAP_PAIR_GUARD and os.environ.get('MAAPJSK_GOLD_TAP_SINGLE_FOLLOWER_GUARD') == '1'
-START_ANCHOR_VERSION = 30 if GOLD_TAP_SINGLE_FOLLOWER_GUARD else 29 if GOLD_TAP_PAIR_GUARD else 28
+# 蓝色上下文改变可接受的首头集合，启用时隔离旧校准；两个主保护回退仍优先。
+GOLD_TAP_BLUE_CONTEXT_GUARD = (os.environ.get('MAAPJSK_GOLD_TAP_BLUE_CONTEXT_GUARD') == '1'
+                              and os.environ.get('MAAPJSK_GOLD_TAP_HEAD_GUARD') != '0'
+                              and os.environ.get('MAAPJSK_GOLD_TAP_FOLLOWERS_GUARD') != '0')
+START_ANCHOR_VERSION = ((30 if GOLD_TAP_SINGLE_FOLLOWER_GUARD else 29 if GOLD_TAP_PAIR_GUARD else 28)
+                        + (3 if GOLD_TAP_BLUE_CONTEXT_GUARD else 0))
 
 
 def _trace_flick_start(gesture: Gesture, busy_until: float, first: Gesture, continuation: bool) -> float:
@@ -1622,9 +1628,8 @@ class StartAnchor:
         self.observation = {}
         # 独立后继 TAP 保护默认开启，仅明确 0 回退；本局冻结，不读取运行中环境变化。
         self.gold_tap_followers_guard = os.environ.get("MAAPJSK_GOLD_TAP_FOLLOWERS_GUARD") != "0"
-        # 蓝 TAP 上下文候选默认关闭，只有明确 1 启用；本局冻结并服从两个既有主保护回退。
-        self.gold_tap_blue_context_guard = (self.gold_tap_head_guard and self.gold_tap_followers_guard
-                                           and os.environ.get("MAAPJSK_GOLD_TAP_BLUE_CONTEXT_GUARD") == "1")
+        # 与校准环境共用进程启动时的选择，保证实际首音行为与版本签名一致。
+        self.gold_tap_blue_context_guard = GOLD_TAP_BLUE_CONTEXT_GUARD
         if gold_tap_context_chart is not None:
             # 只对本 Anchor 的实际首手势提取一次，不能错用其他谱面的后继或在观察中读取环境。
             gold_tap_following_gestures = (gold_tap_following_context(

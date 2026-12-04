@@ -2226,6 +2226,7 @@ class SoloTests(unittest.TestCase):
                     with tempfile.TemporaryDirectory() as directory, \
                             patch.dict(os.environ, {'MAAPJSK_GOLD_TAP_BLUE_CONTEXT_GUARD': enabled,
                                                     'MAAPJSK_CHART_BOUND_HEAD_GUARD': enabled}), \
+                            patch('project_sekai.chart_player.GOLD_TAP_BLUE_CONTEXT_GUARD', enabled == '1'), \
                             patch('project_sekai.solo_live.StartAnchor', side_effect=create) as factory:
                         self.assertEqual(workflow.start(None if deferred else chart, identity, report, Path(directory),
                             on_final_identity=(lambda _: chart) if deferred else None), 123.)
