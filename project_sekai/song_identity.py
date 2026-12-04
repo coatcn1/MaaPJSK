@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from difflib import SequenceMatcher
 import os
+import json
 from pathlib import Path
 import unicodedata
 
@@ -90,8 +91,10 @@ class SongMatcher:
     def __init__(self, repository: ChartRepository, ocr: LineOcr) -> None:
         self.repository = repository
         self.ocr = ocr
+        self.shared_cover_opening_identity = os.environ.get("MAAPJSK_SHARED_COVER_OPENING_IDENTITY") == "1"
         self.cooperative_title_grayscale = os.environ.get("MAAPJSK_COOPERATIVE_TITLE_GRAYSCALE") == "1"
         self.ids, features = [], []
+        self._shared_cover_verified = set()
         for song_id, song in repository.songs.items():
             jacket = song.get("jacket")
             if not jacket:
@@ -102,6 +105,7 @@ class SongMatcher:
                 continue
             image = cv2.imdecode(np.frombuffer(body, dtype=np.uint8), cv2.IMREAD_COLOR)
             if image is not None:
+                self._shared_cover_verified.add((song_id, jacket["path"], jacket["sha256"]))
                 self.ids.append(song_id)
                 features.append(thumbnail(image))
         self.features = np.stack(features) if features else np.empty((0, 2304))
@@ -188,8 +192,113 @@ class SongMatcher:
                 "confidence": reading.confidence, "best_song_id": title_id, "score": score, "margin": margin,
                 "song_id": title_id if matched else None}
 
+    def _shared_cover_identity(self, jacket, title, read_actual_difficulty, *, allow_group_title=False, read_group_title=None):
+        # 同名同图不能靠下载范围消歧；完整候选从已校验主数据取得。
+        if title.confidence < .85:
+            return None
+        try:
+            master = getattr(self, "_identity_master", None)
+            if master is None:
+                self._identity_master = {}
+                master = {}
+                for name in ("musics", "musicDifficulties"):
+                    entry = self.repository.manifest["master"][name]
+                    body = _safe_local_path(self.repository.root, entry["path"]).read_bytes()
+                    if _sha256(body) != entry["sha256"]:
+                        return None
+                    data = json.loads(body.decode("utf-8-sig"))
+                    if not isinstance(data, list) or not all(isinstance(item, dict) for item in data):
+                        return None
+                    master[name] = data
+                groups, difficulties = {}, {}
+                for item in master["musics"]:
+                    groups.setdefault(normalize_title(item["title"]), []).append(item["id"])
+                for row in master["musicDifficulties"]:
+                    difficulties.setdefault(row["musicId"], []).append(row["musicDifficulty"])
+                master = {"groups": groups, "difficulties": difficulties}
+                self._identity_master = master
+            if not master:
+                return None
+            group_title = normalize_title(title.text)
+            if allow_group_title and group_title not in master["groups"]:
+                # 普通曲目不追加全库排序与复读；提名必须先指向真实多条目的标题组。
+                proposed_id = self.last_evidence["title"].get("best_song_id")
+                proposed_song = self.repository.songs.get(proposed_id, {})
+                proposed_group = normalize_title(proposed_song.get("title", ""))
+                if len(master["groups"].get(proposed_group, [])) < 2:
+                    return None
+                # 标题组独立于封面和请求难度排名；同名条目不能互相占用次选差值。
+                ranked_groups = sorted(((title_score(title.text, name), name) for name in master["groups"]), reverse=True)
+                score, group_title = ranked_groups[0] if ranked_groups else (0.0, "")
+                margin = score - (ranked_groups[1][0] if len(ranked_groups) > 1 else 0.0)
+                if title.confidence < .9 or score < .85 or margin < .08:
+                    return None
+                self.last_evidence["shared_title_group"] = {"title": group_title, "text": title.text,
+                    "confidence": title.confidence, "score": score, "margin": margin}
+            candidates = master["groups"].get(group_title, [])
+            if len(candidates) < 2 or len(set(candidates)) != len(candidates):
+                return None
+            self.last_evidence["shared_cover_candidates"] = candidates
+            declared = [self.repository.songs[song_id]["jacket"]["sha256"] for song_id in candidates]
+            if len(set(declared)) != 1:
+                self.last_evidence.pop("shared_cover_candidates", None)
+                return None
+            if allow_group_title:
+                # 同图必须只属于这个完整同名组，组外共享图不允许靠近似文字消歧。
+                digest_groups = {normalize_title(song["title"]) for song in self.repository.songs.values()
+                                 if (song.get("jacket") or {}).get("sha256") == declared[0]}
+                if digest_groups != {group_title}:
+                    return None
+            if allow_group_title and normalize_title(title.text) != group_title:
+                # 近似组名仅提名；整框归一灰度必须独立读回精确标题，才允许进入派发身份。
+                alternate = read_group_title() if read_group_title is not None else Reading("", 0.0)
+                self.last_evidence["shared_title_retry"] = {"text": alternate.text, "confidence": alternate.confidence,
+                                                           "expected": group_title}
+                if alternate.confidence < .9 or normalize_title(alternate.text) != group_title:
+                    return None
+            digest = None
+            observed = cv2.AKAZE_create().detectAndCompute(cv2.cvtColor(jacket, cv2.COLOR_BGR2GRAY), None)
+            checks = []
+            for song_id in candidates:
+                song = self.repository.songs[song_id]
+                if normalize_title(song["title"]) != group_title:
+                    return None
+                entry = song["jacket"]
+                verified = getattr(self, "_shared_cover_verified", None)
+                if verified is None:
+                    verified = self._shared_cover_verified = set()
+                key = (song_id, entry["path"], entry["sha256"])
+                if key not in verified:
+                    body = _safe_local_path(self.repository.root, entry["path"]).read_bytes()
+                    if _sha256(body) != entry["sha256"]:
+                        return None
+                    verified.add(key)
+                digest = entry["sha256"]
+                check = (dict(checks[0], song_id=song_id) if checks
+                         else self.registered_cover(song_id, observed))
+                checks.append(check)
+                if not check["confirmed"]:
+                    return None
+            available = {}
+            for song_id in candidates:
+                names = master["difficulties"].get(song_id, [])
+                if (not names or len(set(names)) != len(names)
+                        or any(name not in {"easy", "normal", "hard", "expert", "master", "append"} for name in names)):
+                    return None
+                available[song_id] = names
+            difficulty = read_actual_difficulty()
+            eligible = [song_id for song_id, names in available.items() if difficulty in names]
+            self.last_evidence["shared_cover"] = {"candidates": candidates, "sha256": digest,
+                "feature_checks": checks, "master_difficulties": available, "actual_difficulty": difficulty,
+                "eligible": eligible}
+            return eligible[0] if len(eligible) == 1 else None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
     def identify(self, jacket: np.ndarray, title: Reading, phase: str, *,
-                 read_grayscale_title: Callable[[], Reading] | None = None) -> tuple[int, float, float, float]:
+                 read_grayscale_title: Callable[[], Reading] | None = None,
+                 read_actual_difficulty: Callable[[], str | None] | None = None,
+                 read_group_title: Callable[[], Reading] | None = None) -> tuple[int, float, float, float]:
         cover = {"status": "unavailable", "song_id": None}
         scores = self.features @ thumbnail(jacket) if len(self.ids) else np.empty(0)
         ranked = np.argsort(scores)[::-1]
@@ -220,15 +329,37 @@ class SongMatcher:
                 self.last_evidence["initial_title"] = title_evidence
                 self.last_evidence["title"] = title_evidence = alternate
         title_id = title_evidence["song_id"]
+        if (getattr(self, "shared_cover_opening_identity", False)
+                and phase in {"final", "cooperative_final", "one_shot_final"} and title_id is not None):
+            verified_ids = [check["song_id"] for check in cover.get("feature_checks", []) if check["confirmed"]]
+            verified_titles = {normalize_title(self.repository.songs[item]["title"]) for item in verified_ids}
+            verified_digests = {(self.repository.songs[item].get("jacket") or {}).get("sha256") for item in verified_ids}
+            # 多条目共享整图证据也构成明确组身份，不能让组外唯一标题绕过冲突保护。
+            if (len(verified_ids) >= 2 and len(verified_titles) == 1 and len(verified_digests) == 1
+                    and None not in verified_digests
+                    and normalize_title(self.repository.songs[title_id]["title"]) not in verified_titles):
+                raise ValueError("封面与标题组身份冲突")
         if cover_id is not None and title_id is not None and cover_id != title_id:
             raise ValueError(f"封面与标题身份冲突：封面={cover_id}，标题={title_id}")
         song_id = cover_id if cover_id is not None else title_id
+        if read_actual_difficulty is not None:
+            shared_id = self._shared_cover_identity(jacket, title, read_actual_difficulty,
+                allow_group_title=(phase in {"final", "cooperative_final", "one_shot_final"}
+                                   and getattr(self, "shared_cover_opening_identity", False)),
+                read_group_title=read_group_title)
+            if "shared_cover_candidates" in self.last_evidence:
+                if cover_id is not None and cover_id not in self.last_evidence["shared_cover_candidates"]:
+                    raise ValueError("封面与同名标题候选身份冲突")
+                if title_id is not None and title_id not in self.last_evidence["shared_cover_candidates"]:
+                    raise ValueError("标题与同名封面候选身份冲突")
+                song_id = shared_id
         if song_id is None:
             raise ValueError(f"歌曲封面与标题均未确认：封面={cover.get('score', 0):.3f}，"
                              f"标题={title.text!r}，相似度={title_evidence['score']:.3f}，置信度={title.confidence:.3f}")
         self.last_evidence["resolved_song_id"] = song_id
         self.last_evidence["identified_by"] = ("cover_and_title" if cover_id is not None and title_id is not None
-                                               else "cover" if cover_id is not None else "title")
+                                               else "cover" if cover_id is not None else
+                                               "shared_cover_difficulty" if "shared_cover" in self.last_evidence else "title")
         chosen = self.ids.index(song_id) if song_id in self.ids else None
         best = float(scores[chosen]) if chosen is not None else 0.0
         other_scores = np.delete(scores, chosen) if chosen is not None else scores
@@ -299,8 +430,41 @@ class SongMatcher:
                  self.read_result_title(frame, title_box) if phase == "cooperative_result" else
                  self.read_preparation_title(frame, title_box))
         title_options = {}
+        actual_badge = []
         if phase == "cooperative_final" and getattr(self, "cooperative_title_grayscale", False):
             title_options["read_grayscale_title"] = lambda: self.read_opening_text(frame, title_box, preserve_grayscale=True)
+        shared_opening = (phase in {"final", "cooperative_final", "one_shot_final"}
+                          and getattr(self, "shared_cover_opening_identity", False))
+        if shared_opening:
+            def group_title():
+                x1, y1, x2, y2 = title_box
+                gray = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+                gray = cv2.normalize(gray, None, 0, 255, cv2.NORM_MINMAX)
+                image = cv2.cvtColor(255 - gray, cv2.COLOR_GRAY2BGR)
+                return self.ocr.read(image, (0, 0, image.shape[1], image.shape[0]))
+            title_options["read_group_title"] = group_title
+        if (shared_opening or (phase in {"cooperative_prepare", "cooperative_final", "cooperative_result"}
+                              and getattr(self, "cooperative_title_grayscale", False))):
+            def actual_difficulty():
+                if phase == "cooperative_prepare":
+                    selected = [name for name in COOPERATIVE_DIFFICULTIES if cooperative_difficulty_selected(frame, name)]
+                    return difficulty if selected == [difficulty] else None
+                badge = (self.read_opening_text(frame, difficulty_box, badge=True) if phase in {"final", "cooperative_final", "one_shot_final"}
+                         else self.ocr.read(frame, difficulty_box))
+                if shared_opening and (badge.confidence < .7 or normalize_title(badge.text) not in
+                                       {"easy", "normal", "hard", "expert", "master", "append"}):
+                    # 二值字形丢笔时仅复读同帧灰度；已明确的其他难度不能被请求值覆盖。
+                    initial_badge = badge
+                    alternate = self.read_opening_text(frame, difficulty_box, badge=True, preserve_grayscale=True)
+                    self.last_evidence["shared_cover_badge_retry"] = {
+                        "initial": {"text": initial_badge.text, "confidence": initial_badge.confidence},
+                        "grayscale": {"text": alternate.text, "confidence": alternate.confidence}}
+                    if alternate.confidence >= .7 and normalize_title(alternate.text) in {
+                            "easy", "normal", "hard", "expert", "master", "append"}:
+                        badge = alternate
+                actual_badge.append(badge)
+                return difficulty if badge.confidence >= .7 and normalize_title(badge.text) == difficulty else None
+            title_options["read_actual_difficulty"] = actual_difficulty
         song_id, best, second, similarity = self.identify(jacket, title, phase, **title_options)
         title = self.last_evidence["title"]
         song = self.repository.songs[song_id]
@@ -310,7 +474,7 @@ class SongMatcher:
             # 一键任务仅确认最终封面与标题；用户负责使任务难度和已手动选择的游戏难度一致。
             self.last_evidence["difficulty"] = {"requested": difficulty, "source": "task_setting", "confirmed": None}
         elif phase not in {"song_select", "cooperative_select", "cooperative_prepare"}:
-            badge = (self.read_opening_text(frame, difficulty_box, badge=True) if phase in {"final", "cooperative_final"}
+            badge = actual_badge[0] if actual_badge else (self.read_opening_text(frame, difficulty_box, badge=True) if phase in {"final", "cooperative_final"}
                      else self.ocr.read(frame, difficulty_box))
             confirmed = badge.confidence >= .7 and normalize_title(badge.text) == difficulty
             self.last_evidence["difficulty"] = {"requested": difficulty, "text": badge.text,

@@ -2,6 +2,8 @@
 
 MFA 任务列表中选择 **🎼 单人谱面演出**。该任务默认关闭，使用 MFA 已连接的 MuMu 控制器，按照本地 SUS 的时刻执行多点触控。每局体力消耗由用户设置，关闭游戏 AUTO、采用轻量背景；原有「自动演出」仍使用游戏内 AUTO LIVE。
 
+单人最终开场的同名同封面歧义按[共同开场身份合同](one-shot-chart-live.md#共同开场身份合同)确认；选曲、准备页、本地谱面校验及首音门槛保持原规则。
+
 ## 任务选项
 
 **演奏设置 → 中途失败重试次数** 默认为 0，允许 0–99。该预算属于整次普通单人任务，成功一局或建立新报告都不重置；例如设为 1，第一次真实死亡可多尝试一次，第二次死亡累计失败为 2 并停止，不会开始第三次尝试。失败不扣剩余演出目标，完整成绩数与已演出目标继续分开。
@@ -52,8 +54,8 @@ SUS 解析覆盖 BPM 与拍号变化、WAVEOFFSET、普通／金色音符、trac
 
 触控计划版本 4 区分长条判定点与路径节点：有短音符附着、没有方向的可见点沿实际曲线取位置，不使用其占位坐标切断曲线；带缓动方向或没有短音符的节点继续定义路径。这与 [SUS 渲染器的节点处理](https://github.com/Team-Haruki/pjsekai-scores-rs/blob/main/src/notes/slide.rs) 及本机失败帧对应，改变触控计划后原自动校准配置失效，用户手动偏移保留。
 
-离线滑条采样候选提供 `compile_touches(chart, sample_slide_nodes=True)`：保留版本 4 的原网格，额外在真实内部路径节点取 `slide_x` 坐标，跳过 Bezier 控制点与占位判定点，并对 1 ns 内重复时间去重。
-候选标识为 `SLIDE_NODE_TOUCH_PLAN_VERSION = 5`；正常 `TOUCH_PLAN_VERSION` 仍为 4，MFA、设备入口、运行设置与校准环境均未接入此候选，默认输入保持原样。
+离线滑条采样候选提供 `compile_touches(chart, sample_slide_nodes=True)`：沿用常规触控计划的网格，额外在真实内部路径节点取 `slide_x` 坐标，跳过 Bezier 控制点与占位判定点，并对 1 ns 内重复时间去重。
+候选标识 `SLIDE_NODE_TOUCH_PLAN_VERSION` 为当前常规 `TOUCH_PLAN_VERSION` 加 1：直接裸导入且未设置候选环境变量时为 4／5，当前开发启动器常规版本为 178，离线使用相同环境并开启额外节点采样时为 179。额外节点采样仍仅供离线使用，MFA、设备入口、运行设置与校准环境均未接入此开关。
 运行 `python scripts/replay_slide_sampling.py <谱面.sus> --baseline-touch-plan <touch-plan.jsonl> --output <对比.json>` 可离线核对原计划、新增 MOVE 和版本；不连接设备。
 该候选只证明急转弯节点能及时采样，MISS 是否改善仍须独立实机验收。
 

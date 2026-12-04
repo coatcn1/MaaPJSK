@@ -162,6 +162,7 @@ internal static partial class Program
 
     public static int Main(string[] args)
     {
+        if (args.Length == 1 && args[0] == "--screenshot-preflight") return ScreenshotPreflightProbe();
         if (args.Length == 1 && args[0] == "--first-sync-state")
             return MaaPjskFirstLiveSync.NeedsSync(["SoloChartLive"]) ? 0 : 1;
         if (args.Length == 3 && args[0] == "--logging-probe") return LoggingProbe(args[1], Path.GetFullPath(args[2]));
