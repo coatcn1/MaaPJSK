@@ -200,3 +200,36 @@ class SavedSharedCoverRegressionTests(unittest.TestCase):
             matcher.match(read_image(frames / 'identity-unconfirmed.png'), 'expert', 'cooperative_final')
         with self.assertRaises(ValueError):
             matcher.match(read_image(frames / 'preplay-life-07.png'), 'master', 'cooperative_final')
+
+
+class CooperativeRetryMessageTests(unittest.TestCase):
+    def test_zero_input_death_does_not_announce_or_reserve_retry(self):
+        from project_sekai.cooperative_live import CooperativeLive
+        workflow = CooperativeLive.__new__(CooperativeLive)
+        workflow.check_runtime_stop = Mock()
+        workflow.record_retry_death = Mock()
+        workflow.failure_retry_budget = Mock()
+        workflow.safe_log = Mock()
+        workflow.pending_native_player = None
+        report = {'death_confirmed': True, 'failure_retry': {'limit': 5, 'retries_used': 0},
+                  'background_exit': {'confirmed': True, 'touch_cleanup': 'no_gameplay_started'}}
+        self.assertFalse(workflow.retry_dead_performance(report, Path('.')))
+        workflow.failure_retry_budget.reserve_retry.assert_not_called()
+        workflow.safe_log.assert_not_called()
+
+    def test_retry_notice_follows_reservation_and_persistence(self):
+        from project_sekai.cooperative_live import CooperativeLive
+        workflow = CooperativeLive.__new__(CooperativeLive)
+        workflow.check_runtime_stop = Mock()
+        workflow.record_retry_death = Mock()
+        workflow._failure_retry_event_id = 'event'
+        workflow.pending_native_player = None
+        order = []
+        workflow.failure_retry_budget = Mock()
+        workflow.failure_retry_budget.reserve_retry.side_effect = lambda _: order.append('reserve') or True
+        workflow.persist_runtime_report = Mock(side_effect=lambda *_: order.append('persist'))
+        workflow.safe_log = Mock(side_effect=lambda _: order.append('notice'))
+        workflow.restart_after_death = Mock(side_effect=RuntimeError('stop after notice'))
+        with patch('project_sekai.cooperative_live.release_finished', return_value=True), self.assertRaises(RuntimeError):
+            workflow.retry_dead_performance({'background_exit': {'confirmed': True}}, Path('.'))
+        self.assertEqual(order[:3], ['reserve', 'persist', 'notice'])

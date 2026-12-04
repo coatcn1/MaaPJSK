@@ -70,6 +70,10 @@ class RuntimeRecoveryExhausted(RuntimeError):
     """普通恢复已耗尽安全预算；终态不得被外层重试或报告写入重新吞回等待。"""
 
 
+class CooperativeEntryRestricted(RuntimeRecoveryExhausted):
+    """游戏明确临时限制多人功能；终止批次，不进入恢复或重匹配。"""
+
+
 class EntryRecoveryExhausted(RuntimeRecoveryExhausted):
     """从未请求入房且无谱面输入的入口恢复耗尽，不能再次转入普通无限等待。"""
 
@@ -438,6 +442,10 @@ class CooperativeLive(SoloLive):
 
     def tap_page(self, page, x, y, reason):
         frame = self.screenshot()
+        report = getattr(self, "current_report", None)
+        if page in {"home", "live_menu"} and self.handle_entry_restriction(
+                frame, report if report is not None else {}, getattr(self, "current_directory", None)):
+            return frame
         self.guard_room(frame)
         if self.score(frame, page) < self.navigator.threshold:
             raise RuntimeError(f"{reason}前页面已改变，拒绝使用过期页面点击")
@@ -459,6 +467,12 @@ class CooperativeLive(SoloLive):
         while True:
             self.check_runtime_stop()
             frame = self.screenshot()
+            report = getattr(self, "current_report", None)
+            if self.handle_entry_restriction(
+                    frame, report if report is not None else {}, getattr(self, "current_directory", None)):
+                if time.monotonic() >= self.entry_deadline:
+                    raise TimeoutError("协力入口未在 60 秒内确认，保留本局等待安全恢复")
+                continue
             if (getattr(self, "entry_notice_guard", False)
                     and self.handle_entry_notice(frame, self.current_report or {}, self.current_directory)):
                 continue
@@ -485,6 +499,46 @@ class CooperativeLive(SoloLive):
             if time.monotonic() >= self.entry_deadline:
                 raise TimeoutError("协力入口未在 60 秒内确认，保留本局等待安全恢复")
             self.pause(.25)
+
+    def entry_restriction_visible(self, frame):
+        if (frame.shape[:2] != (720, 1280) or blank_transition(frame)
+                or not self.recovery_hud_absent(frame)
+                or any(self.score(frame, page) >= self.navigator.threshold for page in
+                       ("home", "live_menu", "cooperative_room", "cooperative_matching", "cooperative_select",
+                        "cooperative_shuffle", "cooperative_ready", "cooperative_cancel"))):
+            return False
+        labels = (((380, 303, 890, 332), "他のお客様に迷惑がかかる行為が検出されたため、"),
+                  ((330, 330, 940, 358), "複数プレイヤーによるライブ機能を一時制限させて頂きます。"),
+                  ((460, 373, 650, 408), "機能制限解除まで"))
+        # 半透明提示遮住菜单模板；只接受原位置三处完整正文，不根据倒计时推断解禁。
+        for box, expected in labels:
+            reading = self.ocr.read(frame, box)
+            if reading.confidence < .95 or re.sub(r"\s+", "", reading.text) != expected:
+                return False
+        return True
+
+    def handle_entry_restriction(self, frame, report, directory):
+        if (not getattr(self, "entry_notice_guard", False) or not hasattr(self, "ocr")
+                or not self.entry_notice_scope(report)
+                or not self.entry_restriction_visible(frame)):
+            return False
+        self.check_runtime_stop()
+        self.pause(.25)
+        fresh = self.screenshot()
+        self.check_runtime_stop()
+        if (not self.entry_notice_scope(report)
+                or not self.entry_restriction_visible(fresh)):
+            # 首帧出现浮层就禁止本轮点击；消失后只能由下一轮新帧重新决定。
+            return True
+        message = "游戏已临时限制多人 Live 功能，当前协力批次已停止；请在游戏内确认限制状态后重新启动任务"
+        report["entry_restriction"] = {"confirmed": True, "frames": 2, "automatic_retry": False,
+                                       "unlock_time_inferred": False, "message": message}
+        if enabled():
+            try:
+                write_image(directory / "entry-restriction.png", fresh)
+            except OSError as error:
+                report["entry_restriction"]["evidence_error"] = str(error)
+        raise CooperativeEntryRestricted(message)
 
     def entry_notice_scope(self, report):
         playback = report.get("playback")
@@ -924,6 +978,10 @@ class CooperativeLive(SoloLive):
                 self.pause(1.)
                 continue
             # 截止这轮的新帧可能已进入房内或演奏；先撤销入口权限，再决定能否有限终止。
+            if self.handle_entry_restriction(frame, report, directory):
+                self.check_entry_recovery_deadline(report, error)
+                self.check_runtime_recovery_deadline(report, error)
+                continue
             self.observe_entry_scope(frame, report)
             self.check_entry_recovery_deadline(report, error)
             if self.handle_entry_notice(frame, report, directory):
@@ -1279,6 +1337,7 @@ class CooperativeLive(SoloLive):
             return False
         report['failure_retry'] = budget.snapshot()
         self.persist_runtime_report(report, directory)
+        self.safe_log('协力本局失败，已返回模拟器主页；准备按剩余重试次数重启并继续')
         try:
             self.check_runtime_stop()
             self.restart_after_death(report, directory)
@@ -1311,7 +1370,7 @@ class CooperativeLive(SoloLive):
             report["recovery_observation"]["samples"] = [sample for sample, _ in frames]
 
     def persist_runtime_report(self, report, directory):
-        if report.get("runtime_recovery_error") or report.get("entry_recovery_error"):
+        if report.get("entry_restriction") or report.get("runtime_recovery_error") or report.get("entry_recovery_error"):
             self.persist_recovery_terminal_report(report, directory)
             return
         if not enabled():
@@ -1356,7 +1415,7 @@ class CooperativeLive(SoloLive):
 
     def persist_recovery_terminal_report(self, report, directory):
         # 此处没有完成输入或计数可保护；终态写入失败只能明确告知，不能再次永久等待。
-        report.update(completed=False, task_state=("entry_recovery_exhausted" if report.get("entry_recovery_error")
+        report.update(completed=False, task_state=("entry_restricted" if report.get("entry_restriction") else "entry_recovery_exhausted" if report.get("entry_recovery_error")
                                                    else "runtime_recovery_exhausted"), persistence_confirmed=False)
         if not enabled():
             report["diagnostics_disabled"] = True
@@ -1755,13 +1814,10 @@ class CooperativeLive(SoloLive):
         return life_visible
 
     def background_game(self, report, directory, reason):
-        budget = getattr(self, 'failure_retry_budget', None)
         def log_exit(message):
-            if reason == 'life_zero' and budget is not None and budget.retries_used < budget.limit:
-                self.safe_log('协力本局失败，已返回模拟器主页；准备按剩余重试次数重启并继续')
-            else:
-                self.safe_log(message)
-        return exit_to_emulator_home(self.device, report, directory, reason, log_exit, stop_requested=self.stop_requested)
+            self.safe_log("已返回模拟器主页，游戏已在后台" if reason == "life_zero" else message)
+        return exit_to_emulator_home(self.device, report, directory, reason, log_exit,
+                                     stop_requested=self.stop_requested)
 
     def read_result(self, frame):
         if self.score(frame, "cooperative_personal_result") < self.navigator.threshold:
@@ -2213,9 +2269,12 @@ class CooperativeLive(SoloLive):
                     raise runtime_error
                 try:
                     self.recover_runtime_failure(report, directory, runtime_error)
-                except LifeDepleted:
+                except LifeDepleted as death_error:
                     if self.retry_dead_performance(report, directory):
                         continue
+                    if (report.get("background_exit", {}).get("touch_cleanup") == "no_gameplay_started"
+                            and not report.get("playback")):
+                        raise LifeDepleted(f"{runtime_error}；本局未派发谱面动作，恢复等待中确认死亡，已返回模拟器主页") from death_error
                     raise
                 if not report.get("performance_completed"):
                     continue
