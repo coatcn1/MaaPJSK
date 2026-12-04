@@ -36,6 +36,7 @@ foreach ($name in @('ChartCatalogSettingsUserControl.axaml', 'ChartCatalogSettin
     Copy-Item -LiteralPath (Join-Path $projectRoot "mfa-chart-ui\$name") -Destination $viewTarget -Force
 }
 Copy-Item -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\MaaPjskTaskStatus.cs') -Destination (Join-Path $sourceRoot 'MFAAvalonia\Extensions\MaaFW') -Force
+Copy-Item -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\MaaPjskScreenshotPreflight.cs') -Destination (Join-Path $sourceRoot 'MFAAvalonia\Extensions\MaaFW') -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\SystemSleepHelper.cs') -Destination (Join-Path $sourceRoot 'MFAAvalonia\Helper') -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\MaaPjskReleaseUpdate.cs') -Destination (Join-Path $sourceRoot 'MFAAvalonia\Helper') -Force
 
@@ -67,6 +68,68 @@ var jobStatus = job.Wait();
 [IO.File]::WriteAllText($processorPath, [regex]::Replace($processor, $statusPattern, $statusCheck), [Text.UTF8Encoding]::new($false))
 
 $processor = [IO.File]::ReadAllText($processorPath)
+$screenshotPattern = '(?s)    public async Task MeasureScreencapPerformanceAsync\(CancellationToken token\).*?(?=    async private Task HandleDeviceConnectionAsync)'
+if ([regex]::Matches($processor, $screenshotPattern).Count -ne 1) { throw '上游截图预检入口不匹配' }
+$screenshotPreflight = @'
+    public async Task MeasureScreencapPerformanceAsync(CancellationToken token)
+    {
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            var controller = MaaTasker?.Controller
+                ?? throw new InvalidOperationException("任务开始前截图预检失败：主任务控制器不存在。");
+            var preflightElapsed = Stopwatch.StartNew();
+            long validCaptureElapsed = 0;
+            for (var sample = 0; sample < 2; sample++)
+            {
+                validCaptureElapsed += await MaaPjskScreenshotPreflight.CaptureAsync(() =>
+                {
+                    var job = controller.Screencap();
+                    return () => job.Status;
+                }, () =>
+                {
+                    using var image = new MaaImageBuffer();
+                    return controller.GetCachedImage(image) && !image.IsEmpty && !image.IsInvalid
+                        && image.Width > 0 && image.Height > 0 && image.Channels > 0;
+                }, token, TimeSpan.FromSeconds(20) - preflightElapsed.Elapsed);
+            }
+            token.ThrowIfCancellationRequested();
+            AddLog($"已取得两帧有效截图（共 {preflightElapsed.ElapsedMilliseconds} ms）。", (IBrush?)null);
+            // 仅成功作业的提交至终态耗时参与性能提醒，排除恢复等待与图像读取。
+            var average = validCaptureElapsed / 2;
+            var warning = MaaPjskScreenshotPreflight.PerformanceWarning(average);
+            if (warning > 0)
+                AddLogByKey(warning == 2 ? LangKeys.ScreencapErrorTip : LangKeys.ScreencapWarningTip,
+                    BrushHelper.ConvertToBrush("DarkGoldenrod"), false, false,
+                    average.ToString(), ScreenshotType());
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception error)
+        {
+            token.ThrowIfCancellationRequested();
+            // 此处必须重新抛出，不能被通用任务包装吞掉后继续提交演出。
+            DispatcherHelper.PostOnMainThread(() =>
+            {
+                AddLog(error.Message, BrushHelper.ConvertToBrush("DarkGoldenrod"));
+                ToastHelper.Error("截图预检失败", error.Message);
+            });
+            throw;
+        }
+    }
+
+'@
+$processor = [regex]::Replace($processor, $screenshotPattern, $screenshotPreflight)
+$connectionEntry = 'InitializeConnectionTasksAsync(token);'
+if ($processor.Split(@($connectionEntry), [StringSplitOptions]::None).Count -ne 2) { throw '上游连接任务入队入口不匹配' }
+# 空队列保留原有启动脚本和连接，仅跳过无业务任务时的截图预检。
+$processor = $processor.Replace($connectionEntry, 'InitializeConnectionTasksAsync(token, taskAndParams.Count > 0);')
+$connectionSignature = 'private void InitializeConnectionTasksAsync(CancellationToken token)'
+if ($processor.Split(@($connectionSignature), [StringSplitOptions]::None).Count -ne 2) { throw '上游连接任务方法入口不匹配' }
+$processor = $processor.Replace($connectionSignature, 'private void InitializeConnectionTasksAsync(CancellationToken token, bool validateScreenshot)')
+$benchmarkEntry = 'TaskQueue.Enqueue(CreateMFATask(LangKeys.PerformanceBenchmark.ToLocalization(), async () =>'
+if ($processor.Split(@($benchmarkEntry), [StringSplitOptions]::None).Count -ne 2) { throw '上游截图预检任务入队入口不匹配' }
+$processor = $processor.Replace($benchmarkEntry, 'if (validateScreenshot) ' + $benchmarkEntry)
+[IO.File]::WriteAllText($processorPath, $processor, [Text.UTF8Encoding]::new($false))
 $executionPattern = 'async private Task ExecuteTasks\(CancellationToken token\)\s*\{'
 if ([regex]::Matches($processor, $executionPattern).Count -ne 1) { throw '上游实际任务执行入口不匹配' }
 $executionScope = @'
