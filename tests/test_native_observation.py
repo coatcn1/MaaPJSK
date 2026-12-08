@@ -11,7 +11,6 @@ from project_sekai.native_observation import NativeObservation
 from project_sekai.solo_live import SoloLive
 from project_sekai.cooperative_live import CooperativeLive
 from project_sekai.one_shot_live import OneShotLive
-from project_sekai.game_timing import GameTimingGuard
 from tests.test_native_playback import Clock
 
 
@@ -93,17 +92,12 @@ class ObservationTests(unittest.TestCase):
         workflow.life_guard = LifeGuard()
         workflow.life_guard.zero_streak = 1
         workflow.life_guard.abnormal_page, workflow.life_guard.abnormal_frames = "home", 1
-        workflow.game_timing_guard = GameTimingGuard()
-        feedback = workflow.game_timing_guard
-        feedback.correction_ms = 5
-        feedback.direction, feedback.streak, feedback.evidence = "fast", 2, [{}, {}]
+        workflow.tap_feedback_player = Mock()
         workflow.invalidate_play_observation("stale", 1.)
         self.assertEqual(workflow.life_guard.zero_streak, 0)
         self.assertEqual(workflow.life_guard.abnormal_frames, 0)
         self.assertIsNone(workflow.life_guard.abnormal_page)
-        self.assertEqual(feedback.evidence, [])
-        self.assertEqual(feedback.streak, 0)
-        self.assertEqual(feedback.correction_ms, 5)
+        workflow.tap_feedback_player.invalidate_tap_feedback.assert_called_once()
 
     def test_permanent_pending_is_bounded_and_close_never_waits_or_requests(self):
         clock = Clock(); observer, jobs = self.make_observer(clock, delay=100)

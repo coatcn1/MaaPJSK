@@ -128,6 +128,46 @@ class SoloCaptureRegressionTests(unittest.TestCase):
         self.assertIs(workflow.life_frames[0][1], frame)
         workflow.record_performance_trace.assert_called_once_with(3., 0)
 
+    def test_tap_feedback_reuses_frame_in_play_scope_and_invalidates_on_life_hud_loss(self):
+        workflow, frame = self.workflow()
+        workflow.game_timing_templates = Mock()
+        workflow.game_timing_templates.observe.return_value = {"reason": "confirmed"}
+        player = Mock()
+        player.report = {"tap_feedback": {"effective": True}}
+        def play(*args):
+            workflow.observe_native_play_state(Path("."), frame=frame, requested_at=2.)
+            workflow.navigator.match.side_effect = lambda image, name, *area: (0. if name == "life_hud" else 1., (0, 0))
+            workflow.check_observation_frame = Mock(return_value=frame)
+            workflow.observe_native_play_state(Path("."), frame=frame, requested_at=3.)
+        player.play.side_effect = play
+        with patch("project_sekai.solo_live.time.perf_counter", side_effect=[2.025, 3.025]):
+            workflow.play_native(player, 0., -51)
+        workflow.game_timing_templates.observe.assert_called_once_with(frame)
+        player.observe_tap_feedback.assert_called_once_with({"reason": "confirmed"}, 2., 2.025)
+        player.invalidate_tap_feedback.assert_called_once_with()
+        self.assertIsNone(workflow.tap_feedback_player)
+        workflow.device.screenshot.assert_not_called()
+
+    def test_tap_template_failure_leaves_original_input_available(self):
+        workflow, frame = self.workflow()
+        with patch("project_sekai.solo_live.GameTimingTemplates.load", side_effect=FileNotFoundError("字形缺失")) as load:
+            report = {}
+            self.assertEqual(workflow.tap_feedback_options(report, object(), None), {})
+            load.assert_not_called()
+            self.assertEqual(workflow.tap_feedback_options(report, object(), 45), {})
+            self.assertEqual(report["tap_feedback_setup"]["status"], "templates_unavailable")
+        player = Mock()
+        player.tap_feedback.report = {"effective": True}
+        player.report = {"tap_feedback": player.tap_feedback.report}
+        workflow.game_timing_templates = Mock()
+        workflow.game_timing_templates.observe.side_effect = ValueError("损坏的判定图")
+        player.play.side_effect = lambda *_: workflow.observe_native_play_state(Path("."), frame=frame, requested_at=2.)
+        workflow.play_native(player, 0., -51)
+        player.observe_tap_feedback.assert_not_called()
+        player.invalidate_tap_feedback.assert_called_once_with()
+        self.assertFalse(player.tap_feedback.report["effective"])
+        self.assertEqual(player.tap_feedback.report["status"], "recognition_failed")
+
     def test_missing_hud_still_rejects_title_before_life_or_trace(self):
         workflow, frame = self.workflow()
         workflow.navigator.match.return_value = (0., (0, 0))

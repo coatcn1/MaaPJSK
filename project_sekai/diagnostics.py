@@ -4,6 +4,7 @@ from pathlib import Path
 import os
 
 _disabled = False
+_full_performance_screenshots = False
 _framework_configured = False
 _framework_logging_enabled = False
 FRAMEWORK_LOGGING_ENV = "MAAPJSK_MAAFW_LOGGING"
@@ -11,6 +12,10 @@ FRAMEWORK_LOGGING_ENV = "MAAPJSK_MAAFW_LOGGING"
 
 def enabled():
     return not _disabled
+
+
+def full_performance_screenshots_enabled():
+    return _full_performance_screenshots or os.environ.get("MAAPJSK_DIAGNOSTIC_FULL_LIFE_FRAMES") == "1"
 
 
 def framework_logging_enabled():
@@ -25,9 +30,10 @@ def _warn(message):
         pass
 
 
-def configure(disabled: bool, *, framework=True, framework_logging=False, inherit_framework_snapshot=True):
-    global _disabled, _framework_configured, _framework_logging_enabled
-    if type(disabled) is not bool or type(framework_logging) is not bool:
+def configure(disabled: bool, *, framework=True, framework_logging=False, inherit_framework_snapshot=True,
+              full_performance_screenshots=False):
+    global _disabled, _framework_configured, _framework_logging_enabled, _full_performance_screenshots
+    if any(type(value) is not bool for value in (disabled, framework_logging, full_performance_screenshots)):
         raise ValueError("日志开关必须为布尔值")
     if framework and not _framework_configured:
         raw = os.environ.get(FRAMEWORK_LOGGING_ENV) if inherit_framework_snapshot else None
@@ -49,13 +55,15 @@ def configure(disabled: bool, *, framework=True, framework_logging=False, inheri
         except Exception as error:
             _warn(f"MaaFramework 文件日志初始化失败：{type(error).__name__}，继续启动")
     _disabled = disabled
+    _full_performance_screenshots = full_performance_screenshots
 
 
 def load_policy(root: Path, *, inherit_framework_snapshot=True):
     from .performance_settings import PerformanceSettings
     settings = PerformanceSettings.load(root / "config/performance-settings.json")
     configure(settings.disable_logging, framework_logging=settings.framework_logging,
-              inherit_framework_snapshot=inherit_framework_snapshot)
+              inherit_framework_snapshot=inherit_framework_snapshot,
+              full_performance_screenshots=settings.full_performance_screenshots)
     return settings
 
 

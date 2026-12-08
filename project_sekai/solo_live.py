@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 
 from .chart_catalog import ChartRepository
-from .diagnostics import write_json as _write_json, make_directory, enabled
+from .diagnostics import write_json as _write_json, make_directory, enabled, full_performance_screenshots_enabled
 from .opening_head import OpeningEvidence, trace_opening_head_guard_requested
 from .chart_player import ChartPlayer, StartAnchor, compile_touches, first_note_context, dense_first_note_context, gold_tap_slide_following_context
 from .calibration import verify_profile_anchor
@@ -23,6 +23,7 @@ from .life_monitor import LifeDepleted, LifeGuard, ZeroLifeTemplate
 from .failure_retry import FailureRetryBudget
 from .live_end import LIFE_HUD_AREA, LiveEndGuard, blank_transition, input_finished, release_finished
 from .game_login import GameLogin
+from .game_timing import GameTimingTemplates
 from .navigator import Navigator, read_available_bonus, recovery_bottles
 from .ocr import LineOcr, Reading
 from .performance_trace import PerformanceTrace
@@ -133,6 +134,10 @@ class SoloLive:
         self.ocr = LineOcr(model_root)
         self.matcher = SongMatcher(self.repository, self.ocr)
         self.report_root = report_root
+        self.full_performance_screenshots = full_performance_screenshots_enabled()
+        self.game_timing_config = template_config.parent / "game-timing-templates.json"
+        self.game_timing_templates = None
+        self.tap_feedback_player = None
         self.completed_rounds = 0
         # 仅单人 Native 保护回调默认使用快路径；初始化冻结，仅明确 0 回退，不改变首音及导航观察。
         self.native_hud_fastpath = os.environ.get("MAAPJSK_SOLO_NATIVE_HUD_FASTPATH") != "0"
@@ -169,9 +174,47 @@ class SoloLive:
         guard = self.life_guard
         guard.zero_streak = guard.playfield_missing_frames = 0
         guard.abnormal_page, guard.abnormal_frames = None, 0
-        feedback = getattr(self, "game_timing_guard", None)
-        if feedback is not None:
-            feedback.direction, feedback.streak, feedback.evidence = None, 0, []
+        player = getattr(self, "tap_feedback_player", None)
+        if player is not None:
+            player.invalidate_tap_feedback()
+
+    def tap_feedback_options(self, report, chart, initial_step_ms):
+        if initial_step_ms is None:
+            return {}
+        if type(initial_step_ms) is not int or not 30 <= initial_step_ms <= 45:
+            raise ValueError("判定反馈首次幅度必须为 30 到 45 ms 的整数")
+        try:
+            if self.game_timing_templates is None:
+                self.game_timing_templates = GameTimingTemplates.load(self.game_timing_config)
+        except Exception as error:
+            report["tap_feedback_setup"] = {"status": "templates_unavailable", "error": str(error)}
+            return {}
+        return {"tap_feedback_initial_step_ms": initial_step_ms, "tap_feedback_chart": chart}
+
+    def play_native(self, player, epoch, offset_ms):
+        # 只接收本局正式输入期间的保护帧；开场、结算和下一次重试不共享回执或方向票。
+        feedback = player.report.get("tap_feedback")
+        self.tap_feedback_player = player if feedback and feedback.get("effective", True) else None
+        try:
+            return player.play(epoch, offset_ms)
+        finally:
+            self.tap_feedback_player = None
+
+    def observe_tap_feedback(self, frame, requested_at, completed_at, life_visible):
+        player = getattr(self, "tap_feedback_player", None)
+        if player is None:
+            return
+        try:
+            if not life_visible or self.life_guard.zero_streak or self.life_guard.zero_confirmed:
+                player.invalidate_tap_feedback()
+                return
+            evidence = self.game_timing_templates.observe(frame)
+            player.observe_tap_feedback(evidence, requested_at, completed_at)
+        except Exception as error:
+            # 可选识别器的故障只冻结本局反馈，真实死亡、停止及触点释放沿用原流程。
+            self.tap_feedback_player = None
+            player.invalidate_tap_feedback()
+            player.tap_feedback.report.update(status="recognition_failed", effective=False, error=str(error))
 
     def pause(self, seconds: float):
         end = time.monotonic() + seconds
@@ -1153,9 +1196,80 @@ class SoloLive:
                 report.setdefault("playback_evidence_errors", []).append(
                     {"path": name, "error": f"{type(error).__name__}: {error}"})
 
+    def record_settlement_screenshot(self, path, frame):
+        if not enabled():
+            return
+        if getattr(self, "full_performance_screenshots", False):
+            write_image(path, frame)
+            return
+        if not hasattr(self, "settlement_frames"):
+            self.settlement_frames = deque(maxlen=8)
+        # 结算确认前只暂存最近证据，重复的页面文件仍采用最新一帧。
+        if self.settlement_frames and self.settlement_frames[-1][0] == path:
+            self.settlement_frames[-1] = (path, frame)
+        else:
+            self.settlement_frames.append((path, frame))
+
+    def keep_detailed_screenshots(self, report):
+        result_status = "not_collected" if report.get("mode") == "one_shot" else "recorded"
+        abnormal_fields = ("cancelled", "error", "failure_reason", "runtime_recovery", "settlement_warning",
+                           "settlement_login", "settlement_error", "release_error", "death_confirmed", "date_update_notice")
+        judgements = report.get("judgements") or {}
+        return (getattr(self, "full_performance_screenshots", False)
+                or report.get("completed") is not True or not input_finished(report)
+                or report.get("result_status") != result_status
+                or any(report.get(key) for key in abnormal_fields)
+                or any(judgements.get(key) for key in ("good", "bad", "miss")))
+
+    def save_evidence(self, report, directory, *, extra_images=()):
+        logging = enabled()
+        detailed = logging and self.keep_detailed_screenshots(report)
+        report["screenshot_evidence"] = {
+            "mode": ("full" if getattr(self, "full_performance_screenshots", False) else "adaptive")
+            if logging else "disabled",
+            "retain_detail": detailed,
+        }
+        if detailed:
+            self.save_preplay_life_evidence(report, directory)
+            self.save_opening_evidence(report, directory)
+        else:
+            # 正常局只留关键帧和数值证据，已发布的旧帧索引不在这里修改。
+            self.__dict__.pop("opening_evidence", None)
+            self.__dict__.pop("preplay_life_frames", None)
+        if logging:
+            self.save_playback_evidence(report, directory)
+        else:
+            self.playback_evidence_frames = {}
+        self.finish_performance_trace(report, directory)
+        for attribute, name in (("loading_frame", "loading.png"), ("final_frame", "final-cover.png"),
+                                ("identity_problem_frame", "identity-unconfirmed.png"), *extra_images):
+            frame = self.__dict__.pop(attribute, None)
+            if frame is not None and (detailed or logging and name == "final-cover.png"):
+                write_image(directory / name, frame)
+        if detailed:
+            self.save_anchor_evidence(report, directory)
+            for index, (when, frame) in enumerate(self.life_frames):
+                name = f"life-frame-{index:02d}.png"
+                write_image(directory / name, frame)
+                report.setdefault("life_frames", []).append({"elapsed_s": when, "path": name})
+            if release_finished(report):
+                for path, frame in getattr(self, "settlement_frames", ()):
+                    try:
+                        write_image(path, frame)
+                    except OSError as error:
+                        report.setdefault("settlement_evidence_errors", []).append(
+                            {"path": path.name, "error": str(error)})
+        else:
+            self.anchor_frames = []
+            self.__dict__.pop("start_failure_frame", None)
+        self.life_frames = []
+        self.settlement_frames = deque(maxlen=8)
+        return detailed
+
     def begin_performance_trace(self):
         self.performance_trace = PerformanceTrace()
         self.performance_trace_error = None
+        self.settlement_frames = deque(maxlen=8)
 
     def set_performance_trace_plan(self, events):
         trace = getattr(self, "performance_trace", None)
@@ -1192,10 +1306,20 @@ class SoloLive:
         report["performance_trace"] = summary
         report.setdefault("performance_traces", []).append(summary)
 
+    def checked_play_frame(self, frame):
+        if getattr(self, "tap_feedback_player", None) is None:
+            return (self.screenshot() if frame is None else self.check_observation_frame(frame)), None
+        # 回调取到帧的时刻只是采集上界；页面检查和模板计算耗时不属于这个区间。
+        self.navigator._check_stop()
+        if frame is None:
+            frame = self.device.screenshot()
+        completed_at = time.perf_counter()
+        return self.check_observation_frame(frame), completed_at
+
     def observe_play_state(self, directory: Path, *, frame=None, requested_at=None):
         requested_at = time.perf_counter() if requested_at is None else requested_at
-        frame = self.screenshot() if frame is None else self.check_observation_frame(frame)
-        self.observe_play_state_frame(directory, frame, requested_at)
+        frame, completed_at = self.checked_play_frame(frame)
+        self.observe_play_state_frame(directory, frame, requested_at, completed_at)
 
     def observe_native_play_state(self, directory: Path, *, frame=None, requested_at=None):
         if not getattr(self, "native_hud_fastpath", False):
@@ -1203,6 +1327,7 @@ class SoloLive:
         requested_at = time.perf_counter() if requested_at is None else requested_at
         self.navigator._check_stop()
         frame = self.device.screenshot() if frame is None else frame
+        completed_at = time.perf_counter() if getattr(self, "tap_feedback_player", None) is not None else None
         self.navigator._check_stop()
         # 同一帧的两个固定 HUD 都明确才省去全屏检查；未知、缺标签及转场沿原策略。
         hud_confirmed = self.native_hud_visible(frame)
@@ -1212,7 +1337,7 @@ class SoloLive:
             counters["accepted_frames" if hud_confirmed else "fallback_frames"] += 1
         if not hud_confirmed:
             frame = self.check_observation_frame(frame)
-        self.observe_play_state_frame(directory, frame, requested_at)
+        self.observe_play_state_frame(directory, frame, requested_at, completed_at)
 
     def native_hud_visible(self, frame):
         return (not blank_transition(frame)
@@ -1220,12 +1345,13 @@ class SoloLive:
                 and self.navigator.match(frame, "playing", (1190, 10, 1256, 80))[0] >= self.navigator.threshold
                 and self.navigator.match(frame, "life_hud", LIFE_HUD_AREA)[0] >= self.navigator.threshold)
 
-    def observe_play_state_frame(self, directory: Path, frame, requested_at):
+    def observe_play_state_frame(self, directory: Path, frame, requested_at, completed_at):
         # 诊断仅保留已有采样，不增加截图或改变输入；整局保存也限定在 180 秒内。
         capture_limit = 180 if os.environ.get("MAAPJSK_DIAGNOSTIC_FULL_LIFE_FRAMES") == "1" else 8
         if requested_at - self.life_epoch < capture_limit:
             self.life_frames.append((requested_at - self.life_epoch, frame))
         previous_samples = self.life_guard.samples
+        life_visible = False
         try:
             if not self.observe_playfield(frame, directory, "演奏场提前消失，停止谱面输入"):
                 if self.navigator.match(frame, "live_failed")[0] >= self.navigator.threshold:
@@ -1241,7 +1367,11 @@ class SoloLive:
             if self.life_guard.observe(frame, read_zero):
                 self.defer_playback_evidence("life-zero.png", frame)
                 raise LifeDepleted("连续两帧确认生命归零，停止输入并退出演出")
+            if getattr(self, "tap_feedback_player", None) is not None:
+                score = self.last_report.get("playfield_monitor", {}).get("life_hud_score")
+                life_visible = score is not None and score >= self.navigator.threshold
         finally:
+            self.observe_tap_feedback(frame, requested_at, completed_at, life_visible)
             self.record_performance_trace(requested_at - self.life_epoch, previous_samples)
 
     def dialog_action(self, frame, labels):
@@ -1655,7 +1785,7 @@ class SoloLive:
                 else:
                     report["result_status"] = "recorded"
                 return
-            write_image(directory / "settlement-last.png", frame)
+            self.record_settlement_screenshot(directory / "settlement-last.png", frame)
             if self.navigator.match(frame, "playing")[0] >= self.navigator.threshold and not completed:
                 self.pause(.4)
                 continue
@@ -1664,7 +1794,7 @@ class SoloLive:
                 continue
             if settlement_index < 40:
                 settlement_index += 1
-                write_image(directory / f"settlement-{settlement_index:02d}.png", frame)
+                self.record_settlement_screenshot(directory / f"settlement-{settlement_index:02d}.png", frame)
             # 未完整读出的成绩先共用有界观察，耗尽后仍保留实际数据及原未读全警告。
             if wait_for_result_digits(frame):
                 continue
@@ -1700,7 +1830,8 @@ class SoloLive:
     def run(self, count: int, difficulty: str, song_mode: str, offset_ms: int = 0, *,
             bonus_consumption: str | int = "current", recovery_mode: str = "off", recovery_count: int = 1,
             engine: str = "legacy", latency_offsets: dict | None = None, calibration_profile: dict | None = None,
-            song_name: str | None = None, _bonus_snapshot: dict | None = None, play_failure_retry_count: int = 0):
+            song_name: str | None = None, _bonus_snapshot: dict | None = None, play_failure_retry_count: int = 0,
+            tap_feedback_initial_step_ms: int | None = None):
         retry_budget = self.failure_retry_budget = FailureRetryBudget(
             play_failure_retry_count, on_change=getattr(self, 'failure_retry_changed', None))
         if difficulty not in {*DIFFICULTY_POINTS, "append"} or song_mode not in {"current", "random", "specified"}:
@@ -1778,6 +1909,7 @@ class SoloLive:
                     native_player = NativePlayer(self.device.controller, events, directory, self.stop_requested,
                                                  latency_offsets=latency_offsets,
                                                  idle_observer=lambda: self.observe_native_play_state(directory),
+                                                 **self.tap_feedback_options(report, chart, tap_feedback_initial_step_ms),
                                                  **self.native_observation_options(directory, observer=self.observe_native_play_state))
                     # 开场死亡也须清理同一个已准备对象，并保留零派发的释放证明。
                     report["playback"] = native_player.report
@@ -1800,7 +1932,7 @@ class SoloLive:
                     if native_player is not None:
                         report["playback"] = native_player.report
                         try:
-                            native_player.play(epoch, offset_ms)
+                            self.play_native(native_player, epoch, offset_ms)
                         except NativeStartupRejected as startup_error:
                             if (getattr(self, "native_startup_guard", False)
                                     and report["playback"].get("sent_actions") == 0
@@ -1929,22 +2061,7 @@ class SoloLive:
                         abort = report.setdefault("startup_abort", {})
                         abort.update(confirmed=False, status="cancelled" if report.get("cancelled") else "failed",
                                      error=f"{type(abort_error).__name__}: {abort_error}")
-                self.save_preplay_life_evidence(report, directory)
-                self.save_opening_evidence(report, directory)
-                self.save_playback_evidence(report, directory)
-                self.finish_performance_trace(report, directory)
-                for attribute, name in (("loading_frame", "loading.png"), ("final_frame", "final-cover.png"),
-                                        ("identity_problem_frame", "identity-unconfirmed.png")):
-                    frame = getattr(self, attribute, None)
-                    if frame is not None:
-                        write_image(directory / name, frame)
-                        delattr(self, attribute)
-                self.save_anchor_evidence(report, directory)
-                for index, (when, frame) in enumerate(self.life_frames):
-                    name = f"life-frame-{index:02d}.png"
-                    write_image(directory / name, frame)
-                    report.setdefault("life_frames", []).append({"elapsed_s": when, "path": name})
-                self.life_frames = []
+                self.save_evidence(report, directory)
                 report["finished_at"] = datetime.now().astimezone().isoformat()
                 report['failure_retry'] = retry_budget.snapshot()
                 try:

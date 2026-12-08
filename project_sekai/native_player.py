@@ -6,7 +6,6 @@ import json
 import math
 from pathlib import Path
 import time
-from typing import Callable
 
 import numpy as np
 
@@ -14,6 +13,7 @@ from . import native_engine
 from .chart_player import validate_touches
 from .native_minitouch import NativeMinitouchDevice
 from .native_observation import NativeObservation
+from .tap_feedback import TapFeedback
 
 OFFSET_FIELDS = ("down_ms", "up_ms", "move_ms", "wait_ms", "interval_ms")
 GAME_PHASE_FEEDBACK_VERSION = 1
@@ -45,7 +45,7 @@ class NativePlayer:
                  observation_interval=.75, observation_budget=None,
                  async_observation=False, observation_request=None, captured_frame_observer=None,
                  observation_invalidated=None,
-                 game_timing_correction: Callable[[], float] | None = None):
+                 tap_feedback_initial_step_ms=None, tap_feedback_chart=None):
         validate_touches(events)
         if (not math.isfinite(observation_interval) or observation_interval <= 0
                 or observation_budget is not None and (not math.isfinite(observation_budget) or observation_budget < 0)):
@@ -63,9 +63,12 @@ class NativePlayer:
             self.async_observation = NativeObservation(observation_request, captured_frame_observer,
                 interval=observation_interval, invalidate=observation_invalidated, clock=clock,
                 stop_requested=stop_requested)
-        self.game_timing_correction = game_timing_correction
+        if tap_feedback_initial_step_ms is not None and tap_feedback_chart is None:
+            raise ValueError("普通单键反馈缺少源谱面")
+        self.tap_feedback = (None if tap_feedback_initial_step_ms is None else
+                             TapFeedback(tap_feedback_chart, events, tap_feedback_initial_step_ms))
+        self.tap_feedback_observation = None
         self.game_phase_correction_ms = 0.0
-        self.last_game_phase_request = None
         self.published_game_phase_ms = 0.0
         self.pending_game_phase_application = None
         self.playback_epoch = None
@@ -96,13 +99,19 @@ class NativePlayer:
                        "executed_actions": 0, "release_confirmed": False, "chunks": 0,
                        "calibration_chunks": 0, "clock_basis": "probe-midpoint", "native_version": module.version(),
                        "game_phase_feedback_version": GAME_PHASE_FEEDBACK_VERSION,
-                       "game_phase_feedback_enabled": game_timing_correction is not None,
+                       "game_phase_feedback_enabled": False,
                        "game_phase_correction_ms": 0.0, "game_phase_applications": [],
                        "game_phase_rejections": []}
         self.report["device_clock_samples"] = []
-        if game_timing_correction is not None and not hasattr(self.timeline, "set_future_phase_correction"):
-            raise RuntimeError("游戏判定反馈需要重新构建 Native 1.2.0")
-        if game_timing_correction is not None:
+        if self.tap_feedback is not None:
+            if not hasattr(self.timeline, "try_set_tap_feedback_phase"):
+                self.tap_feedback.report.update(status="unavailable", effective=False,
+                    reason="native_api_unavailable")
+            self.report["tap_feedback"] = self.tap_feedback.report
+        self.capture_feedback_receipts = bool(self.tap_feedback is not None and self.tap_feedback.report["effective"])
+        self.report.update(game_phase_feedback_enabled=self.capture_feedback_receipts,
+            game_phase_feedback_source="tap_feedback" if self.capture_feedback_receipts else None)
+        if self.capture_feedback_receipts:
             self.report["native_touch_receipts"] = {"schema_version": 1, "status": "pending-release",
                 "path": str((self.directory / "native-touch-receipts.jsonl").resolve()),
                 "planned_actions": len(events), "captured_actions": 0,
@@ -180,9 +189,18 @@ class NativePlayer:
                     self.active.discard(contact)
             if command == "c":
                 actual = event["end_ms"] / 1000 + self.clock_offset
+                if self.tap_feedback is not None and self.tap_feedback.report.get("effective", True):
+                    try:
+                        for receipt in self.pending_receipts:
+                            self.tap_feedback.receipt(receipt, actual, received_s,
+                                self.report.get("probe_round_trip_ms", math.inf) <= 60,
+                                self.report.get("probe_round_trip_ms", math.inf) / 2000)
+                    except Exception as error:
+                        self.tap_feedback.invalidate("receipt_error")
+                        self.tap_feedback.report.update(status="unavailable", effective=False, error=str(error))
                 self.report["executed_actions"] += len(self.pending_receipts)
                 self.drift.extend((actual - receipt["time"]) * 1000 for receipt in self.pending_receipts)
-                if self.game_timing_correction is not None:
+                if self.capture_feedback_receipts:
                     self.planned_drift.extend((actual - receipt.get("planned_time", receipt["time"])) * 1000
                                               for receipt in self.pending_receipts)
                     metadata = self.report["native_touch_receipts"]
@@ -228,32 +246,58 @@ class NativePlayer:
                 self.report["calibration_chunks"] += 1
                 self.report["latency_offsets"] = offsets_to_dict(measured)
 
-    def _update_game_phase(self):
-        if self.game_timing_correction is None:
+    def observe_tap_feedback(self, evidence, requested_at, completed_at):
+        if self.tap_feedback is None or not self.tap_feedback.report.get("effective", True):
+            return None
+        try:
+            now = self.clock()
+            if not -.005 <= now - completed_at <= .150:
+                self.tap_feedback.invalidate("stale_completion")
+                return None
+            # 回调只登记画面；正常回执循环成功后再归属，避免可选识别异常吞掉输入故障。
+            if self.tap_feedback_observation is not None:
+                self.tap_feedback.invalidate("unconsumed_frame")
+            self.tap_feedback_observation = (dict(evidence), requested_at, completed_at)
+        except Exception as error:
+            self.tap_feedback.invalidate("observation_error")
+            self.tap_feedback.report["error"] = str(error)
+            return None
+
+    def invalidate_tap_feedback(self):
+        self.tap_feedback_observation = None
+        if self.tap_feedback is not None:
+            self.tap_feedback.invalidate()
+
+    def _consume_tap_feedback_observation(self):
+        pending, self.tap_feedback_observation = self.tap_feedback_observation, None
+        if pending is None or not self.tap_feedback.report.get("effective", True):
             return
         try:
-            raw = self.game_timing_correction()
-            request_key = repr(raw)
-            if request_key == self.last_game_phase_request:
+            if not -.005 <= self.clock() - pending[2] <= .150:
+                self.tap_feedback.invalidate("stale_completion")
                 return
-            self.last_game_phase_request = request_key
-            if isinstance(raw, bool):
-                raise ValueError("游戏相位反馈不能为布尔值")
-            requested = float(raw)
-            if not math.isfinite(requested) or abs(requested) > 60 or abs(requested - self.game_phase_correction_ms) > 5 + 1e-9:
-                raise ValueError("游戏相位反馈无效或超过单步限幅")
-            self.timeline.set_future_phase_correction(requested)
-        except (TypeError, ValueError, OverflowError) as error:
-            # 非法可选反馈不改变设备脚本；只保留诊断，不能把它伪装成有效游戏证据。
-            rejections = self.report["game_phase_rejections"]
-            if len(rejections) < 64:
-                rejections.append({"requested": self.last_game_phase_request,
-                                   "at_s": self.clock(), "reason": str(error)})
-            else:
-                self.report["game_phase_rejections_dropped"] = self.report.get("game_phase_rejections_dropped", 0) + 1
+            self.tap_feedback.observe(*pending)
+        except Exception as error:
+            self.tap_feedback.invalidate("observation_error")
+            self.tap_feedback.report["error"] = str(error)
+
+    def _update_tap_feedback(self):
+        feedback = self.tap_feedback
+        if feedback is None or not feedback.report.get("effective", True) or feedback.pending is None:
             return
-        self.game_phase_correction_ms = requested
-        self.report["game_phase_correction_ms"] = requested
+        try:
+            now = self.clock()
+            if now - feedback.pending["at"] > 10:
+                feedback.invalidate("proposal_expired")
+                return
+            phase = feedback.pending["phase_ms"]
+            if self.timeline.try_set_tap_feedback_phase(phase, now, self.report["executed_actions"]):
+                feedback.applied(phase, now)
+                self.game_phase_correction_ms = phase
+                self.report["game_phase_correction_ms"] = phase
+        except Exception as error:
+            feedback.invalidate("application_error")
+            feedback.report.update(status="unavailable", effective=False, error=str(error))
 
     def _record_game_phase_application(self, chunk):
         phase = float(chunk.get("game_phase_correction_ms", 0))
@@ -265,7 +309,7 @@ class NativePlayer:
                            "published_at_s": self.clock(), "first_action_index": None,
                            "first_action_time_s": None, "first_action_planned_time_s": None,
                            "first_action_effective_correction_ms": None, "status": "waiting-for-action",
-                           "reason": "game-feedback-provider"}
+                           "reason": "tap-feedback"}
             self.report["game_phase_applications"].append(application)
             self.pending_game_phase_application = application
             self.published_game_phase_ms = phase
@@ -273,7 +317,8 @@ class NativePlayer:
             first = chunk["events"][0]
             self.pending_game_phase_application.update(first_action_index=first["index"],
                 first_action_time_s=first["time"], first_action_planned_time_s=first["planned_time"],
-                first_action_effective_correction_ms=first["game_phase_correction_ms"], status="applied")
+                first_action_effective_correction_ms=first["game_phase_correction_ms"],
+                status="published")
             self.pending_game_phase_application = None
 
     def play(self, epoch: float, offset_ms: int):
@@ -291,6 +336,8 @@ class NativePlayer:
         if self.async_observation is not None:
             self.async_observation.start()
         self.playback_epoch = epoch
+        if self.tap_feedback is not None:
+            self.tap_feedback.start(epoch, offset_ms)
         self.report.update(playback_epoch_s=epoch, frozen_timing_offset_ms=offset_ms)
         final_sent = False
         queued_until = self.clock()
@@ -298,11 +345,12 @@ class NativePlayer:
         while not final_sent or self.expected:
             self.check_stop()
             self._observe()
+            self._consume_tap_feedback_observation()
             if self.clock() > deadline:
                 raise RuntimeError("Native 最后一块未取得完整执行回执")
             chunk = None
             if not final_sent:
-                self._update_game_phase()
+                self._update_tap_feedback()
                 chunk = self.timeline.next(self.clock())
                 if chunk is not None:
                     script = self.compiler.compile(chunk, self.device.max_x, self.device.max_y, self.rotation)
@@ -314,6 +362,8 @@ class NativePlayer:
                                          for index, line in enumerate(lines))
                     self.device.publish("\n".join(lines) + "\n")
                     self._record_game_phase_application(chunk)
+                    if self.tap_feedback is not None:
+                        self.tap_feedback.published(chunk)
                     final_sent = chunk["final"]
                     queued_until = chunk["end"]
                     deadline = max(deadline, queued_until + 5)
@@ -375,10 +425,10 @@ class NativePlayer:
             if diagnostics.get("warnings"):
                 self.report.setdefault("warnings", []).append("Native jlog 诊断写盘不完整：" + ", ".join(diagnostics["warnings"]))
         if not released:
-            if self.game_timing_correction is not None:
+            if self.capture_feedback_receipts:
                 self.report["native_touch_receipts"]["status"] = "release-unconfirmed"
             raise RuntimeError(f"Native 触点释放未确认：{self.device.last_release_error}")
-        if self.game_timing_correction is not None:
+        if self.capture_feedback_receipts:
             metadata = self.report["native_touch_receipts"]
             from .diagnostics import enabled
             if not enabled():

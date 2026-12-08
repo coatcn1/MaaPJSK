@@ -8,7 +8,7 @@ from maa.custom_action import CustomAction
 
 from project_sekai.maa_device import MaaDevice
 from project_sekai.one_shot_live import OneShotLive
-from solo_live import load_performance
+from solo_live import load_performance, tap_feedback_options
 
 
 _SETTINGS: dict[int, dict] = {}
@@ -77,7 +77,8 @@ class ProjectSekaiOneShotLive(CustomAction):
             if performance.engine == "native" and performance.use_calibration_profile:
                 raise RuntimeError("一键演出请在演奏设置中关闭自动使用校准配置，采用手动偏移")
             workflow = create_workflow(context, root)
-            workflow.run(settings["difficulty"], performance.touch_offset_ms, engine=performance.engine)
+            workflow.run(settings["difficulty"], performance.touch_offset_ms, engine=performance.engine,
+                         **tap_feedback_options(performance))
             visible_log(context, "一键演出已完成本曲，任务结束")
             return True
         except InterruptedError:

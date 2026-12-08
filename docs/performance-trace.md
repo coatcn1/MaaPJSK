@@ -8,9 +8,17 @@
 
 「关于我们 → 清理缓存」清理当前运行目录中的诊断缓存，不删除演奏设置、校准 Profile、曲库和已保存成绩 CSV。任务或资源维护期间不能清理；失败、锁定文件和实际释放空间须如实显示。清理后旧报告和截图不能再用于回放。
 
-协力游戏判定反馈开启时，`trace.jsonl` 保存各次 FAST／LATE／GREAT／PERFECT 匹配分数、combo 字形签名、投票证据和请求修正；播放器另外记录各窗口实际生效的修正及首动作，区分请求与已发布相位。释放确认后新增 `native-touch-receipts.jsonl`，逐动作关联原目标、修正目标、实际 commit barrier 时间及真实执行延迟，全部相对冻结 epoch。修正后延迟以实际目标计算，原计划延迟同时保留。未开启反馈时不收集这份逐动作扩展，不追加设备输入或观察。
+开启判定反馈且释放确认后，`native-touch-receipts.jsonl` 逐动作关联原目标、修正目标、实际 commit barrier 时间及执行延迟，均相对冻结 epoch 记录。未开启反馈时跳过逐动作扩展记录。
 
-单人、协力和一键谱面演出默认保存轻量诊断，不启动录像。实现参考 MaaBanGDream 的
+单人、协力和一键的普通单键微调使用同一份逐动作回执格式。报告 `playback.tap_feedback.observations` 记录方向、combo 签名、候选动作和投票结果；`applications` 记录申请证据、发布目标及首个改时动作的执行回执。核对实际改时使用 `status=executed` 的记录，规则见[普通单键判定反馈](native-calibration.md#普通单键判定反馈)。
+
+单人、协力和一键谱面演出默认使用按需截图和轻量 Trace。正常局保留最终封面、成绩截图或一键演出的结束截图，以及既有报告、成绩和触控记录。失败、停止、结算异常、成绩未完整读取或出现 GOOD、BAD、MISS 时，按已有采样保存开场、生命和结算证据。按需模式的结算过程截图只在异常时从最近八张写出。
+
+在「演奏设置」勾选 **保留完整演出截图（排障时开启）** 可保留每局的详细截图，自动保存，下次启动任务生效。旧配置缺少该字段时自动使用按需模式，原有报告和截图继续留在各自目录。需要回放成功局的连续开场或生命画面时，先开启完整截图。旧验收方式 `MAAPJSK_DIAGNOSTIC_FULL_LIFE_FRAMES=1` 仍保留既有整局采样帧。
+
+`report.json` 的 `screenshot_evidence.mode` 记录当局的截图模式。`retain_detail` 记录是否选择保留详细证据，实际帧以报告中的路径和文件为准。已有释放门槛仍适用于排障截图。
+
+Trace 实现参考 MaaBanGDream 的
 `agent/realtime/profile_play_action.py` 中 `video_enabled=False` 分支，以及
 `agent/realtime/debug_recorder.py` 的时间、触控、生命、结果和丢弃计数约定。
 PJSK 按本地谱面派发，保护观察频率远低于实时音符检测，因此观察阶段只把少量数值追加到内存；

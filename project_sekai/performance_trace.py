@@ -44,12 +44,12 @@ class PerformanceTrace:
                "latency_offsets": dict(playback.get("latency_offsets", {}))}
         if "active_contacts" in playback:
             row["playback"]["active_contacts"] = list(playback["active_contacts"])
-        feedback = report.get("game_timing_feedback")
+        feedback = playback.get("tap_feedback")
         if feedback is not None:
-            row["game_timing"] = {"status": feedback.get("status"), "effective": feedback.get("effective"),
+            row["tap_feedback"] = {"status": feedback.get("status"), "effective": feedback.get("effective"),
                                   "requested_correction_ms": feedback.get("correction_ms"),
                                   "published_correction_ms": playback.get("game_phase_correction_ms", 0.),
-                                  "observation": dict(feedback.get("latest_observation", {}))}
+                                  "last_rejection": feedback.get("last_rejection")}
         self.samples.append(row)
 
     @staticmethod
@@ -79,8 +79,8 @@ class PerformanceTrace:
                   "touch_plan": "touch-plan.jsonl",
                   "native_receipts": "native-jlog.jsonl" if (directory / "native-jlog.jsonl").is_file() else None,
                   "native_touch_receipts": "native-touch-receipts.jsonl" if (directory / "native-touch-receipts.jsonl").is_file() else None,
-                  "game_timing_feedback": {key: report.get("game_timing_feedback", {}).get(key)
-                                           for key in ("version", "enabled", "effective", "status", "step_ms", "limit_ms")},
+                  "tap_feedback": {key: report.get("playback", {}).get("tap_feedback", {}).get(key)
+                                           for key in ("version", "enabled", "effective", "status", "initial_step_ms", "subsequent_step_ms", "limit_ms")},
                   "device_clock_offset_s": report.get("playback", {}).get("device_clock_offset_s"),
                   "playback_epoch_s": report.get("playback", {}).get("playback_epoch_s"),
                   "touch_surface": report.get("playback", {}).get("touch_surface")}
@@ -89,7 +89,7 @@ class PerformanceTrace:
                    "playback_error": report.get("playback_error"), "life_zero_elapsed_s": report.get("life_zero_elapsed_s"),
                    "playback": report.get("playback", {}), "live_status": report.get("live_status"),
                    "judgements": report.get("judgements"), "end_detection": report.get("end_detection"),
-                   "game_timing_feedback": report.get("game_timing_feedback"),
+                   "tap_feedback": report.get("playback", {}).get("tap_feedback"),
                    "background_exit": report.get("background_exit")}
         self._write_lines(directory / "touch-plan.jsonl", self._plan_rows(report))
         self._write_lines(directory / "trace.jsonl", self._rows(header, outcome))
