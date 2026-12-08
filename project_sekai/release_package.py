@@ -159,7 +159,8 @@ def build(source: Path, mfa: Path, python_archive: Path, output: Path, version: 
         raise ValueError("interface 版本与构建版本不同")
     interface["agent"]["child_exec"] = "{PROJECT_DIR}/runtime/python/python.exe"
     write_json(target / "interface.json", interface)
-    for script in ["start-release.ps1", "apply-release-update.ps1", "update-release.py", "sync_sekai_catalog.py"]:
+    for script in ("start-release.ps1", "live-launch-defaults.ps1", "apply-release-update.ps1",
+                   "update-release.py", "sync_sekai_catalog.py"):
         copy(source / "scripts" / script, target / "scripts" / script)
     copy(source / "packaging/MaaPJSK.cmd", target / "MaaPJSK.cmd")
     for name in ["runtime-compatibility.json", "README.md", "THIRD-PARTY-NOTICES.md"]:
@@ -223,7 +224,7 @@ def main() -> None:
     parser.add_argument("--mfa", type=Path)
     parser.add_argument("--python-archive", type=Path)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--version", default="0.9.2")
+    parser.add_argument("--version", default="0.9.3")
     parser.add_argument("--allow-dirty", action="store_true")
     args = parser.parse_args()
     if args.command == "bootstrap":

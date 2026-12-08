@@ -281,7 +281,7 @@ class ReleaseUpdateTests(unittest.TestCase):
             target.write_bytes(content)
         for name in ["agent/server.py", "project_sekai/__init__.py", "project_sekai/native/maapjsk_native.pyd",
                      "project_sekai/native/vendor/minitouch/LICENSE", "mfa-chart-ui/MaaPjskReleaseUpdate.cs",
-                     "scripts/start-release.ps1", "scripts/apply-release-update.ps1", "scripts/update-release.py", "scripts/sync_sekai_catalog.py",
+                     "scripts/start-release.ps1", "scripts/live-launch-defaults.ps1", "scripts/apply-release-update.ps1", "scripts/update-release.py", "scripts/sync_sekai_catalog.py",
                      "packaging/MaaPJSK.cmd", "packaging/PP-OCRv5-NOTICE.md", "runtime-compatibility.json", "README.md", "THIRD-PARTY-NOTICES.md",
                      "docs/release-package.md", "docs/release-notes-v0.9.0.md", "third_party/maabangdream/LICENSE",
                      "packaging/licenses/MFAAvalonia-GPL-3.0.txt", "packaging/licenses/MaaFramework-LGPL-3.0.txt", "packaging/licenses/PaddleOCR-Apache-2.0.txt"]:
@@ -311,6 +311,9 @@ class ReleaseUpdateTests(unittest.TestCase):
         self.assertEqual({p.name for p in output.glob("*.zip")}, expected)
         for name in expected:
             self.assertTrue((output / (name + ".sha256")).is_file())
+        for name in expected:
+            with zipfile.ZipFile(output / name) as package:
+                self.assertEqual(package.read("scripts/live-launch-defaults.ps1"), b"fixture")
         with zipfile.ZipFile(output / "MaaPJSK-v0.9.0-win-x64-update.zip") as package:
             self.assertIn("resource/models/song_title_ocr/NOTICE.md", package.namelist())
             self.assertIn("docs/release-notes-v0.9.0.md", package.namelist())
