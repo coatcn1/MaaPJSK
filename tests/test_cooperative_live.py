@@ -98,7 +98,7 @@ class CooperativeTests(unittest.TestCase):
     def test_cooperative_rejects_solo_calibration_before_device_operations(self):
         context, argv = self.configuration()
         with patch.object(agent, "load_performance", return_value=SimpleNamespace(engine="native", use_calibration_profile=True,
-                cooperative_game_timing_feedback=False)), \
+                tap_feedback_enabled=False)), \
                 patch.object(agent, "create_workflow") as create, patch.object(agent, "visible_log"):
             self.assertFalse(agent.ProjectSekaiCooperativeLive().run(context, argv))
         create.assert_not_called()
@@ -106,20 +106,33 @@ class CooperativeTests(unittest.TestCase):
     def test_agent_uses_saved_engine_manual_offset_and_stamina_without_modifying_settings(self):
         context, argv = self.configuration()
         performance = SimpleNamespace(engine="native", use_calibration_profile=False, touch_offset_ms=-51, bonus_consumption=5,
-                                      cooperative_game_timing_feedback=False)
+                                      tap_feedback_enabled=False)
         workflow = Mock()
         with patch.object(agent, "load_performance", return_value=performance), \
                 patch.object(agent, "create_workflow", return_value=workflow), patch.object(agent, "visible_log") as log:
             self.assertTrue(agent.ProjectSekaiCooperativeLive().run(context, argv))
         workflow.run.assert_called_once_with(1, "easy", "current", -51, room="free", bonus_consumption=5,
-                recovery_mode="off", recovery_count=1, engine="native", game_timing_feedback=False, play_failure_retry_count=0)
+                recovery_mode="off", recovery_count=1, engine="native", play_failure_retry_count=0)
         self.assertEqual(performance.bonus_consumption, 5)
-        self.assertIn("FAST / LATE 微调（试验）：关", log.call_args.args[1])
+        self.assertIn("普通单键判定反馈：关", log.call_args.args[1])
+
+    def test_agent_displays_game_entry_restriction_reason(self):
+        from project_sekai.cooperative_live import CooperativeEntryRestricted
+        context, argv = self.configuration()
+        performance = SimpleNamespace(engine="native", use_calibration_profile=False, touch_offset_ms=0,
+                                      bonus_consumption=0, tap_feedback_enabled=False)
+        message = "游戏已临时限制多人 Live 功能，当前协力批次已停止"
+        workflow = SimpleNamespace(run=Mock(side_effect=CooperativeEntryRestricted(message)), performed_rounds=0)
+        with patch.object(agent, "load_performance", return_value=performance), \
+                patch.object(agent, "create_workflow", return_value=workflow), patch.object(agent, "visible_log") as log:
+            self.assertFalse(agent.ProjectSekaiCooperativeLive().run(context, argv))
+        self.assertIn(message, log.call_args.args[1])
+        self.assertIn("已完成 0 / 总数 1", log.call_args.args[1])
 
     def test_agent_invalid_run_logs_zero_before_progress_attributes_exist(self):
         context, argv = self.configuration()
         performance = SimpleNamespace(engine="legacy", use_calibration_profile=False, touch_offset_ms=0,
-                                      bonus_consumption=5, cooperative_game_timing_feedback=False)
+                                      bonus_consumption=5, tap_feedback_enabled=False)
         workflow = SimpleNamespace(run=Mock(side_effect=ValueError('无效任务参数')))
         with patch.object(agent, "load_performance", return_value=performance), \
                 patch.object(agent, "create_workflow", return_value=workflow), patch.object(agent, "visible_log") as log:
@@ -129,35 +142,25 @@ class CooperativeTests(unittest.TestCase):
     def test_agent_initial_log_ipc_failure_does_not_abort_workflow(self):
         context, argv = self.configuration()
         performance = SimpleNamespace(engine='native', use_calibration_profile=False,
-                                      touch_offset_ms=-51, bonus_consumption=5, cooperative_game_timing_feedback=False)
+                                      touch_offset_ms=-51, bonus_consumption=5, tap_feedback_enabled=False)
         workflow = Mock()
         with patch.object(agent, 'load_performance', return_value=performance), patch.object(agent, 'create_workflow', return_value=workflow), patch.object(agent, 'visible_log', side_effect=OSError('日志IPC断开')):
             self.assertTrue(agent.ProjectSekaiCooperativeLive().run(context, argv))
         workflow.run.assert_called_once()
 
-    def test_agent_forwards_enabled_game_timing_feedback_and_logs_user_switch(self):
-        for engine in ("native", "legacy"):
-            with self.subTest(engine=engine):
-                context, argv = self.configuration()
-                performance = SimpleNamespace(engine=engine, use_calibration_profile=False, touch_offset_ms=-51,
-                                              bonus_consumption=5, cooperative_game_timing_feedback=True)
-                workflow = Mock()
-                with patch.object(agent, "load_performance", return_value=performance), \
-                        patch.object(agent, "create_workflow", return_value=workflow), \
-                        patch.object(agent, "visible_log") as log:
-                    self.assertTrue(agent.ProjectSekaiCooperativeLive().run(context, argv))
-                self.assertIs(workflow.run.call_args.kwargs["game_timing_feedback"], True)
-                self.assertEqual(workflow.run.call_args.kwargs["engine"], engine)
-                self.assertEqual(performance.touch_offset_ms, -51)
-                self.assertIn("FAST / LATE 微调（试验）：开", log.call_args.args[1])
-
-    def test_agent_rejects_non_boolean_game_timing_switch_before_device_operations(self):
+    def test_agent_forwards_tap_feedback_and_logs_user_switch(self):
         context, argv = self.configuration()
-        performance = SimpleNamespace(engine="native", use_calibration_profile=False, cooperative_game_timing_feedback="true")
+        performance = SimpleNamespace(engine="native", use_calibration_profile=False,
+            touch_offset_ms=-51, bonus_consumption=5)
+        workflow = Mock()
         with patch.object(agent, "load_performance", return_value=performance), \
-                patch.object(agent, "create_workflow") as create, patch.object(agent, "visible_log"):
-            self.assertFalse(agent.ProjectSekaiCooperativeLive().run(context, argv))
-        create.assert_not_called()
+                patch.object(agent, "create_workflow", return_value=workflow), \
+                patch.object(agent, "tap_feedback_options", return_value={"tap_feedback_initial_step_ms": 35}), \
+                patch.object(agent, "visible_log") as log:
+            self.assertTrue(agent.ProjectSekaiCooperativeLive().run(context, argv))
+        self.assertEqual(workflow.run.call_args.kwargs["tap_feedback_initial_step_ms"], 35)
+        self.assertNotIn("game_timing_feedback", workflow.run.call_args.kwargs)
+        self.assertIn("普通单键判定反馈：开", log.call_args.args[1])
 
     def test_selected_difficulty_uses_local_filled_circle_not_another_player_card(self):
         for difficulty, (point, hues) in COOPERATIVE_DIFFICULTIES.items():
@@ -1561,7 +1564,7 @@ class CooperativeTests(unittest.TestCase):
             workflow.startup_login = Mock(side_effect=[OSError('登录截图连接中断'), {'completed': True}])
             workflow.recover_runtime_failure = lambda *args: CooperativeLive.recover_runtime_failure(workflow, *args)
             performance = SimpleNamespace(engine='legacy', use_calibration_profile=False, touch_offset_ms=-51,
-                                          bonus_consumption=5, cooperative_game_timing_feedback=False)
+                                          bonus_consumption=5, tap_feedback_enabled=False)
             with patch.object(agent, 'create_workflow', return_value=workflow), \
                     patch.object(agent, 'load_performance', return_value=performance), \
                     patch.object(agent, 'visible_log'), \

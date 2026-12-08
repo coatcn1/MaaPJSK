@@ -61,13 +61,20 @@ public:
         started_ = true;
     }
 
-    void set_future_phase_correction(double value_ms) {
-        if (!started_ || !std::isfinite(value_ms) || std::abs(value_ms) > 60.0
-            || std::abs(value_ms - phase_ms_) > 5.0 + 1e-9)
-            throw std::invalid_argument("游戏相位反馈无效或超过单步限幅");
-        // 不改冻结起点、游标和已发布队列；游戏反馈仅影响下一窗口的目标时刻。
+    bool try_set_tap_feedback_phase(double value_ms, double now, std::size_t confirmed_actions) {
+        if (!started_ || !std::isfinite(value_ms) || !std::isfinite(now)
+            || std::abs(value_ms) > 60.0 || std::abs(value_ms - phase_ms_) > 45.0 + 1e-9)
+            throw std::invalid_argument("普通单键判定反馈无效或超过单步限幅");
+        // 只使用已经出队并取得回执的边界；失败立即交回正常补队列，不等待安全窗口。
+        if (position_ == 0 || position_ == events_.size() || confirmed_actions != position_
+            || tail_ - now < .030
+            || std::any_of(published_active_.begin(), published_active_.end(), [](bool v) { return v; }))
+            return false;
+        const double target = epoch_ + events_[position_].time + value_ms / 1000.0;
+        if (target < tail_ + .120 || target < now + .150) return false;
         phase_ms_ = value_ms;
-        phase_activated_ = phase_activated_ || value_ms != 0.0;
+        phase_activated_ = true;
+        return true;
     }
 
     py::object next(double now) {
@@ -82,6 +89,8 @@ public:
         while (position_ < events_.size()
             && std::max(start, epoch_ + events_[position_].time + phase_ms_ / 1000.0) <= end + 1e-9) {
             const auto& event = events_[position_++];
+            if (event.kind == "down") published_active_[event.contact] = true;
+            else if (event.kind == "up") published_active_[event.contact] = false;
             py::dict row;
             const double planned = epoch_ + event.time;
             // 负修正不能穿过已发布窗口尾部；同时间和弦仍保持同一目标和原顺序。
@@ -107,6 +116,7 @@ public:
 
 private:
     std::vector<Event> events_;
+    std::array<bool, 10> published_active_{};
     std::size_t position_ = 0;
     double epoch_ = 0, tail_ = 0, phase_ms_ = 0;
     bool started_ = false, phase_activated_ = false;
@@ -211,7 +221,7 @@ PYBIND11_MODULE(maapjsk_native, module) {
     module.def("version", []() { return "1.2.0"; });
     py::class_<Timeline>(module, "Timeline").def(py::init<py::list>())
         .def("start", &Timeline::start).def("next", &Timeline::next)
-        .def("set_future_phase_correction", &Timeline::set_future_phase_correction)
+        .def("try_set_tap_feedback_phase", &Timeline::try_set_tap_feedback_phase)
         .def_property_readonly("sent", &Timeline::sent).def_property_readonly("underflows", &Timeline::underflows);
     py::class_<TouchLatencyOffsets>(module, "TouchLatencyOffsets")
         .def(py::init<>()).def_readwrite("down_ms", &TouchLatencyOffsets::down_ms)

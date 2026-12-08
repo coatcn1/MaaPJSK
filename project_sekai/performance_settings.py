@@ -8,6 +8,9 @@ from .chart_catalog import _write_json
 from .failure_retry import validate_retry_count
 
 
+_OLD_FEEDBACK_KEY = "cooperative_game_timing_feedback"
+
+
 @dataclass(frozen=True)
 class PerformanceSettings:
     schema_version: int = 1
@@ -15,25 +18,39 @@ class PerformanceSettings:
     touch_offset_ms: int = 0
     bonus_consumption: str | int = "current"
     use_calibration_profile: bool = True
-    cooperative_game_timing_feedback: bool = False
     disable_logging: bool = False
     framework_logging: bool = False
+    full_performance_screenshots: bool = False
     play_failure_retry_count: int = 0
+    tap_feedback_enabled: bool = False
+    tap_feedback_initial_step_ms: int = 45
 
     @classmethod
-    def load(cls, path: Path):
+    def from_options(cls, options: dict):
+        values = options.copy()
+        if _OLD_FEEDBACK_KEY in values:
+            previous = values.pop(_OLD_FEEDBACK_KEY)
+            values.setdefault("tap_feedback_enabled", previous)
+        return cls(**values).validate()
+
+    @classmethod
+    def load(cls, path: Path, *, migrate_feedback: bool = False):
         if not path.is_file():
             return cls()
         values = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(values, dict) or values.get("schema_version") != 1:
             raise ValueError("演奏设置版本无效，请在 MFA 演奏设置中重新保存")
-        # 旧版配置缺少试验开关时保持关闭，不能因新增字段而拒绝原有演奏设置。
-        values.setdefault("cooperative_game_timing_feedback", False)
-        values.setdefault("disable_logging", False)
-        values.setdefault("framework_logging", False)
-        values.setdefault("play_failure_retry_count", 0)
-        result = cls(**{key: values[key] for key in cls.__dataclass_fields__})
-        return result.validate()
+        if not {"engine", "touch_offset_ms", "bonus_consumption", "use_calibration_profile"} <= values.keys():
+            raise ValueError("演奏设置缺少引擎、偏移、体力或校准选项")
+        known = cls.__dataclass_fields__.keys() | {_OLD_FEEDBACK_KEY}
+        result = cls.from_options({key: value for key, value in values.items() if key in known})
+        if migrate_feedback and _OLD_FEEDBACK_KEY in values:
+            # 原配置完整通过校验后才替换旧键，保留其他版本写入的扩展设置。
+            del values[_OLD_FEEDBACK_KEY]
+            values["tap_feedback_enabled"] = result.tap_feedback_enabled
+            values["tap_feedback_initial_step_ms"] = result.tap_feedback_initial_step_ms
+            _write_json(path, values)
+        return result
 
     def validate(self):
         result = self
@@ -41,12 +58,16 @@ class PerformanceSettings:
         if (result.engine not in {"legacy", "native"} or type(result.touch_offset_ms) is not int
                 or not -300 <= result.touch_offset_ms <= 300 or type(result.use_calibration_profile) is not bool):
             raise ValueError("演奏引擎或谱面触控偏移无效")
-        if type(result.cooperative_game_timing_feedback) is not bool:
-            raise ValueError("协力 FAST / LATE 微调开关必须为布尔值")
+        if type(result.tap_feedback_enabled) is not bool:
+            raise ValueError("判定反馈微调开关必须为布尔值")
+        if type(result.tap_feedback_initial_step_ms) is not int or not 30 <= result.tap_feedback_initial_step_ms <= 45:
+            raise ValueError("判定反馈首次幅度必须为 30 到 45 ms 的整数")
         if type(result.disable_logging) is not bool:
             raise ValueError("禁用日志开关必须为布尔值")
         if type(result.framework_logging) is not bool:
             raise ValueError("MaaFramework 日志开关必须为布尔值")
+        if type(result.full_performance_screenshots) is not bool:
+            raise ValueError("完整演出截图开关必须为布尔值")
         bonus = result.bonus_consumption
         if bonus != "current" and (type(bonus) is not int or not 0 <= bonus <= 10):
             raise ValueError("每局体力消耗必须沿用游戏设置或指定 0 到 10")
@@ -56,7 +77,7 @@ class PerformanceSettings:
 def migrate_settings(runtime: Path):
     path = runtime / "config/performance-settings.json"
     if path.exists():
-        PerformanceSettings.load(path)
+        PerformanceSettings.load(path, migrate_feedback=True)
     else:
         settings = PerformanceSettings()
         application = runtime / "appsettings.json"

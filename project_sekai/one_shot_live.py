@@ -109,24 +109,7 @@ class OneShotLive(SoloLive):
         write_image(directory / "finish-unconfirmed.png", frame)
         raise TimeoutError("一键演出输入已结束，但生命栏消失或演出结束仍未确认")
 
-    def save_evidence(self, report, directory):
-        self.save_opening_evidence(report, directory)
-        self.save_playback_evidence(report, directory)
-        self.finish_performance_trace(report, directory)
-        for attribute, name in (("loading_frame", "loading.png"), ("final_frame", "final-cover.png"),
-                                ("identity_problem_frame", "identity-unconfirmed.png")):
-            frame = getattr(self, attribute, None)
-            if frame is not None:
-                write_image(directory / name, frame)
-                delattr(self, attribute)
-        self.save_anchor_evidence(report, directory)
-        for index, (when, frame) in enumerate(self.life_frames):
-            name = f"life-frame-{index:02d}.png"
-            write_image(directory / name, frame)
-            report.setdefault("life_frames", []).append({"elapsed_s": when, "path": name})
-        self.life_frames = []
-
-    def run(self, difficulty, offset_ms=0, *, engine="legacy"):
+    def run(self, difficulty, offset_ms=0, *, engine="legacy", tap_feedback_initial_step_ms=None):
         if (difficulty not in {*DIFFICULTY_POINTS, "append"} or engine not in {"legacy", "native"}
                 or type(offset_ms) is not int or not -300 <= offset_ms <= 300):
             raise ValueError("一键演出选项无效")
@@ -165,6 +148,7 @@ class OneShotLive(SoloLive):
                 from .native_player import NativePlayer
                 native_player = NativePlayer(self.device.controller, events, directory, self.stop_requested,
                                              idle_observer=lambda: self.observe_play_state(directory),
+                                             **self.tap_feedback_options(report, chart, tap_feedback_initial_step_ms),
                                              **self.native_observation_options(directory))
                 report["playback"] = native_player.report
                 native_player.prepare()
@@ -194,7 +178,7 @@ class OneShotLive(SoloLive):
                 report["phase"] = "playing"
                 _write_json(directory / "report.json", report)
                 if native_player is not None:
-                    native_player.play(epoch, offset_ms)
+                    self.play_native(native_player, epoch, offset_ms)
                 else:
                     self.play(events, epoch, offset_ms, report, directory)
                 close_player()

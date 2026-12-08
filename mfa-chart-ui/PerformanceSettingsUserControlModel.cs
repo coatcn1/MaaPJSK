@@ -18,9 +18,11 @@ public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
     [ObservableProperty] private int _touchOffsetMs;
     [ObservableProperty] private int _bonusIndex;
     [ObservableProperty] private bool _useCalibrationProfile = true;
-    [ObservableProperty] private bool _cooperativeGameTimingFeedback;
+    [ObservableProperty] private bool _tapFeedbackEnabled;
+    [ObservableProperty] private string _tapFeedbackStepText = "45";
     [ObservableProperty] private bool _disableLogging;
     [ObservableProperty] private bool _frameworkLogging;
+    [ObservableProperty] private bool _fullPerformanceScreenshots;
     [ObservableProperty] private int _playFailureRetryCount;
     [ObservableProperty] private string _statusText = "保存后在下一次启动任务时生效。";
     [ObservableProperty] private string _calibrationText = "尚未生成已通过验证的校准配置。";
@@ -48,7 +50,8 @@ public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
             if (args.PropertyName is nameof(TouchOffsetMs)) TouchOffsetText = TouchOffsetMs.ToString(CultureInfo.InvariantCulture);
             if (args.PropertyName is nameof(PlayFailureRetryCount)) RetryCountText = PlayFailureRetryCount.ToString(CultureInfo.InvariantCulture);
             if (args.PropertyName is not (nameof(EngineIndex) or nameof(TouchOffsetMs) or nameof(BonusIndex)
-                or nameof(UseCalibrationProfile) or nameof(CooperativeGameTimingFeedback) or nameof(DisableLogging) or nameof(FrameworkLogging)
+                or nameof(UseCalibrationProfile) or nameof(TapFeedbackEnabled)
+                or nameof(TapFeedbackStepText) or nameof(DisableLogging) or nameof(FrameworkLogging) or nameof(FullPerformanceScreenshots)
                 or nameof(PlayFailureRetryCount) or nameof(TouchOffsetText) or nameof(RetryCountText))) return;
             _dirty = true;
             StatusText = "修改尚未保存，停止编辑后自动保存。";
@@ -111,10 +114,12 @@ public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
                 var touchOffsetMs = value.Value<int>("touch_offset_ms");
                 var bonusIndex = value.Value<string>("bonus_consumption") == "current" ? 0 : value.Value<int>("bonus_consumption") + 1;
                 var useCalibrationProfile = value.Value<bool>("use_calibration_profile");
-                var feedback = value["cooperative_game_timing_feedback"];
-                if (feedback is not null && feedback.Type != JTokenType.Boolean)
-                    throw new InvalidDataException("协力 FAST / LATE 微调开关必须为布尔值");
-                var cooperativeGameTimingFeedback = feedback?.Value<bool>() ?? false;
+                var tapFeedback = value["tap_feedback_enabled"] ?? value["cooperative_game_timing_feedback"];
+                if (tapFeedback is not null && tapFeedback.Type != JTokenType.Boolean)
+                    throw new InvalidDataException("判定反馈微调开关必须为布尔值");
+                var initialStep = value["tap_feedback_initial_step_ms"];
+                if (initialStep is not null && (initialStep.Type != JTokenType.Integer || initialStep.Value<long>() is < 30 or > 45))
+                    throw new InvalidDataException("判定反馈首次幅度必须为 30 到 45 ms 的整数");
                 var logging = value["disable_logging"];
                 if (logging is not null && logging.Type != JTokenType.Boolean)
                     throw new InvalidDataException("禁用日志开关必须为布尔值");
@@ -123,6 +128,9 @@ public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
                 if (framework is not null && framework.Type != JTokenType.Boolean)
                     throw new InvalidDataException("MaaFramework 日志开关必须为布尔值");
                 var frameworkLogging = framework?.Value<bool>() ?? false;
+                var fullScreenshots = value["full_performance_screenshots"];
+                if (fullScreenshots is not null && fullScreenshots.Type != JTokenType.Boolean)
+                    throw new InvalidDataException("完整演出截图开关必须为布尔值");
                 var retry = value["play_failure_retry_count"];
                 if (retry is not null && (retry.Type != JTokenType.Integer || retry.Value<long>() is < 0 or > 99))
                     throw new InvalidDataException("中途失败重试次数必须为 0 到 99 的整数");
@@ -133,9 +141,11 @@ public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
                 TouchOffsetMs = touchOffsetMs;
                 BonusIndex = bonusIndex;
                 UseCalibrationProfile = useCalibrationProfile;
-                CooperativeGameTimingFeedback = cooperativeGameTimingFeedback;
+                TapFeedbackEnabled = tapFeedback?.Value<bool>() ?? false;
+                TapFeedbackStepText = (initialStep?.Value<int>() ?? 45).ToString(CultureInfo.InvariantCulture);
                 DisableLogging = disableLogging;
                 FrameworkLogging = frameworkLogging;
+                FullPerformanceScreenshots = fullScreenshots?.Value<bool>() ?? false;
                 PlayFailureRetryCount = playFailureRetryCount;
             }
             TouchOffsetText = TouchOffsetMs.ToString(CultureInfo.InvariantCulture);
@@ -169,6 +179,12 @@ public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
         if (_loadFailed)
         {
             StatusText = "修改未保存：请先修复配置并刷新，不能覆盖读取失败的演奏设置。";
+            return;
+        }
+        if (!int.TryParse(TapFeedbackStepText, NumberStyles.None, CultureInfo.InvariantCulture, out var initialStep)
+            || initialStep is < 30 or > 45)
+        {
+            StatusText = "修改未保存：判定反馈首次幅度必须为 30 到 45 ms 的整数。";
             return;
         }
         if (_ready)
@@ -207,10 +223,13 @@ public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
                 ["touch_offset_ms"] = TouchOffsetMs,
                 ["bonus_consumption"] = BonusIndex == 0 ? new JValue("current") : new JValue(BonusIndex - 1),
                 ["use_calibration_profile"] = UseCalibrationProfile,
-                ["cooperative_game_timing_feedback"] = CooperativeGameTimingFeedback,
+                ["tap_feedback_enabled"] = TapFeedbackEnabled,
+                ["tap_feedback_initial_step_ms"] = initialStep,
                 ["disable_logging"] = DisableLogging, ["framework_logging"] = FrameworkLogging,
+                ["full_performance_screenshots"] = FullPerformanceScreenshots,
                 ["play_failure_retry_count"] = PlayFailureRetryCount
             };
+            value.Remove("cooperative_game_timing_feedback");
             value.Merge(edited);
             MaaPjskDiagnostics.Apply(DisableLogging);
             Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);

@@ -305,6 +305,9 @@ sys.exit(2 if mode == 'partial' else 0)
 """);
         var configDirectory = Path.Combine(AppContext.BaseDirectory, "config");
         Directory.CreateDirectory(configDirectory);
+        // 每次从测试目录的全新配置开始，后面再分别加载旧版和新版快照。
+        var savedPerformance = Path.Combine(configDirectory, "performance-settings.json");
+        File.Delete(savedPerformance);
         File.WriteAllText(Path.Combine(configDirectory, "chart-sync.json"), new JObject
         {
             ["child_exec"] = args[0], ["script_path"] = scriptPath, ["working_directory"] = fixture,
@@ -495,21 +498,49 @@ sys.exit(2 if mode == 'partial' else 0)
         }
         Require(performanceControl.GetVisualDescendants().OfType<ComboBox>().Count() == 2,
             "演奏设置必须提供引擎与每局体力选项");
-        Require(!new PerformanceSettingsUserControlModel().CooperativeGameTimingFeedback,
-            "协力 FAST / LATE 试验微调必须默认关闭");
         Require(!new PerformanceSettingsUserControlModel().FrameworkLogging,
             "新增框架流水与调试图必须默认关闭");
-        var feedbackCheckBox = performanceControl.GetVisualDescendants().OfType<CheckBox>().Single(checkBox =>
-            Equals(checkBox.Content, "协力演奏中按 FAST / LATE 微调（试验）"));
-        feedbackCheckBox.IsChecked = true;
+        Require(!performanceControl.GetVisualDescendants().OfType<CheckBox>().Any(checkBox =>
+            Equals(checkBox.Content, "协力演奏中按 FAST / LATE 微调（试验）")), "设置页只提供新版判定反馈");
+        var tapCheckBox = performanceControl.GetVisualDescendants().OfType<CheckBox>().Single(checkBox =>
+            Equals(checkBox.Content, "判定反馈微调"));
+        var tapStep = performanceControl.GetVisualDescendants().OfType<TextBox>().Single(box =>
+            box.Watermark == "30 到 45 的整数");
+        Require(!performance.TapFeedbackEnabled && tapStep.Text == "45", "普通单键微调初始设置为关闭、首次幅度 45 ms");
+        tapCheckBox.IsChecked = true;
+        tapStep.Text = "36";
         Dispatcher.UIThread.RunJobs();
-        Require(performance.CooperativeGameTimingFeedback, "试验微调复选框必须双向绑定设置值");
+        Require(performance.TapFeedbackEnabled, "判定反馈复选框必须双向绑定设置值");
         performance.EngineIndex = 1; performance.TouchOffsetMs = -23; performance.BonusIndex = 6;
         performance.UseCalibrationProfile = true;
         performance.SaveCommand.Execute(null);
-        var savedPerformance = Path.Combine(configDirectory, "performance-settings.json");
         var saved = JObject.Parse(File.ReadAllText(savedPerformance));
+        Require(saved.Value<bool>("tap_feedback_enabled") && saved.Value<int>("tap_feedback_initial_step_ms") == 36,
+            "真实反馈控件须将开关和整数幅度保存到 Agent 配置");
+        tapStep.Text = "46";
+        Dispatcher.UIThread.RunJobs();
+        performance.SaveCommand.Execute(null);
+        Require(!performance.FlushPending() && JObject.DeepEquals(saved, JObject.Parse(File.ReadAllText(savedPerformance))),
+            "非法首次幅度不能覆盖合法配置或启动任务");
+        tapStep.Text = "36";
+        Dispatcher.UIThread.RunJobs();
+        performance.SaveCommand.Execute(null);
         Require(saved.Value<bool?>("framework_logging") == false, "普通保存不得自动打开框架流水");
+        var fullScreenshotsCheckBox = performanceControl.GetVisualDescendants().OfType<CheckBox>().Single(checkBox =>
+            Equals(checkBox.Content, "保留完整演出截图（排障时开启）"));
+        Require(!performance.FullPerformanceScreenshots && fullScreenshotsCheckBox.IsChecked == false,
+            "默认采用按需截图");
+        fullScreenshotsCheckBox.IsChecked = true;
+        Dispatcher.UIThread.RunJobs();
+        Require(PerformanceSettingsUserControlModel.FlushBeforeTaskStart() && performance.FullPerformanceScreenshots
+            && JObject.Parse(File.ReadAllText(savedPerformance)).Value<bool>("full_performance_screenshots"),
+            "完整截图开关须双向绑定并在启动任务前写入 Agent 配置");
+        var screenshotsReload = new PerformanceSettingsUserControlModel();
+        screenshotsReload.RefreshCommand.Execute(null);
+        Require(screenshotsReload.FullPerformanceScreenshots, "重开设置页须恢复用户保存的完整截图选择");
+        fullScreenshotsCheckBox.IsChecked = false;
+        Dispatcher.UIThread.RunJobs();
+        performance.SaveCommand.Execute(null);
         var frameworkCheckBox = performanceControl.GetVisualDescendants().OfType<CheckBox>().Single(checkBox =>
             Equals(checkBox.Content, "MaaFramework 日志与调试图（排障时开启）"));
         frameworkCheckBox.IsChecked = true;
@@ -543,20 +574,37 @@ sys.exit(2 if mode == 'partial' else 0)
         performance.SaveCommand.Execute(null);
         Require(saved.Value<string>("engine") == "native" && saved.Value<int>("touch_offset_ms") == -23
             && saved.Value<int>("bonus_consumption") == 5
-            && saved.Value<bool>("cooperative_game_timing_feedback"), "设置必须真实保存为 Agent 可读取的配置");
+            && saved["cooperative_game_timing_feedback"] is null, "设置保存到 Agent 配置时只写入新版反馈");
         var reloaded = new PerformanceSettingsUserControlModel();
         reloaded.RefreshCommand.Execute(null);
-        Require(reloaded.TouchOffsetMs == -23 && reloaded.BonusIndex == 6 && reloaded.EngineIndex == 1
-                && reloaded.CooperativeGameTimingFeedback,
+        Require(reloaded.TapFeedbackEnabled && reloaded.TapFeedbackStepText == "36", "重新打开设置页须恢复普通单键微调幅度");
+        Require(reloaded.TouchOffsetMs == -23 && reloaded.BonusIndex == 6 && reloaded.EngineIndex == 1,
             "重新打开设置页必须还原保存值");
         var oldPerformance = (JObject)saved.DeepClone();
-        oldPerformance.Remove("cooperative_game_timing_feedback");
+        oldPerformance.Remove("tap_feedback_enabled");
+        oldPerformance.Remove("tap_feedback_initial_step_ms");
         oldPerformance.Remove("framework_logging");
+        oldPerformance.Remove("full_performance_screenshots");
         File.WriteAllText(savedPerformance, oldPerformance.ToString());
         reloaded.RefreshCommand.Execute(null);
-        Require(!reloaded.CooperativeGameTimingFeedback && reloaded.TouchOffsetMs == -23 && reloaded.BonusIndex == 6,
-            "旧配置缺少试验开关时须恢复为关闭并保留手动偏移和体力");
+        Require(!reloaded.TapFeedbackEnabled && reloaded.TapFeedbackStepText == "45", "缺少反馈设置时须默认关闭，首次幅度为 45 ms");
+        Require(reloaded.TouchOffsetMs == -23 && reloaded.BonusIndex == 6, "须保留手动偏移和体力");
         Require(!reloaded.FrameworkLogging, "旧配置缺少框架开关时须默认关闭");
+        Require(!reloaded.FullPerformanceScreenshots, "旧配置缺少截图选项时须按需保存");
+        oldPerformance["cooperative_game_timing_feedback"] = true;
+        oldPerformance["extension_test"] = 73;
+        File.WriteAllText(savedPerformance, oldPerformance.ToString());
+        reloaded.RefreshCommand.Execute(null);
+        Require(reloaded.TapFeedbackEnabled && reloaded.TapFeedbackStepText == "45", "已开启的旧开关须自动转到新版");
+        reloaded.SaveCommand.Execute(null);
+        var migrated = JObject.Parse(File.ReadAllText(savedPerformance));
+        Require(migrated.Value<bool>("tap_feedback_enabled") && migrated["cooperative_game_timing_feedback"] is null
+            && migrated.Value<int>("extension_test") == 73, "迁移须保留开启状态和扩展字段并移除旧键");
+        oldPerformance["tap_feedback_enabled"] = false;
+        File.WriteAllText(savedPerformance, oldPerformance.ToString());
+        reloaded.RefreshCommand.Execute(null);
+        Require(!reloaded.TapFeedbackEnabled, "已保存的新版关闭状态优先于旧开关");
+        oldPerformance.Remove("tap_feedback_enabled");
         foreach (var invalidFeedback in new JToken[] { new JValue("true"), new JValue(1), JValue.CreateNull() })
         {
             oldPerformance["cooperative_game_timing_feedback"] = invalidFeedback;
@@ -564,13 +612,14 @@ sys.exit(2 if mode == 'partial' else 0)
             reloaded.RefreshCommand.Execute(null);
             Require(reloaded.StatusText.Contains("开关必须为布尔值"), "设置页必须拒绝非布尔试验开关");
         }
-        performance.CooperativeGameTimingFeedback = false;
+        File.WriteAllText(savedPerformance, saved.ToString());
+        performance.TapFeedbackEnabled = false;
         performance.SaveCommand.Execute(null);
         var disabledPerformance = JObject.Parse(File.ReadAllText(savedPerformance));
-        Require(!disabledPerformance.Value<bool>("cooperative_game_timing_feedback")
+        Require(disabledPerformance.Value<bool?>("tap_feedback_enabled") == false && disabledPerformance["cooperative_game_timing_feedback"] is null
                 && disabledPerformance.Value<int>("touch_offset_ms") == -23,
             "关闭试验微调也须持久化，不能改写手动偏移");
-        performance.CooperativeGameTimingFeedback = true;
+        performance.TapFeedbackEnabled = true;
         performance.SaveCommand.Execute(null);
         var loggingCheckBox = performanceControl.GetVisualDescendants().OfType<CheckBox>().Single(checkBox =>
             Equals(checkBox.Content, "不写入任何日志"));

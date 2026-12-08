@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from project_sekai.performance_settings import PerformanceSettings
 from scripts import test_solo_live as cli
 from scripts.task_wake import ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, TaskWakeScope
 
@@ -143,7 +144,8 @@ class TaskWakeTests(unittest.TestCase):
             (root / 'config/instances').mkdir(parents=True)
             (root / 'config/instances/default.json').write_text(json.dumps({'AdbDevice': {
                 'AdbPath': 'offline-adb', 'AdbSerial': 'offline-not-a-device'}}), encoding='utf-8')
-            with patch.object(sys, 'argv', ['test_solo_live.py', '--mfa-root', str(root)]), \
+            saved = PerformanceSettings(disable_logging=True, tap_feedback_enabled=True, tap_feedback_initial_step_ms=38)
+            with patch.object(sys, 'argv', ['test_solo_live.py', '--mfa-root', str(root), '--engine', 'native']), \
                     patch.object(sys, 'path', list(sys.path)), patch.dict(os.environ, {}), \
                     patch('scripts.task_wake.TaskWakeScope', return_value=scope), \
                     patch.object(cli, 'controller_options', return_value={}), \
@@ -151,12 +153,15 @@ class TaskWakeTests(unittest.TestCase):
                     patch('maa.resource.Resource', return_value=resource), patch('maa.tasker.Tasker', return_value=tasker), \
                     patch('maa.agent_client.AgentClient', return_value=client), \
                     patch('project_sekai.maa_device.MaaDevice'), \
-                    patch('project_sekai.diagnostics.load_policy', return_value=SimpleNamespace(disable_logging=True, framework_logging=False)), \
+                    patch('project_sekai.diagnostics.load_policy', return_value=saved), \
                     patch('project_sekai.diagnostics.make_directory'), \
                     patch('subprocess.run', return_value=SimpleNamespace(returncode=0)), \
-                    patch('subprocess.Popen', return_value=agent), contextlib.redirect_stdout(io.StringIO()):
+                    patch('subprocess.Popen', return_value=agent) as launch, contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(RuntimeError) as raised:
                     cli.main()
+                snapshot = json.loads(launch.call_args.kwargs['env']['MAAPJSK_TEST_PERFORMANCE_JSON'])
+                self.assertTrue(snapshot['tap_feedback_enabled'])
+                self.assertEqual(snapshot['tap_feedback_initial_step_ms'], 38)
         self.assertIs(raised.exception, disconnected)
         self.assertEqual(order, ['disconnect', 'agent_exit'])
         self.assertFalse(scope.active)

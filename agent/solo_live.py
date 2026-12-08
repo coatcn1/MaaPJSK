@@ -27,12 +27,18 @@ def load_performance(root: Path):
         temporary = json.loads(override)
         if temporary.get("bonus_consumption") != 0 and os.environ.get("MAAPJSK_TEST_ALLOW_STAMINA") != "1":
             raise ValueError("独立验收只允许 0 体力")
-        settings = PerformanceSettings(**temporary).validate()
+        settings = PerformanceSettings.from_options(temporary)
         if settings.engine not in {"legacy", "native"} or not -300 <= settings.touch_offset_ms <= 300:
             raise ValueError("独立验收演奏设置无效")
     from project_sekai.diagnostics import configure
-    configure(settings.disable_logging)
+    configure(settings.disable_logging, full_performance_screenshots=settings.full_performance_screenshots)
     return settings
+
+
+def tap_feedback_options(settings):
+    if settings.engine == "native" and getattr(settings, "tap_feedback_enabled", False):
+        return {"tap_feedback_initial_step_ms": settings.tap_feedback_initial_step_ms}
+    return {}
 
 
 def create_workflow(context, root: Path):
@@ -148,13 +154,17 @@ class ProjectSekaiSoloLive(CustomAction):
                 if profile is None:
                     raise RuntimeError(f"当前设备的 {settings['difficulty'].upper()} 尚无已验证 Native 校准配置，请先运行 Native 谱面校准任务")
             offset = performance.touch_offset_ms + (profile["offset_ms"] if profile else 0)
-            visible_log(context, f"演奏设置：{performance.engine}；实际触控偏移 {offset} ms；{'已加载校准配置' if profile else '使用手动偏移'}")
+            tap_options = tap_feedback_options(performance)
+            feedback_status = f"开（首次 {tap_options['tap_feedback_initial_step_ms']} ms）" if tap_options else "关"
+            visible_log(context, f"演奏设置：{performance.engine}；实际触控偏移 {offset} ms；"
+                        f"{'已加载校准配置' if profile else '使用手动偏移'}；判定反馈微调：{feedback_status}")
             workflow.run(settings["count"], settings["difficulty"], settings["song_mode"], offset,
                          bonus_consumption=performance.bonus_consumption, recovery_mode=settings["recovery_mode"],
                          recovery_count=settings.get("recovery_count", 1), engine=performance.engine,
                          latency_offsets=profile.get("latency_offsets", {}) if profile else None,
                          calibration_profile=profile,
                          play_failure_retry_count=retry_limit,
+                         **tap_options,
                          **({"song_name": settings["song_name"]} if settings["song_mode"] == "specified" else {}))
             outcome = 'succeeded'
             return True

@@ -204,7 +204,6 @@ class RoomSearchTests(unittest.TestCase):
         w.prepare_task_bonus = Mock()
         w.ensure_bonus_available = Mock()
         w.begin_performance_trace = Mock()
-        w.prepare_game_timing_feedback = lambda report, *_: report.update(game_timing_feedback={})
         w.make_report_directory = Mock()
         def reports_bounded(*_):
             if w.make_report_directory.call_count > 5:

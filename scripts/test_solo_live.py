@@ -117,12 +117,15 @@ def _run(arguments):
     performance = PerformanceSettings(engine=arguments.engine, touch_offset_ms=arguments.offset_ms or 0,
                                       bonus_consumption=int(arguments.bonus_consumption),
                                       use_calibration_profile=arguments.use_calibration_profile,
-                                      disable_logging=saved.disable_logging, framework_logging=saved.framework_logging)
+                                      tap_feedback_enabled=saved.tap_feedback_enabled,
+                                      tap_feedback_initial_step_ms=saved.tap_feedback_initial_step_ms,
+                                      disable_logging=saved.disable_logging, framework_logging=saved.framework_logging,
+                                      full_performance_screenshots=saved.full_performance_screenshots)
     if arguments.calibrate:
-        saved = PerformanceSettings.load(runtime / "config/performance-settings.json")
         performance = PerformanceSettings(engine="native", touch_offset_ms=saved.touch_offset_ms,
                                           bonus_consumption=int(arguments.bonus_consumption), use_calibration_profile=False,
-                                          disable_logging=saved.disable_logging, framework_logging=saved.framework_logging)
+                                          disable_logging=saved.disable_logging, framework_logging=saved.framework_logging,
+                                          full_performance_screenshots=saved.full_performance_screenshots)
     environment = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
                        MAAPJSK_TEST_PERFORMANCE_JSON=json.dumps(asdict(performance)))
     from project_sekai.diagnostics import FRAMEWORK_LOGGING_ENV, framework_logging_enabled

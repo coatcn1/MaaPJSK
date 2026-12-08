@@ -251,6 +251,13 @@ class OneShotTests(unittest.TestCase):
             create.return_value.run.assert_called_once_with("master", -51, engine="native")
         context, argv = self.configuration()
         with patch.object(agent, "load_performance", return_value=SimpleNamespace(
+                engine="native", touch_offset_ms=-51, use_calibration_profile=False,
+                tap_feedback_enabled=True, tap_feedback_initial_step_ms=31)), \
+                patch.object(agent, "create_workflow") as create, patch.object(agent, "visible_log"):
+            self.assertTrue(agent.ProjectSekaiOneShotLive().run(context, argv))
+            create.return_value.run.assert_called_once_with("master", -51, engine="native", tap_feedback_initial_step_ms=31)
+        context, argv = self.configuration()
+        with patch.object(agent, "load_performance", return_value=SimpleNamespace(
                 engine="native", use_calibration_profile=True)), \
                 patch.object(agent, "create_workflow") as create, patch.object(agent, "visible_log"):
             self.assertFalse(agent.ProjectSekaiOneShotLive().run(context, argv))

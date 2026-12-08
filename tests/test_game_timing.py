@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from project_sekai.game_timing import (COMBO_AREA, JUDGEMENT_AREA, TIMING_AREA,
-                                       GameTimingGuard, GameTimingTemplates)
+                                       GameTimingTemplates)
 from project_sekai.song_identity import write_image
 
 
@@ -16,185 +16,6 @@ def glyph(text):
     mask = np.zeros((33, 160 if text == 'PERFECT' else 145 if text == 'GREAT' else 75), np.uint8)
     cv2.putText(mask, text, (3, 25), cv2.FONT_HERSHEY_SIMPLEX, .65, 255, 2, cv2.LINE_8)
     return mask
-
-
-def evidence(direction='fast', signature='1', judgement='great', reason='confirmed'):
-    return {'direction': direction, 'judgement': judgement,
-            'combo_signature': signature, 'reason': reason}
-
-
-class GameTimingGuardTests(unittest.TestCase):
-    def test_three_normal_intervals_adjust_only_future_phase_with_pjsk_sign(self):
-        for direction, expected in [('fast', 5), ('late', -5)]:
-            guard = GameTimingGuard()
-            self.assertIsNone(guard.observe(evidence(direction, '1'), 1))
-            self.assertIsNone(guard.observe(evidence(direction, '2'), 3))
-            adjustment = guard.observe(evidence(direction, '3'), 5)
-            self.assertEqual(guard.correction_ms, expected)
-            self.assertEqual((adjustment['old_ms'], adjustment['new_ms'], adjustment['evidence_count']),
-                             (0, expected, 3))
-            self.assertEqual(guard.streak, 0)
-            self.assertEqual(guard.report['correction_ms'], expected)
-
-    def test_mixed_direction_starts_a_new_three_sample_streak(self):
-        guard = GameTimingGuard()
-        for index, direction in enumerate(['fast', 'fast', 'late', 'fast', 'fast']):
-            self.assertIsNone(guard.observe(evidence(direction, str(index)), index * 2))
-        self.assertEqual(guard.correction_ms, 0)
-        self.assertIsNotNone(guard.observe(evidence('fast', 'last'), 10))
-        self.assertEqual(guard.correction_ms, 5)
-
-    def test_perfect_conflicts_and_unknown_life_clear_prior_window(self):
-        invalid = [evidence(None, '3', 'perfect', 'perfect_confirmed'),
-                   evidence(None, '3', 'great', 'direction_conflict'),
-                   evidence(None, '3', None, 'judgement_conflict'),
-                   evidence(None, None, None, 'life_hud_unknown'),
-                   evidence(None, None, None, 'life_zero')]
-        for rejected in invalid:
-            guard = GameTimingGuard()
-            guard.observe(evidence('fast', '1'), 0)
-            guard.observe(evidence('fast', '2'), 2)
-            self.assertIsNone(guard.observe(rejected, 4))
-            self.assertEqual(guard.streak, 0)
-            guard.observe(evidence('fast', '4'), 6)
-            self.assertIsNone(guard.observe(evidence('fast', '5'), 8))
-            self.assertEqual(guard.correction_ms, 0)
-            guard.observe(evidence('fast', '6'), 10)
-            self.assertEqual(guard.correction_ms, 5)
-
-    def test_disappeared_text_and_unconfirmed_combo_do_not_vote_but_preserve_window(self):
-        unknowns = [evidence(None, None, None, 'great_unconfirmed'),
-                    evidence(None, None, 'great', 'direction_unconfirmed'),
-                    evidence(None, None, 'great', 'combo_unconfirmed')]
-        for unknown in unknowns:
-            guard = GameTimingGuard()
-            guard.observe(evidence('fast', '1'), 0)
-            self.assertIsNone(guard.observe(unknown, 2))
-            self.assertEqual(guard.streak, 1)
-            guard.observe(evidence('fast', '2'), 4)
-            self.assertIsNone(guard.observe(unknown, 6))
-            self.assertEqual(guard.streak, 2)
-            adjustment = guard.observe(evidence('fast', '3'), 8)
-            self.assertEqual(guard.correction_ms, 5)
-            self.assertEqual([row['elapsed_s'] for row in adjustment['evidence']], [0, 4, 8])
-
-    def test_window_expires_old_votes_despite_regular_unknown_observations(self):
-        guard = GameTimingGuard()
-        guard.observe(evidence('fast', 'old-1'), 0)
-        guard.observe(evidence('fast', 'old-2'), 2)
-        for elapsed in range(4, 16, 2):
-            guard.observe(evidence(None, None, None, 'great_unconfirmed'), elapsed)
-        self.assertIsNone(guard.observe(evidence('fast', 'new-1'), 16))
-        self.assertEqual(guard.streak, 1)
-        self.assertEqual(guard.correction_ms, 0)
-        guard.observe(evidence('fast', 'new-2'), 18)
-        adjustment = guard.observe(evidence('fast', 'new-3'), 20)
-        self.assertEqual([row['combo_signature'] for row in adjustment['evidence']], ['new-1', 'new-2', 'new-3'])
-
-    def test_twelve_second_boundary_is_inclusive(self):
-        guard = GameTimingGuard()
-        for elapsed in range(0, 14, 2):
-            item = evidence('fast', str(elapsed)) if elapsed in (0, 6, 12) else evidence(None, None, None, 'great_unconfirmed')
-            adjustment = guard.observe(item, elapsed)
-        self.assertEqual(guard.correction_ms, 5)
-        self.assertEqual([row['elapsed_s'] for row in adjustment['evidence']], [0, 6, 12])
-
-    def test_adjustments_consume_votes_and_respect_six_second_cooldown(self):
-        guard = GameTimingGuard()
-        for index in range(3):
-            first = guard.observe(evidence('fast', f'first-{index}'), index * 2)
-        self.assertEqual(first['elapsed_s'], 4)
-        self.assertEqual(guard.correction_ms, 5)
-        self.assertIsNone(guard.observe(evidence('fast', 'second-1'), 6))
-        self.assertIsNone(guard.observe(evidence('fast', 'second-2'), 8))
-        self.assertEqual(guard.correction_ms, 5)
-        second = guard.observe(evidence('fast', 'second-3'), 10)
-        self.assertEqual(second['elapsed_s'] - first['elapsed_s'], 6)
-        self.assertEqual(guard.correction_ms, 10)
-        first_signatures = {row['combo_signature'] for row in first['evidence']}
-        second_signatures = {row['combo_signature'] for row in second['evidence']}
-        self.assertTrue(first_signatures.isdisjoint(second_signatures))
-        self.assertEqual([row['direction'] for row in second['evidence']], ['fast'] * 3)
-
-    def test_opposite_valid_direction_discards_prior_window_across_text_gaps(self):
-        guard = GameTimingGuard()
-        guard.observe(evidence('fast', 'fast-1'), 0)
-        guard.observe(evidence('fast', 'fast-2'), 2)
-        guard.observe(evidence('late', 'late-1'), 4)
-        self.assertEqual(guard.streak, 1)
-        guard.observe(evidence(None, None, None, 'direction_unconfirmed'), 6)
-        self.assertIsNone(guard.observe(evidence('late', 'late-2'), 8))
-        adjustment = guard.observe(evidence('late', 'late-3'), 10)
-        self.assertEqual(guard.correction_ms, -5)
-        self.assertEqual([row['combo_signature'] for row in adjustment['evidence']], ['late-1', 'late-2', 'late-3'])
-        self.assertEqual([row['direction'] for row in adjustment['evidence']], ['late'] * 3)
-
-    def test_same_frame_short_interval_and_backwards_time_do_not_accumulate(self):
-        guard = GameTimingGuard()
-        guard.observe(evidence('fast', '1'), 10)
-        for elapsed in (10, 11, 9, float('nan'), float('inf')):
-            self.assertIsNone(guard.observe(evidence('fast', 'different'), elapsed))
-        self.assertEqual((guard.streak, len(guard.report['observations'])), (1, 1))
-        guard.observe(evidence('fast', '2'), 12)
-        self.assertEqual(guard.streak, 2)
-        self.assertEqual(guard.correction_ms, 0)
-
-    def test_unchanged_combo_cannot_accumulate_even_across_normal_intervals(self):
-        guard = GameTimingGuard()
-        for elapsed in range(0, 12, 2):
-            self.assertIsNone(guard.observe(evidence('fast', 'same-combo'), elapsed))
-        self.assertEqual(guard.correction_ms, 0)
-        self.assertEqual(guard.report['latest_observation']['reason'], 'unchanged_combo')
-
-    def test_unknown_frame_does_not_make_old_combo_fresh_again(self):
-        guard = GameTimingGuard()
-        guard.observe(evidence('fast', 'old'), 0)
-        guard.observe(evidence(None, None, None, 'great_unconfirmed'), 2)
-        guard.observe(evidence('fast', 'old'), 4)
-        self.assertEqual(guard.streak, 0)
-        self.assertEqual(guard.report['latest_observation']['reason'], 'unchanged_combo')
-        guard.observe(evidence('fast', 'new-1'), 6)
-        self.assertIsNone(guard.observe(evidence('fast', 'new-2'), 8))
-        self.assertEqual(guard.correction_ms, 0)
-        guard.observe(evidence('fast', 'new-3'), 10)
-        self.assertEqual(guard.correction_ms, 5)
-
-    def test_long_gap_requires_three_fresh_normal_samples(self):
-        guard = GameTimingGuard()
-        guard.observe(evidence('fast', '1'), 0)
-        guard.observe(evidence('fast', '2'), 2)
-        self.assertIsNone(guard.observe(evidence('fast', '3'), 6))
-        self.assertEqual(guard.streak, 1)
-        self.assertIsNone(guard.observe(evidence('fast', '4'), 8))
-        self.assertEqual(guard.correction_ms, 0)
-        guard.observe(evidence('fast', '5'), 10)
-        self.assertEqual(guard.correction_ms, 5)
-
-    def test_cumulative_limit_reverse_recovery_and_new_round_are_independent(self):
-        for direction, expected, reverse in [('fast', 60, 'late'), ('late', -60, 'fast')]:
-            guard = GameTimingGuard()
-            for index in range(42):
-                guard.observe(evidence(direction, str(index)), index * 2)
-                self.assertLessEqual(abs(guard.correction_ms), 60)
-            self.assertEqual(guard.correction_ms, expected)
-            self.assertEqual(len(guard.report['adjustments']), 12)
-            self.assertTrue(all(abs(row['new_ms'] - row['old_ms']) == 5 for row in guard.report['adjustments']))
-            for index in range(42, 45):
-                guard.observe(evidence(reverse, str(index)), index * 2)
-            self.assertEqual(guard.correction_ms, expected - (5 if expected > 0 else -5))
-            new_round = GameTimingGuard()
-            self.assertEqual(new_round.correction_ms, 0)
-            self.assertEqual(new_round.report['adjustments'], [])
-            self.assertEqual(new_round.report['observations'], [])
-
-    def test_long_round_observation_storage_is_bounded_without_changing_feedback(self):
-        guard = GameTimingGuard()
-        for index in range(4100):
-            guard.observe(evidence('fast', str(index)), index * 2)
-        self.assertEqual(len(guard.report['observations']), 4096)
-        self.assertEqual(guard.report['dropped_observations'], 4)
-        self.assertEqual(guard.correction_ms, 60)
-        self.assertEqual(guard.report['latest_observation']['elapsed_s'], 8198)
 
 
 class GameTimingTemplateTests(unittest.TestCase):
@@ -228,12 +49,9 @@ class GameTimingTemplateTests(unittest.TestCase):
     def test_direction_or_great_alone_and_missing_combo_cannot_change_phase(self):
         cases = [self.frame(judgement=None), self.frame(direction=None), self.frame(combo=None)]
         for frame in cases:
-            guard = GameTimingGuard()
             for index in range(3):
                 observed = self.detector.observe(frame)
                 self.assertIsNone(observed['direction'])
-                guard.observe(observed, index * 2)
-            self.assertEqual(guard.correction_ms, 0)
 
     def test_both_directions_above_threshold_conflict_even_with_large_score_margin(self):
         scores = iter([1., .91, 1., 0.])
@@ -247,12 +65,6 @@ class GameTimingTemplateTests(unittest.TestCase):
         self.assertIsNone(observed['direction'])
         self.assertEqual(observed['judgement'], 'perfect')
         self.assertEqual(observed['reason'], 'perfect_confirmed')
-        guard = GameTimingGuard()
-        guard.observe(evidence('fast', '1'), 0)
-        guard.observe(evidence('fast', '2'), 2)
-        guard.observe(observed, 4)
-        self.assertEqual(guard.streak, 0)
-        self.assertEqual(guard.correction_ms, 0)
 
     def test_great_perfect_both_above_threshold_are_conflicting_judgements(self):
         scores = iter([1., 0., 1., .95])

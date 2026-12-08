@@ -13,7 +13,7 @@ from project_sekai.failure_summary import attach_failure_summary, finish_failure
 from project_sekai.maa_device import MaaDevice
 from project_sekai.game_login import GameLogin
 from project_sekai.song_identity import COOPERATIVE_DIFFICULTIES
-from solo_live import load_performance, re_integer
+from solo_live import load_performance, re_integer, tap_feedback_options
 
 
 _SETTINGS: dict[int, dict] = {}
@@ -115,26 +115,25 @@ class ProjectSekaiCooperativeLive(CustomAction):
             summary = attach_failure_summary(root, getattr(argv, 'custom_action_param', ''), 'cooperative', retry_limit)
             if summary is not None:
                 summary.update({'target_rounds': settings['count']})
-            if type(performance.cooperative_game_timing_feedback) is not bool:
-                raise ValueError("协力 FAST / LATE 微调开关必须为布尔值")
             # 单人 Profile 尚未验证协力链路；显式失败，不能静默复用或忽略用户的校准开关。
             if performance.engine == "native" and performance.use_calibration_profile:
                 raise RuntimeError("协力尚无独立验收的校准配置，请在演奏设置中关闭自动使用校准配置后采用手动偏移")
             workflow = create_workflow(context, root)
             if summary is not None:
                 workflow.failure_retry_changed = summary.update
-            feedback_status = "开" if performance.cooperative_game_timing_feedback else "关"
+            tap_options = tap_feedback_options(performance)
+            feedback_status = ("开" if tap_options else "关")
             try:
                 visible_log(context, f"协力演奏设置：{performance.engine}；手动触控偏移 {performance.touch_offset_ms} ms；"
-                            f"FAST / LATE 微调（试验）：{feedback_status}")
+                            f"普通单键判定反馈：{feedback_status}")
             except Exception:
                 # 初始日志 IPC 不属于配置或游戏证据，失效不能取消已经合法的演出任务。
                 pass
             workflow.run(settings["count"], settings["difficulty"], settings["song_mode"], performance.touch_offset_ms,
                          room=settings["room"], bonus_consumption=performance.bonus_consumption,
                          recovery_mode=settings["recovery_mode"], recovery_count=settings.get("recovery_count", 1),
-                         engine=performance.engine, game_timing_feedback=performance.cooperative_game_timing_feedback,
-                         play_failure_retry_count=retry_limit)
+                         engine=performance.engine,
+                         play_failure_retry_count=retry_limit, **tap_options)
             outcome = 'succeeded'
             return True
         except InterruptedError:

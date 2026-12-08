@@ -16,7 +16,6 @@ import numpy as np
 
 from .diagnostics import write_json as _write_json, make_directory, enabled
 from .chart_player import compile_touches
-from .game_timing import GameTimingGuard, GameTimingTemplates
 from .life_monitor import LifeDepleted, LifeGuard, ZeroLifeTemplate
 from .failure_retry import FailureRetryBudget
 from .game_login import GameLogin
@@ -156,49 +155,8 @@ class CooperativeLive(SoloLive):
                                              bonus_reader=self.read_available_bonus)
         self.current_report = None
         self.matched = False
-        self.game_timing_config = template_config.parent / "game-timing-templates.json"
-        self.game_timing_guard = None
-        self.game_timing_templates = None
         self.entry_notice_guard = os.environ.get("MAAPJSK_COOPERATIVE_ENTRY_NOTICE_GUARD") != "0"
         self.room_search_guard = os.environ.get("MAAPJSK_COOPERATIVE_ROOM_SEARCH_GUARD") != "0"
-
-    def prepare_game_timing_feedback(self, report, enabled, engine):
-        self.game_timing_guard = None
-        self.game_timing_detector_failed = False
-        status = "disabled" if not enabled else "unsupported_engine"
-        if enabled and engine == "native":
-            try:
-                if self.game_timing_templates is None:
-                    self.game_timing_templates = GameTimingTemplates.load(self.game_timing_config)
-                self.game_timing_guard = GameTimingGuard()
-                report["game_timing_feedback"] = self.game_timing_guard.report
-                return
-            except (OSError, KeyError, TypeError, ValueError) as error:
-                # 可选判定模板不可用时维持原输入相位，不能让一局演出因此中止。
-                status = "templates_unavailable"
-                report["game_timing_feedback_error"] = f"{type(error).__name__}: {error}"
-        report["game_timing_feedback"] = {"enabled": enabled, "effective": False,
-                                          "status": status, "correction_ms": 0.}
-
-    def observe_game_timing_feedback(self, frame, elapsed, sample):
-        guard = getattr(self, "game_timing_guard", None)
-        if guard is None or getattr(self, "game_timing_detector_failed", False):
-            return
-        began = time.perf_counter()
-        try:
-            if sample.get("playfield_visible") and not self.life_guard.zero_streak:
-                evidence = self.game_timing_templates.observe(frame)
-            else:
-                evidence = {"direction": None, "judgement": None, "reason": "life_hud_unconfirmed_or_zero"}
-            guard.observe(evidence, elapsed)
-            sample["game_timing"] = dict(guard.report.get("latest_observation", {}))
-        except Exception as error:
-            # 判定反馈失效时冻结已生效的修正；触控与生命保护继续按原生命周期执行。
-            self.game_timing_detector_failed = True
-            guard.report.update(status="recognition_failed", error=f"{type(error).__name__}: {error}")
-        finally:
-            cost_ms = (time.perf_counter() - began) * 1000
-            guard.report["max_detection_cost_ms"] = max(cost_ms, guard.report.get("max_detection_cost_ms", 0.))
 
     def score(self, frame, page):
         return self.navigator.match(frame, page, PAGE_AREAS.get(page))[0]
@@ -1696,7 +1654,7 @@ class CooperativeLive(SoloLive):
         if requested_at - guard.last_sample_at < PLAY_OBSERVATION_INTERVAL:
             return
         guard.last_sample_at = requested_at
-        frame = self.screenshot() if frame is None else self.check_observation_frame(frame)
+        frame, completed_at = self.checked_play_frame(frame)
         elapsed = requested_at - self.life_epoch
         if elapsed < 8:
             self.life_frames.append((elapsed, frame))
@@ -1733,7 +1691,7 @@ class CooperativeLive(SoloLive):
                 self.last_report["life_zero_elapsed_s"] = elapsed
                 raise LifeDepleted("协力连续两帧生命零，释放触点后返回模拟器主页；本局不计数")
         finally:
-            self.observe_game_timing_feedback(frame, elapsed, sample)
+            self.observe_tap_feedback(frame, requested_at, completed_at, sample.get("playfield_visible", False))
             self.record_performance_trace(elapsed, previous_samples, zero_template_score=sample.get("zero_template_score"))
 
     def settlement_page(self, frame):
@@ -1888,7 +1846,7 @@ class CooperativeLive(SoloLive):
             if personal:
                 result_wait_started = result_wait_started or time.monotonic()
                 candidate = self.read_result(frame)
-                write_image(directory / "personal-result-last.png", frame)
+                self.record_settlement_screenshot(directory / "personal-result-last.png", frame)
                 if candidate is not None:
                     values = candidate.to_dict()
                     report.setdefault("result_readings", [])
@@ -1955,7 +1913,7 @@ class CooperativeLive(SoloLive):
                 result_skipped = True
                 self.safe_log("协力个人判定暂未完整读取：保留证据并继续结算")
             if index < 40:
-                write_image(directory / f"settlement-{index:02d}.png", frame)
+                self.record_settlement_screenshot(directory / f"settlement-{index:02d}.png", frame)
                 index += 1
             # 与单人结算保持一致：加速后重新取帧，成绩先持久化，再用 BACK 推进到实际主页。
             self.device.tap(1279, 719)
@@ -1982,35 +1940,23 @@ class CooperativeLive(SoloLive):
         raise TimeoutError("协力结算或返回主页超时")
 
     def save_evidence(self, report, directory):
-        self.save_opening_evidence(report, directory)
-        self.save_preplay_life_evidence(report, directory)
-        self.save_recovery_evidence(report, directory)
-        self.finish_performance_trace(report, directory)
-        for attribute, name in (("loading_frame", "loading.png"), ("final_frame", "final-cover.png"),
-                                ("identity_problem_frame", "identity-unconfirmed.png"),
-                                ("playback_candidate_frame", "playfield-candidate.png"),
-                                ("playback_interrupted_frame", "playback-interrupted.png"),
-                                ("life_zero_frame", "life-zero.png")):
-            frame = getattr(self, attribute, None)
-            if frame is not None:
+        detailed = super().save_evidence(report, directory, extra_images=(
+            ("playback_candidate_frame", "playfield-candidate.png"),
+            ("playback_interrupted_frame", "playback-interrupted.png"),
+            ("life_zero_frame", "life-zero.png"),
+        ))
+        if detailed:
+            self.save_recovery_evidence(report, directory)
+            for index, (when, frame) in enumerate(getattr(self, "life_recent_frames", ())):
+                name = f"life-recent-{index:02d}.png"
                 write_image(directory / name, frame)
-                delattr(self, attribute)
-        self.save_anchor_evidence(report, directory)
-        for index, (when, frame) in enumerate(self.life_frames):
-            name = f"life-frame-{index:02d}.png"
-            write_image(directory / name, frame)
-            report.setdefault("life_frames", []).append({"elapsed_s": when, "path": name})
-        self.life_frames = []
-        for index, (when, frame) in enumerate(getattr(self, "life_recent_frames", [])):
-            name = f"life-recent-{index:02d}.png"
-            write_image(directory / name, frame)
-            report.setdefault("life_recent_frames", []).append({"elapsed_s": when, "path": name})
-        for index, (sample, hud, judgement) in enumerate(getattr(self, "life_sample_images", [])):
-            names = {"hud_path": f"life-sample-{index:03d}-hud.png",
-                     "judgement_path": f"life-sample-{index:03d}-judgement.png"}
-            write_image(directory / names["hud_path"], hud)
-            write_image(directory / names["judgement_path"], judgement)
-            report.setdefault("life_samples", []).append({**sample, **names})
+                report.setdefault("life_recent_frames", []).append({"elapsed_s": when, "path": name})
+            for index, (sample, hud, judgement) in enumerate(getattr(self, "life_sample_images", ())):
+                names = {"hud_path": f"life-sample-{index:03d}-hud.png",
+                         "judgement_path": f"life-sample-{index:03d}-judgement.png"}
+                write_image(directory / names["hud_path"], hud)
+                write_image(directory / names["judgement_path"], judgement)
+                report.setdefault("life_samples", []).append({**sample, **names})
         self.life_recent_frames, self.life_sample_images = deque(maxlen=8), deque(maxlen=240)
 
     @staticmethod
@@ -2019,15 +1965,14 @@ class CooperativeLive(SoloLive):
             raise RuntimeError("协力输入派发、设备执行或本轮释放不完整，不能计入完成")
 
     def run(self, count, difficulty, song_mode, offset_ms=0, *, room="free", bonus_consumption="current",
-            recovery_mode="off", recovery_count=1, engine="legacy", max_rematches=3, game_timing_feedback=False,
-            play_failure_retry_count=0):
+            recovery_mode="off", recovery_count=1, engine="legacy", max_rematches=3,
+            play_failure_retry_count=0, tap_feedback_initial_step_ms=None):
         self.failure_retry_budget = FailureRetryBudget(
             play_failure_retry_count, on_change=getattr(self, 'failure_retry_changed', None))
         if (type(count) is not int or not 1 <= count <= 999 or difficulty not in COOPERATIVE_DIFFICULTIES
                 or song_mode not in {"current", "random"} or room not in {"free", "veteran"}
                 or type(offset_ms) is not int or not -300 <= offset_ms <= 300
-                or engine not in {"legacy", "native"} or type(max_rematches) is not int or not 0 <= max_rematches <= 3
-                or type(game_timing_feedback) is not bool):
+                or engine not in {"legacy", "native"} or type(max_rematches) is not int or not 0 <= max_rematches <= 3):
             raise ValueError("协力任务选项无效")
         if bonus_consumption != "current" and (type(bonus_consumption) is not int or not 0 <= bonus_consumption <= 10):
             raise ValueError("体力消耗只能沿用游戏设置或指定 0 到 10")
@@ -2096,9 +2041,7 @@ class CooperativeLive(SoloLive):
                     make_directory(attempt_dir, )
                     self.current_directory = attempt_dir
                     self.begin_performance_trace()
-                    self.prepare_game_timing_feedback(report, game_timing_feedback, engine)
                     attempt_report = {"attempt": attempt + 1, "status": "preparing"}
-                    attempt_report["game_timing_feedback"] = report["game_timing_feedback"]
                     report["attempts"].append(attempt_report)
                     try:
                         if not (self.resume_selection or self.resume_stage):
@@ -2126,14 +2069,12 @@ class CooperativeLive(SoloLive):
                             report["chart"].update(duration=chart.duration, planned_actions=len(events))
                             if engine == "native":
                                 from .native_player import NativePlayer
-                                feedback_options = ({"game_timing_correction": lambda guard=self.game_timing_guard: guard.correction_ms}
-                                                    if self.game_timing_guard is not None else {})
                                 native_player = NativePlayer(self.device.controller, events, attempt_dir, self.stop_requested,
                                                              idle_observer=lambda: self.observe_play_state(attempt_dir),
                                                              observation_interval=PLAY_OBSERVATION_INTERVAL,
                                                              observation_budget=.30,
                                                              **self.native_observation_options(attempt_dir),
-                                                             **feedback_options)
+                                                             **self.tap_feedback_options(attempt_report, chart, tap_feedback_initial_step_ms))
                                 report["playback"] = native_player.report
                                 native_player.prepare()
                             return chart
@@ -2160,7 +2101,7 @@ class CooperativeLive(SoloLive):
                         playback_error = None
                         try:
                             if native_player is not None:
-                                native_player.play(epoch, offset_ms)
+                                self.play_native(native_player, epoch, offset_ms)
                             else:
                                 self.play(events, epoch, offset_ms, report, attempt_dir)
                         except Exception as error:

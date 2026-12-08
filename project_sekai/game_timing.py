@@ -11,7 +11,6 @@ import numpy as np
 from .song_identity import read_image
 
 
-GAME_TIMING_FEEDBACK_VERSION = 1
 TIMING_AREA = (555, 383, 727, 424)
 JUDGEMENT_AREA = (535, 421, 750, 469)
 COMBO_AREA = (980, 270, 1200, 367)
@@ -101,76 +100,3 @@ class GameTimingTemplates:
         return {"direction": direction if reason == "confirmed" else None,
                 "judgement": None if reason == "judgement_conflict" else "perfect" if reason == "perfect_confirmed" else "great" if scores["great"] >= self.threshold else None,
                 "scores": scores, "combo_signature": signature, "reason": reason}
-
-
-class GameTimingGuard:
-    def __init__(self):
-        self.correction_ms = 0.
-        self.last_elapsed = None
-        self.last_signature = None
-        self.direction = None
-        self.streak = 0
-        self.evidence = []
-        self.last_adjustment_elapsed = None
-        self.report = {"version": GAME_TIMING_FEEDBACK_VERSION, "enabled": True, "effective": True,
-                       "status": "observing", "source": "game_fast_late_and_great_templates",
-                       "sample_interval_s": 2., "required_streak": 3, "step_ms": 5., "limit_ms": 60.,
-                       "evidence_window_s": 12., "adjustment_interval_s": 6.,
-                       "correction_ms": 0., "observations": [], "adjustments": [], "dropped_observations": 0}
-
-    def observe(self, evidence, elapsed):
-        elapsed = float(elapsed)
-        if not math.isfinite(elapsed) or (self.last_elapsed is not None and elapsed - self.last_elapsed < 2. - 1e-6):
-            return None
-        if self.last_elapsed is not None and elapsed - self.last_elapsed > 3.5:
-            self.direction, self.streak, self.evidence = None, 0, []
-        self.last_elapsed = elapsed
-        self.evidence = [row for row in self.evidence if elapsed - row["elapsed_s"] <= 12. + 1e-6]
-        if not self.evidence:
-            self.direction = None
-        row = {"elapsed_s": elapsed, **evidence}
-        direction = evidence.get("direction")
-        signature = evidence.get("combo_signature")
-        if signature and signature == self.last_signature:
-            self.direction, self.evidence = None, []
-            row["reason"] = "unchanged_combo"
-        elif (direction in {"fast", "late"} and evidence.get("judgement") == "great" and signature):
-            if direction != self.direction:
-                self.evidence = []
-            self.direction = direction
-            self.evidence.append({"elapsed_s": elapsed, "direction": direction, "combo_signature": signature,
-                                  "scores": dict(evidence.get("scores", {}))})
-            self.evidence = self.evidence[-3:]
-        elif evidence.get("reason") not in {"great_unconfirmed", "direction_unconfirmed", "combo_unconfirmed"}:
-            # 文字短暂消失可等待下一张有效判定；明确 PERFECT、矛盾或 HUD 未知会清空旧票。
-            self.direction, self.evidence = None, []
-        else:
-            row["reason"] = "unknown_no_vote"
-        self.streak = len(self.evidence)
-        if signature:
-            self.last_signature = signature
-        adjustment = None
-        if self.streak >= 3 and (self.last_adjustment_elapsed is None or elapsed - self.last_adjustment_elapsed >= 6. - 1e-6):
-            # EARLY 只延后尚未发布的输入；不改首音 epoch、手动偏移或已排入设备的队列。
-            delta = 5. if self.direction == "fast" else -5.
-            updated = float(np.clip(self.correction_ms + delta, -60., 60.))
-            if updated != self.correction_ms:
-                adjustment = {"elapsed_s": elapsed, "direction": self.direction, "evidence_count": self.streak,
-                              "old_ms": self.correction_ms, "new_ms": updated,
-                              "evidence": list(self.evidence),
-                              "reason": "three_consecutive_game_great_samples"}
-                self.correction_ms = updated
-                self.report["adjustments"].append(adjustment)
-                self.last_adjustment_elapsed = elapsed
-                row["reason"] = "adjusted"
-            else:
-                row["reason"] = "correction_limit"
-            self.direction, self.streak, self.evidence = None, 0, []
-        row.update(streak=self.streak, correction_ms=self.correction_ms)
-        self.report["correction_ms"] = self.correction_ms
-        self.report["latest_observation"] = row
-        if len(self.report["observations"]) < 4096:
-            self.report["observations"].append(row)
-        else:
-            self.report["dropped_observations"] += 1
-        return adjustment
