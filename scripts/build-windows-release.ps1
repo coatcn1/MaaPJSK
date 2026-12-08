@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = '0.9.0',
+    [string]$Version = '0.9.1',
     [Parameter(Mandatory=$true)][string]$PythonArchive,
     [Parameter(Mandatory=$true)][string]$MfaPublish,
     [string]$Python,
