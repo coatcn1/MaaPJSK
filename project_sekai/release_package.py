@@ -223,7 +223,7 @@ def main() -> None:
     parser.add_argument("--mfa", type=Path)
     parser.add_argument("--python-archive", type=Path)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--version", default="0.9.1")
+    parser.add_argument("--version", default="0.9.2")
     parser.add_argument("--allow-dirty", action="store_true")
     args = parser.parse_args()
     if args.command == "bootstrap":
