@@ -110,6 +110,51 @@ if ($pjskLaunch[-1].Extent.Text -notmatch '^Start-Process ') { throw '未找到�
         self.assertEqual(pair_off["start_anchor_version"], 31)
         self.assertEqual((grayscale_off["version"], pair_off["version"]), (178, 178))
 
+    def test_portable_launcher_enables_standalone_flick_with_explicit_rollback(self):
+        probe = """import json
+from project_sekai import chart_player, sus_chart
+chart = sus_chart.parse_sus('#REQUEST "ticks_per_beat 480"\\n#00002:4\\n#BPM01:120\\n#00008:01\\n#00012:11\\n#00157:0015')
+print(json.dumps([chart_player.TOUCH_PLAN_VERSION, chart_player.START_ANCHOR_VERSION, len(chart.gestures)]))
+"""
+        script = r"""[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$ErrorActionPreference = 'Stop'
+$packageRoot = 'PJSK_ROOT'
+$pythonExe = 'PJSK_PYTHON'
+$probe = 'PJSK_PROBE'
+# 使用实际发行入口的环境设置和启动语句，避免解包运行时或启动桌面窗口。
+function Start-Process {
+    param($FilePath, $WorkingDirectory)
+    $probe | & $pythonExe -B -X utf8 -
+    if ($LASTEXITCODE -ne 0) { throw '便携启动环境探针失败' }
+}
+$ast = [System.Management.Automation.Language.Parser]::ParseFile('PJSK_SCRIPT', [ref]$null, [ref]$null)
+$statements = @($ast.EndBlock.Statements)
+$begin = @($statements | Where-Object { $_.Extent.Text -match '^\$env:PYTHONUTF8 =' })
+$end = @($statements | Where-Object { $_.Extent.Text -eq 'Push-Location -LiteralPath $packageRoot' })
+if ($begin.Count -ne 1 -or $end.Count -ne 1 -or $statements[-1].Extent.Text -notmatch '^Start-Process ') {
+    throw '找不到便携运行环境和窗口启动边界'
+}
+$launch = @($statements | Where-Object {
+    $_.Extent.StartOffset -ge $begin[0].Extent.StartOffset -and $_.Extent.EndOffset -lt $end[0].Extent.StartOffset
+}) + $statements[-1]
+& ([scriptblock]::Create(($launch | ForEach-Object { $_.Extent.Text }) -join "`n"))
+"""
+        for name, value in {
+            "PJSK_ROOT": str(ROOT), "PJSK_PYTHON": sys.executable,
+            "PJSK_PROBE": probe, "PJSK_SCRIPT": str(ROOT / "scripts/start-release.ps1"),
+        }.items():
+            script = script.replace(name, value.replace("'", "''"))
+
+        for rollback, expected in ((None, [132, 28, 2]), ("0", [4, 28, 1])):
+            with self.subTest(rollback=rollback):
+                env = {key: value for key, value in os.environ.items() if not key.startswith("MAAPJSK_")}
+                if rollback is not None:
+                    env["MAAPJSK_STANDALONE_FLICK_GUARD"] = rollback
+                result = subprocess.run(["powershell", "-NoProfile", "-Command", script], cwd=ROOT,
+                                        env=env, capture_output=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout.splitlines()[-1]), expected)
+
     def check_guard(self, stage_only, processes):
         script = r"""[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding
 $ErrorActionPreference = 'Stop'
