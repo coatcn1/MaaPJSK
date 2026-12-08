@@ -91,11 +91,7 @@ try {
 } finally { $lock.Dispose() }
 $env:PATH = "$pythonRoot;$pythonRoot\Library\bin;$env:PATH"
 $env:PYTHONUTF8 = '1'
-# 补回只在方向通道中声明的独立滑键，显式 0 可回退。
-if ($env:MAAPJSK_STANDALONE_FLICK_GUARD -ne '0') { $env:MAAPJSK_STANDALONE_FLICK_GUARD = '1' }
-# 启动时接入歌名复读及最终开场身份校验，保留显式回退。
-if ($env:MAAPJSK_COOPERATIVE_TITLE_GRAYSCALE -ne '0') { $env:MAAPJSK_COOPERATIVE_TITLE_GRAYSCALE = '1' }
-if ($env:MAAPJSK_SHARED_COVER_OPENING_IDENTITY -ne '0') { $env:MAAPJSK_SHARED_COVER_OPENING_IDENTITY = '1' }
+& (Join-Path $packageRoot 'scripts\live-launch-defaults.ps1')
 $env:MAAPJSK_TEMPLATE_CONFIG = Join-Path $packageRoot 'config\maapjsk-templates.json'
 Push-Location -LiteralPath $packageRoot
 try {

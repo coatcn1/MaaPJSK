@@ -3,7 +3,7 @@
   "interface_version": 2,
   "name": "MaaPJSK",
   "label": "Project SEKAI 自动化（MaaFramework）",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "mfa_min_version": "2.12.0",
   "mfa_max_version": "2.12.0",
   "github": "https://github.com/coatcn1/MaaPJSK",
