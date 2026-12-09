@@ -1,9 +1,12 @@
+from contextlib import redirect_stdout
 import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -281,6 +284,7 @@ class ReleaseUpdateTests(unittest.TestCase):
             target.write_bytes(content)
         for name in ["agent/server.py", "project_sekai/__init__.py", "project_sekai/native/maapjsk_native.pyd",
                      "project_sekai/native/vendor/minitouch/LICENSE", "mfa-chart-ui/MaaPjskReleaseUpdate.cs",
+                     "mfa-chart-ui/MaaPjskReleaseDownload.cs",
                      "scripts/start-release.ps1", "scripts/live-launch-defaults.ps1", "scripts/apply-release-update.ps1", "scripts/update-release.py", "scripts/sync_sekai_catalog.py",
                      "packaging/MaaPJSK.cmd", "packaging/PP-OCRv5-NOTICE.md", "runtime-compatibility.json", "README.md", "THIRD-PARTY-NOTICES.md",
                      "docs/release-package.md", "docs/release-notes-v0.9.0.md", "third_party/maabangdream/LICENSE",
@@ -300,7 +304,12 @@ class ReleaseUpdateTests(unittest.TestCase):
             put((source / config_path).parent, "templates/home.png", crop)
         for name in ["MaaPJSK.exe", "libs/MFAAvalonia.Core.dll", "coreclr.dll", "System.Private.CoreLib.dll"]:
             put(mfa, name)
-        release.write_json(mfa / "packaging/overlay-build.json", {"mfa_ref":"v2.12.0", "overlay_sha256":release.digest(source / "mfa-chart-ui/MaaPjskReleaseUpdate.cs"), "core_sha256":release.digest(mfa / "libs/MFAAvalonia.Core.dll")})
+        release.write_json(mfa / "packaging/overlay-build.json", {
+            "mfa_ref": "v2.12.0",
+            "overlay_sha256": release.digest(source / "mfa-chart-ui/MaaPjskReleaseUpdate.cs"),
+            "download_sha256": release.digest(source / "mfa-chart-ui/MaaPjskReleaseDownload.cs"),
+            "core_sha256": release.digest(mfa / "libs/MFAAvalonia.Core.dll"),
+        })
         for name in ["config/instances/default.json", "appsettings.json", "profiles/user.json", "debug/log.txt", "resource/charts/manifest.json", "docs/images/full-screenshot.png"]:
             put(mfa, name, b"private-user-state")
         runtime = Path(self.folder.name) / "python.zip"
@@ -321,6 +330,36 @@ class ReleaseUpdateTests(unittest.TestCase):
             self.assertFalse(any(name.startswith(("runtime/", "config/", "profiles/", "debug/", "resource/charts/")) for name in package.namelist()))
             self.assertNotIn("docs/images/full-screenshot.png", package.namelist())
         self.assertEqual(release_package.check_package(target)["release_validation"], "passed")
+
+    def test_online_prepare_at_current_version_does_not_fetch_assets(self):
+        output = StringIO()
+        with (patch.object(sys, "argv", ["update-release.py", "prepare", "--root", str(self.root)]),
+              patch.object(release, "discover_release", return_value={"version": self.old["version"]}),
+              patch.object(release, "request") as download, redirect_stdout(output)):
+            release.main()
+
+        download.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue()), {
+            "prepared": False, "up_to_date": True, "version": self.old["version"],
+        })
+
+    def test_prepare_progress_starts_after_checksum_and_checks_requested_version(self):
+        archive, sidecar = self.archive()
+        arguments = ["update-release.py", "prepare", "--root", str(self.root),
+                     "--archive", str(archive), "--sidecar", str(sidecar), "--progress",
+                     "--expected-version"]
+        output = StringIO()
+        with patch.object(sys, "argv", arguments + ["0.9.0"]), redirect_stdout(output):
+            release.main()
+        event, prepared = map(json.loads, output.getvalue().splitlines())
+        self.assertEqual(event, {"stage": "extract"})
+        self.assertTrue(prepared["prepared"])
+        plan = Path(prepared["plan"])
+        self.addCleanup(lambda: __import__("shutil").rmtree(plan.parent, ignore_errors=True))
+        self.assertEqual(json.loads(plan.read_text(encoding="utf-8"))["manifest"]["version"], "0.9.0")
+        with (patch.object(sys, "argv", arguments + ["0.9.1"]), redirect_stdout(StringIO()),
+              self.assertRaisesRegex(ValueError, "标签")):
+            release.main()
 
 
 if __name__ == "__main__":

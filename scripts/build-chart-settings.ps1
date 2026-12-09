@@ -38,7 +38,9 @@ foreach ($name in @('ChartCatalogSettingsUserControl.axaml', 'ChartCatalogSettin
 Copy-Item -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\MaaPjskTaskStatus.cs') -Destination (Join-Path $sourceRoot 'MFAAvalonia\Extensions\MaaFW') -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\MaaPjskScreenshotPreflight.cs') -Destination (Join-Path $sourceRoot 'MFAAvalonia\Extensions\MaaFW') -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\SystemSleepHelper.cs') -Destination (Join-Path $sourceRoot 'MFAAvalonia\Helper') -Force
-Copy-Item -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\MaaPjskReleaseUpdate.cs') -Destination (Join-Path $sourceRoot 'MFAAvalonia\Helper') -Force
+foreach ($name in @('MaaPjskReleaseUpdate.cs', 'MaaPjskReleaseDownload.cs')) {
+    Copy-Item -LiteralPath (Join-Path $projectRoot "mfa-chart-ui\$name") -Destination (Join-Path $sourceRoot 'MFAAvalonia\Helper') -Force
+}
 
 # 便携包全部更新入口由项目校验器接管；没有清单的开发版继续使用原上游流程。
 $versionPath = Join-Path $sourceRoot 'MFAAvalonia\Helper\VersionChecker.cs'
@@ -46,14 +48,43 @@ $versionSource = [IO.File]::ReadAllText($versionPath)
 $updateEntries = @{
     'public static async Task CheckForResourceUpdatesAsync\(bool isGithub = true\)\s*\{' = 'if (MaaPjskReleaseUpdate.IsPortable) { await MaaPjskReleaseUpdate.CheckAsync(); return; }'
     'public static async Task CheckForMFAUpdatesAsync\(bool isGithub = true\)\s*\{' = 'if (MaaPjskReleaseUpdate.IsPortable) { await MaaPjskReleaseUpdate.CheckAsync(); return; }'
-    'public async static Task UpdateResource\(bool isGithub = true, bool closeDialog = false, bool noDialog = false, Action action = null, string currentVersion = "", string\? localPackagePath = null\)\s*\{' = 'if (MaaPjskReleaseUpdate.IsPortable) { await MaaPjskReleaseUpdate.UpdateAsync(localPackagePath); return; }'
+    'public async static Task UpdateResource\(bool isGithub = true, bool closeDialog = false, bool noDialog = false, Action action = null, string currentVersion = "", string\? localPackagePath = null\)\s*\{' = 'if (MaaPjskReleaseUpdate.IsPortable) { await MaaPjskReleaseUpdate.UpdateAsync(localPackagePath, action); return; }'
     'public async static Task UpdateMFA\(bool isGithub, bool noDialog = false\)\s*\{' = 'if (MaaPjskReleaseUpdate.IsPortable) { await MaaPjskReleaseUpdate.UpdateAsync(); return; }'
+    'public async static Task UpdateMaaFw\(\)\s*\{' = 'if (MaaPjskReleaseUpdate.IsPortable) { await MaaPjskReleaseUpdate.UpdateAsync(); return; }'
+    'public static void CheckForCDK\(bool isGithub = true\)\s*\{' = 'if (MaaPjskReleaseUpdate.IsPortable) return;'
 }
 foreach ($pattern in $updateEntries.Keys) {
     if ([regex]::Matches($versionSource, $pattern).Count -ne 1) { throw '固定 MFA 更新入口不匹配，禁止生成可绕过保护的包。' }
     $versionSource = [regex]::Replace($versionSource, $pattern, ('$0' + "`n        " + $updateEntries[$pattern]))
 }
 [IO.File]::WriteAllText($versionPath, $versionSource, [Text.UTF8Encoding]::new($false))
+
+$rootViewPath = Join-Path $sourceRoot 'MFAAvalonia\Views\Windows\RootView.axaml.cs'
+$rootView = [IO.File]::ReadAllText($rootViewPath)
+$startAnnouncement = 'await Task.Delay\(300\);\s*await AnnouncementViewModel.CheckAnnouncement\(\);'
+if ([regex]::Matches($rootView, $startAnnouncement).Count -ne 1) { throw '固定 MFA 启动公告入口不匹配。' }
+$portableStartup = @'
+await Task.Delay(300);
+                    if (MaaPjskReleaseUpdate.IsPortable)
+                    {
+                        var shown = await Dispatcher.UIThread.InvokeAsync(MaaPjskReleaseUpdate.ShowUpdateResult);
+                        VersionChecker.Check();
+                        if (shown) return;
+                    }
+                    await AnnouncementViewModel.CheckAnnouncement();
+'@
+[IO.File]::WriteAllText($rootViewPath, [regex]::Replace($rootView, $startAnnouncement, $portableStartup), [Text.UTF8Encoding]::new($false))
+
+$updateSettingsPath = Join-Path $modelTarget 'VersionUpdateSettingsUserControlModel.cs'
+$updateSettings = [IO.File]::ReadAllText($updateSettingsPath)
+$sourceList = 'public ObservableCollection<LocalizationViewModel> DownloadSourceList =>'
+$sourceIndex = '_downloadSourceIndex = ConfigurationManager.Current.GetValue(ConfigurationKeys.DownloadSourceIndex, 1);'
+if (-not $updateSettings.Contains($sourceList) -or -not $updateSettings.Contains($sourceIndex)) {
+    throw '固定 MFA 更新来源设置入口不匹配。'
+}
+$updateSettings = $updateSettings.Replace($sourceList, $sourceList + ' MaaPjskReleaseUpdate.IsPortable ? [new() { Name = "GitHub" }] :')
+$updateSettings = $updateSettings.Replace($sourceIndex, '_downloadSourceIndex = MaaPjskReleaseUpdate.IsPortable ? 0 : ConfigurationManager.Current.GetValue(ConfigurationKeys.DownloadSourceIndex, 1);')
+[IO.File]::WriteAllText($updateSettingsPath, $updateSettings, [Text.UTF8Encoding]::new($false))
 
 $processorPath = Join-Path $sourceRoot 'MFAAvalonia\Extensions\MaaFW\MaaProcessor.cs'
 $processor = [IO.File]::ReadAllText($processorPath)
@@ -288,6 +319,7 @@ if ($ReleasePackage) {
         mfa_ref = 'v2.12.0'
         mfa_commit = (git -C $MfaSource rev-parse v2.12.0).Trim()
         overlay_sha256 = (Get-FileHash -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\MaaPjskReleaseUpdate.cs') -Algorithm SHA256).Hash.ToLowerInvariant()
+        download_sha256 = (Get-FileHash -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\MaaPjskReleaseDownload.cs') -Algorithm SHA256).Hash.ToLowerInvariant()
         core_sha256 = (Get-FileHash -LiteralPath (Join-Path $PublishOutput 'libs\MFAAvalonia.Core.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PublishOutput 'packaging\overlay-build.json') -Encoding UTF8
 }

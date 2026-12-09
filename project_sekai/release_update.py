@@ -11,6 +11,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from typing import Callable
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -135,12 +136,15 @@ def extract_update(archive: Path, destination: Path) -> dict:
     return value
 
 
-def prepare_update(root: Path, archive: Path, sidecar: Path, *, expected_version: str | None = None) -> Path:
+def prepare_update(root: Path, archive: Path, sidecar: Path, *, expected_version: str | None = None,
+                   on_extract: Callable[[], None] | None = None) -> Path:
     root = root.resolve()
     current = validate_manifest(json.loads((root / MANIFEST).read_text(encoding="utf-8-sig")))
     checksum = verify_sidecar(archive, sidecar)
     stage = Path(tempfile.mkdtemp(prefix="maapjsk-update-"))
     try:
+        if on_extract is not None:
+            on_extract()
         value = extract_update(archive, stage / "payload")
         if expected_version and value["version"] != expected_version:
             raise ValueError("下载标签与包内版本不一致")
@@ -258,24 +262,36 @@ def main() -> None:
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--sidecar", type=Path)
     parser.add_argument("--plan", type=Path)
+    parser.add_argument("--expected-version")
+    parser.add_argument("--progress", action="store_true")
     args = parser.parse_args()
     if args.command == "check":
         result = discover_release()
     elif args.command == "apply":
         result = apply_update(args.plan)
     else:
+        def show_extract() -> None:
+            if args.progress:
+                print(json.dumps({"stage": "extract"}), flush=True)
+
         if args.archive:
             if not args.sidecar:
                 raise ValueError("本地更新必须提供 SHA256 sidecar")
-            plan = prepare_update(args.root, args.archive, args.sidecar)
+            plan = prepare_update(args.root, args.archive, args.sidecar,
+                                  expected_version=args.expected_version, on_extract=show_extract)
         else:
             release = discover_release()
+            current = validate_manifest(json.loads((args.root / MANIFEST).read_text(encoding="utf-8-sig")))
+            if tuple(map(int, release["version"].split("."))) <= tuple(map(int, current["version"].split("."))):
+                print(json.dumps({"prepared": False, "up_to_date": True, "version": current["version"]}))
+                return
             with tempfile.TemporaryDirectory(prefix="maapjsk-download-") as folder:
                 archive = Path(folder) / release["name"]
                 sidecar = archive.with_name(archive.name + ".sha256")
                 archive.write_bytes(request(release["archive_url"])[0])
                 sidecar.write_bytes(request(release["checksum_url"])[0])
-                plan = prepare_update(args.root, archive, sidecar, expected_version=release["version"])
+                plan = prepare_update(args.root, archive, sidecar, expected_version=release["version"],
+                                      on_extract=show_extract)
         result = {"prepared": True, "plan": str(plan)}
     print(json.dumps(result, ensure_ascii=False))
 

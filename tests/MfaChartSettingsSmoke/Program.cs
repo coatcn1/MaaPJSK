@@ -201,6 +201,7 @@ internal static partial class Program
                 .AddSingleton<ISukiDialogManager, SukiDialogManager>().BuildServiceProvider());
         if (firstSyncProbe) return FirstSyncProbe(args[1], args[2], args[3]);
         CheckIdleMemoryCleanup();
+        CheckPortableUpdate(Path.GetDirectoryName(Path.GetFullPath(args[1]))!);
 
         var reservation = (MaaProcessor)RuntimeHelpers.GetUninitializedObject(typeof(MaaProcessor));
         var reserve = typeof(MaaProcessor).GetMethod("ReserveProjectExecution", BindingFlags.Instance | BindingFlags.NonPublic)!;
