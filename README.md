@@ -49,7 +49,7 @@
 | [广告奖励](docs/ad-rewards.md) | 独立广告任务及返回流程 |
 | [演奏诊断](docs/performance-trace.md) | 日志、报告和回放证据 |
 | [Windows 运行包](docs/release-package.md) | 安装、更新与数据保留 |
-| [v0.9.3 发行说明](docs/release-notes-v0.9.3.md) | 本版变化与已知限制 |
+| [v0.9.4 发行说明](docs/release-notes-v0.9.4.md) | 本版变化与更新方法 |
 | [更新记录](CHANGELOG.md) | 版本变更与历史记录 |
 
 ## 🛠️ 源码开发
