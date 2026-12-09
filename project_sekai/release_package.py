@@ -128,7 +128,10 @@ def build(source: Path, mfa: Path, python_archive: Path, output: Path, version: 
     if not all((target / name).is_file() for name in ["MaaPJSK.exe", "libs/MFAAvalonia.Core.dll", "coreclr.dll", "System.Private.CoreLib.dll"]):
         raise ValueError("需要带项目 overlay 的自包含 MaaPJSK publish 目录")
     proof = json.loads((mfa / "packaging/overlay-build.json").read_text(encoding="utf-8-sig"))
-    if proof.get("mfa_ref") != "v2.12.0" or proof.get("overlay_sha256") != digest(source / "mfa-chart-ui/MaaPjskReleaseUpdate.cs") or proof.get("core_sha256") != digest(target / "libs/MFAAvalonia.Core.dll"):
+    if (proof.get("mfa_ref") != "v2.12.0"
+            or proof.get("overlay_sha256") != digest(source / "mfa-chart-ui/MaaPjskReleaseUpdate.cs")
+            or proof.get("download_sha256") != digest(source / "mfa-chart-ui/MaaPjskReleaseDownload.cs")
+            or proof.get("core_sha256") != digest(target / "libs/MFAAvalonia.Core.dll")):
         raise ValueError("发行 overlay 构建证据与当前源码／Core 不符")
     for directory in ["agent", "project_sekai"]:
         for file in (source / directory).glob("*.py"):
