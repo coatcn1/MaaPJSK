@@ -191,7 +191,7 @@ class GoldTapMixedContextTests(unittest.TestCase):
         self.assertEqual([r['gold_tap_mixed_context_guard'] for r in results], [False, True, False, True])
         self.assertEqual(results[1], results[3])
         self.assertNotEqual(profile_key(results[0], 'expert'), profile_key(results[1], 'expert'))
-        self.assertEqual(results[0]['start_anchor_version'], 28)
+        self.assertEqual(results[0]['start_anchor_version'], cp.START_ANCHOR_VERSION)
 
 
 if __name__ == '__main__':

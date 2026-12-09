@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class MfaLaunchTests(unittest.TestCase):
     def probe_launch_environment(self, easing=None, hidden_chain=None, trace_contacts=None, *, title_gray=None,
                                  gold_pair=None, single_follower=None, blue_context=None, standalone_flick=None,
-                                 shared_cover=None, portable=False):
+                                 shared_cover=None, tap_fit=None, portable=False):
         probe = """import json
 from types import SimpleNamespace
 from project_sekai import sus_chart, chart_player
@@ -78,7 +78,8 @@ if (PJSK_PORTABLE) {
                             ("MAAPJSK_GOLD_TAP_SINGLE_FOLLOWER_GUARD", single_follower),
                             ("MAAPJSK_GOLD_TAP_BLUE_CONTEXT_GUARD", blue_context),
                             ("MAAPJSK_SHARED_COVER_OPENING_IDENTITY", shared_cover),
-                            ("MAAPJSK_STANDALONE_FLICK_GUARD", standalone_flick)):
+                            ("MAAPJSK_STANDALONE_FLICK_GUARD", standalone_flick),
+                            ("MAAPJSK_TAP_FIT_OUTLIER_GUARD", tap_fit)):
             if value is not None:
                 env[name] = value
         result = subprocess.run(["powershell", "-NoProfile", "-Command", script], cwd=ROOT,
@@ -89,7 +90,7 @@ if (PJSK_PORTABLE) {
     def test_normal_launcher_enables_verified_defaults_without_parameters(self):
         self.assertEqual(self.probe_launch_environment(),
                          {"easing": True, "hidden_chain": True, "trace_contacts": True, "title_gray": True,
-                          "shared_cover": True, "start_anchor_version": 33, "version": 178, "flick": 0,
+                          "shared_cover": True, "start_anchor_version": 39, "version": 178, "flick": 0,
                           "gesture_count": 2})
 
     def test_launcher_preserves_explicit_independent_rollbacks(self):
@@ -114,18 +115,19 @@ if (PJSK_PORTABLE) {
         self.assertFalse(grayscale_off["title_gray"])
         self.assertTrue(grayscale_off["shared_cover"])
         self.assertFalse(self.probe_launch_environment(shared_cover="0")["shared_cover"])
-        self.assertEqual(grayscale_off["start_anchor_version"], 33)
-        self.assertEqual(self.probe_launch_environment(blue_context="0")["start_anchor_version"], 30)
-        self.assertEqual(self.probe_launch_environment(single_follower="0")["start_anchor_version"], 32)
+        self.assertEqual(grayscale_off["start_anchor_version"], 39)
+        self.assertEqual(self.probe_launch_environment(blue_context="0")["start_anchor_version"], 36)
+        self.assertEqual(self.probe_launch_environment(single_follower="0")["start_anchor_version"], 38)
+        self.assertEqual(self.probe_launch_environment(tap_fit="0")["start_anchor_version"], 33)
         pair_off = self.probe_launch_environment(gold_pair="0")
         self.assertTrue(pair_off["title_gray"])
-        self.assertEqual(pair_off["start_anchor_version"], 31)
+        self.assertEqual(pair_off["start_anchor_version"], 37)
         self.assertEqual((grayscale_off["version"], pair_off["version"]), (178, 178))
 
     def test_portable_launcher_matches_development_defaults_and_rollbacks(self):
         self.assertEqual(self.probe_launch_environment(portable=True), self.probe_launch_environment())
         for override in ("easing", "hidden_chain", "trace_contacts", "standalone_flick", "gold_pair",
-                         "single_follower", "blue_context", "title_gray", "shared_cover"):
+                         "single_follower", "blue_context", "title_gray", "shared_cover", "tap_fit"):
             with self.subTest(override=override):
                 flags = {override: "0"}
                 self.assertEqual(self.probe_launch_environment(portable=True, **flags),

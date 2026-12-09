@@ -51,7 +51,8 @@ class GoldTapBlueContextTests(unittest.TestCase):
                        MAAPJSK_GOLD_TAP_HEAD_GUARD=rollback,
                        MAAPJSK_GOLD_TAP_FOLLOWERS_GUARD='1',
                        MAAPJSK_GOLD_TAP_PAIR_GUARD=pair,
-                       MAAPJSK_GOLD_TAP_SINGLE_FOLLOWER_GUARD=single)
+                       MAAPJSK_GOLD_TAP_SINGLE_FOLLOWER_GUARD=single,
+                       MAAPJSK_TAP_FIT_OUTLIER_GUARD='0')
             results.append(subprocess.check_output([sys.executable, '-c', script], env=env, text=True).strip())
         self.assertEqual([result.split()[0] for result in results], ['28', '31', '32', '33', '30', '28'])
         self.assertEqual(len(set(results[:5])), 5)

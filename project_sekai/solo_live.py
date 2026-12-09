@@ -191,7 +191,14 @@ class SoloLive:
             return {}
         return {"tap_feedback_initial_step_ms": initial_step_ms, "tap_feedback_chart": chart}
 
-    def play_native(self, player, epoch, offset_ms):
+    def play_native(self, player, epoch, offset_ms, *, report=None):
+        if report is not None and (report.get("start_anchor", {}).get("fit") or {}).get("tap_outlier_refit"):
+            # 重拟合数值通过后，在真实首条指令的偏移及当前时钟上再次确认可交接。
+            from .native_player import NativeStartupRejected
+            try:
+                confirm_native_startup_margin(epoch, player.events[0].time, offset_ms, report)
+            except RuntimeError as error:
+                raise NativeStartupRejected(str(error)) from error
         # 只接收本局正式输入期间的保护帧；开场、结算和下一次重试不共享回执或方向票。
         feedback = player.report.get("tap_feedback")
         self.tap_feedback_player = player if feedback and feedback.get("effective", True) else None
@@ -1923,6 +1930,8 @@ class SoloLive:
                     startup_failed = True
                     raise
                 self.life_epoch = epoch
+                start_fit = report.get("start_anchor", {}).get("fit") or {}
+                native_start_guard = getattr(self, "native_startup_guard", False) or bool(start_fit.get("tap_outlier_refit"))
                 if calibration_profile is not None:
                     verify_profile_anchor(calibration_profile, report)
                 _write_json(directory / "report.json", report)
@@ -1932,9 +1941,9 @@ class SoloLive:
                     if native_player is not None:
                         report["playback"] = native_player.report
                         try:
-                            self.play_native(native_player, epoch, offset_ms)
+                            self.play_native(native_player, epoch, offset_ms, report=report)
                         except NativeStartupRejected as startup_error:
-                            if (getattr(self, "native_startup_guard", False)
+                            if (native_start_guard
                                     and report["playback"].get("sent_actions") == 0
                                     and report["playback"].get("executed_actions") == 0):
                                 # 清理也可能抛错，须在清理前冻结原零派发拒绝，禁止转入结算。
@@ -1962,7 +1971,7 @@ class SoloLive:
                         raise
                     playback_error = error
                     report["playback_error"] = f"{type(error).__name__}: {error}"
-                    if (engine == "native" and getattr(self, "native_startup_guard", False)
+                    if (engine == "native" and native_start_guard
                             and isinstance(error, NativeStartupRejected)
                             and report["playback"].get("sent_actions") == 0
                             and report["playback"].get("executed_actions") == 0):

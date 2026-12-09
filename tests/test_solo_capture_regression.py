@@ -11,6 +11,7 @@ from agent import solo_live as agent
 from project_sekai.life_monitor import LifeDepleted, LifeGuard
 from project_sekai.live_end import LIFE_HUD_AREA
 from project_sekai.maa_device import MaaDevice
+from project_sekai.native_player import NativeStartupRejected
 from project_sekai.solo_live import SoloLive
 
 
@@ -147,6 +148,20 @@ class SoloCaptureRegressionTests(unittest.TestCase):
         player.invalidate_tap_feedback.assert_called_once_with()
         self.assertIsNone(workflow.tap_feedback_player)
         workflow.device.screenshot.assert_not_called()
+
+    def test_refit_handoff_checks_actual_first_touch_after_offset(self):
+        workflow, _ = self.workflow()
+        player = Mock(events=[SimpleNamespace(time=1.)], report={})
+        report = {"start_anchor": {"fit": {"tap_outlier_refit": {"excluded_sample": (1., 50.)}}}}
+        with patch("project_sekai.solo_live.time.perf_counter", return_value=10.92):
+            with self.assertRaisesRegex(NativeStartupRejected, "启动余量不足"):
+                workflow.play_native(player, 10., -51, report=report)
+        player.play.assert_not_called()
+        self.assertFalse(report["startup_handoff"]["accepted"])
+        with patch("project_sekai.solo_live.time.perf_counter", return_value=10.8):
+            workflow.play_native(player, 10., -51, report=report)
+        player.play.assert_called_once_with(10., -51)
+        self.assertTrue(report["startup_handoff"]["accepted"])
 
     def test_tap_template_failure_leaves_original_input_available(self):
         workflow, frame = self.workflow()

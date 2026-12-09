@@ -116,7 +116,7 @@ print(sus_chart.HIDDEN_SLIDE_FRAGMENT_GUARD)
 '''
         for erased in ('0', '1'):
             for value in (None, '0', '1', 'true'):
-                env = dict(os.environ, MAAPJSK_ERASED_SLIDE_GUARD=erased)
+                env = dict(os.environ, MAAPJSK_ERASED_SLIDE_GUARD=erased, MAAPJSK_TAP_FIT_OUTLIER_GUARD='0')
                 env.pop('MAAPJSK_HIDDEN_SLIDE_FRAGMENT_GUARD', None)
                 if value is not None:
                     env['MAAPJSK_HIDDEN_SLIDE_FRAGMENT_GUARD'] = value

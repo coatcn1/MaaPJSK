@@ -2101,7 +2101,7 @@ class CooperativeLive(SoloLive):
                         playback_error = None
                         try:
                             if native_player is not None:
-                                self.play_native(native_player, epoch, offset_ms)
+                                self.play_native(native_player, epoch, offset_ms, report=report)
                             else:
                                 self.play(events, epoch, offset_ms, report, attempt_dir)
                         except Exception as error:
