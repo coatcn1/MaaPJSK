@@ -34,6 +34,7 @@
 | `interface.json`、`resource/pipeline/` | MFA 任务、选项和 Pipeline 入口；变更时核对 Agent 注册与配置节点。 |
 | `agent/server.py`、`agent/auto_live.py` | Agent 注册、游戏内 AUTO LIVE 任务。 |
 | `uu_game_start.py` | 可选 UU 加速启动，确认日服主页。 |
+| `virtual_live*.py` | 按本机时间预约，确认登场后退场。 |
 | `mysekai*.py` | [家园](docs/mysekai.md)对话、巡路与采集，只用现有体力，不用钥匙。 |
 | `agent/ad_rewards.py`、`project_sekai/ad_rewards.py`、`game_login.py` | 广告播放器控件、商店返回与共用登录。 |
 | `agent/solo_live.py` | 单人谱面任务、校准入口及任务配置生命周期。 |

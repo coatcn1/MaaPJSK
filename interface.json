@@ -115,6 +115,14 @@
       ]
     },
     {
+      "name": "VirtualLive",
+      "label": "🎪 参加虚拟演出",
+      "entry": "VirtualLive",
+      "default_check": false,
+      "description": "按电脑本地时间预约一场。请提前启动任务并保持游戏在线，开演前自动核对日服场次并入场，确认舞台角色登场后离场。奖励由游戏结算。",
+      "option": ["VirtualLiveTime"]
+    },
+    {
       "name": "MySekai",
       "label": "🏡 MySEKAI 家园",
       "entry": "MySekai",
@@ -132,6 +140,23 @@
     }
   ],
   "option": {
+    "VirtualLiveTime": {
+      "type": "input",
+      "label": "开演时间",
+      "inputs": [
+        {
+          "name": "StartTime",
+          "label": "本地时间 HH:mm，如 20:30",
+          "default": "下一个整点",
+          "pipeline_type": "string",
+          "verify": "^(?:下一个整点|(?:[01]?[0-9]|2[0-3])[:：][0-5][0-9])$",
+          "pattern_msg": "请输入下一个整点或 24 小时制时间，如 20:30"
+        }
+      ],
+      "pipeline_override": {
+        "VirtualLive": {"custom_action_param": {"time": "{StartTime}"}}
+      }
+    },
     "MySekaiMode": {
       "type": "select",
       "label": "家园行动",

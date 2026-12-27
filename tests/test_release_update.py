@@ -292,6 +292,7 @@ class ReleaseUpdateTests(unittest.TestCase):
             put(source, name)
         put(source, "interface.json", b'{"version":"0.9.0","agent":{"child_exec":"python"}}')
         put(source, "resource/pipeline/test.json", b"{}")
+        put(source, "scripts/task_wake.py", (Path(__file__).resolve().parents[1] / "scripts/task_wake.py").read_bytes())
         for name in release_package.MYSEKAI_MAPS:
             put(source, name, name.encode())
         put(source, "resource/mysekai/probe.png", b"private")

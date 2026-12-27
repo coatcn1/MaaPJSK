@@ -29,7 +29,7 @@ class AutoLiveConfigurationTests(unittest.TestCase):
         interface_path = Path(__file__).resolve().parents[1] / "interface.json"
         interface = json.loads(interface_path.read_text(encoding="utf-8"))
         self.assertEqual([task["name"] for task in interface["task"]],
-                         ["UuGameStart", "AutoLive", "SoloChartLive", "ChallengeChartLive", "CooperativeChartLive", "OneShotChartLive", "SoloChartCalibration", "MySekai", "AdRewards"])
+                         ["UuGameStart", "AutoLive", "SoloChartLive", "ChallengeChartLive", "CooperativeChartLive", "OneShotChartLive", "SoloChartCalibration", "VirtualLive", "MySekai", "AdRewards"])
         self.assertEqual(
             next(task for task in interface["task"] if task["name"] == "AutoLive")["option"],
             ["AutoLiveSongMode", "AutoLiveCount", "AutoLiveRecoveryMode"],

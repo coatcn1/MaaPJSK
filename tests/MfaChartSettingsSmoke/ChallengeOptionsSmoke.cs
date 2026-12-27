@@ -23,6 +23,19 @@ internal static partial class Program
         try
         {
             field.SetValue(null, definition);
+            var concert = definition.Task!.Single(t => t.Entry == "VirtualLive");
+            var start = concert.Option!.Single();
+            TaskLoader.SetDefaultOptionValue(definition, start);
+            Require(concert.Check == false && start.Name == "VirtualLiveTime", "虚拟演出独立添加，默认关闭");
+            foreach (string expected in new[] { "下一个整点", "20:30", "00:00" })
+            {
+                if (expected != "下一个整点") start.Data!["StartTime"] = expected;
+                var node = new MaaToken();
+                process.Invoke(processor, [node, concert.Option, null, null]);
+                var merged = JArray.Parse(node.ToString()).Single();
+                Require((string?)merged["VirtualLive"]?["custom_action_param"]?["time"] == expected,
+                    "默认整点与手填时间按原字符串传入虚拟演出");
+            }
             var garden = definition.Task!.Single(t => t.Entry == "MySekai");
             var mode = garden.Option!.Single();
             TaskLoader.SetDefaultOptionValue(definition, mode);

@@ -103,6 +103,8 @@ Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\cooperative_live.py') -Des
 Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\one_shot_live.py') -Destination $agentTarget -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\ad_rewards.py') -Destination $agentTarget -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\mysekai.py') -Destination $agentTarget -Force
+Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\virtual_live.py') -Destination $agentTarget -Force
+Copy-Item -LiteralPath (Join-Path $projectRoot 'scripts\task_wake.py') -Destination $scriptsTarget -Force
 Get-ChildItem -LiteralPath (Join-Path $projectRoot 'project_sekai') -Filter '*.py' | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination $packageTarget -Force
 }

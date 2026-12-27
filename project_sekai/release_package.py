@@ -166,7 +166,7 @@ def build(source: Path, mfa: Path, python_archive: Path, output: Path, version: 
     interface["agent"]["child_exec"] = "{PROJECT_DIR}/runtime/python/python.exe"
     write_json(target / "interface.json", interface)
     for script in ("start-release.ps1", "live-launch-defaults.ps1", "apply-release-update.ps1",
-                   "update-release.py", "sync_sekai_catalog.py"):
+                   "update-release.py", "sync_sekai_catalog.py", "task_wake.py"):
         copy(source / "scripts" / script, target / "scripts" / script)
     copy(source / "packaging/MaaPJSK.cmd", target / "MaaPJSK.cmd")
     for name in ["runtime-compatibility.json", "README.md", "THIRD-PARTY-NOTICES.md"]:
@@ -203,7 +203,7 @@ def check_package(root: Path) -> dict:
         if digest(root / name) != checksum:
             raise ValueError(f"发行文件与清单不符：{name}")
     required = {"MaaPJSK.exe", "MaaPJSK.cmd", "scripts/start-release.ps1", "scripts/update-release.py",
-                "scripts/apply-release-update.ps1", "libs/MFAAvalonia.Core.dll", "project_sekai/native/maapjsk_native.pyd",
+                "scripts/apply-release-update.ps1", "scripts/task_wake.py", "libs/MFAAvalonia.Core.dll", "project_sekai/native/maapjsk_native.pyd",
                 "resource/models/song_title_ocr/inference.onnx", "resource/models/song_title_ocr/inference.yml",
                 "coreclr.dll", "System.Private.CoreLib.dll"}
     if not required.union(MYSEKAI_MAPS) <= set(value["managed_files"]):

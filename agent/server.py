@@ -19,6 +19,7 @@ import solo_live  # noqa: F401
 import cooperative_live  # noqa: F401
 import one_shot_live  # noqa: F401
 import mysekai  # noqa: F401
+import virtual_live  # noqa: F401
 import ad_rewards  # noqa: F401
 
 
