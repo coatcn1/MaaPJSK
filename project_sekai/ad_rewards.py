@@ -11,7 +11,8 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
-from .diagnostics import write_json as _write_json, make_directory, enabled
+from .ad_playback import AdPlayback
+from .diagnostics import write_json as _write_json, make_directory
 from .ocr import LineOcr
 from .song_identity import read_image, write_image
 
@@ -19,7 +20,6 @@ from .song_identity import read_image, write_image
 REWARD_POINT = (249, 328)
 WATCH_POINT = (760, 542)
 MAX_AD_STARTS = 7
-BACK_RECOVERY_SECONDS = 90.
 
 
 def loading_spinner(frame):
@@ -167,7 +167,7 @@ class AdRewards:
         deadline = self.clock() + seconds
         while self.clock() < deadline:
             self.check_stop()
-            self.sleeper(min(.1, deadline - self.clock()))
+            self.sleeper(max(0., min(.1, deadline - self.clock())))
         self.check_stop()
 
     def persist(self):
@@ -290,38 +290,13 @@ class AdRewards:
             self.pause(.1)
         raise TimeoutError('CM 入口加载转圈未结束，停止固定位置输入')
 
-    def restart_game(self, attempt):
-        if not attempt.get("start_requested"):
-            raise RuntimeError("尚未确认本任务广告启动，禁止关闭游戏")
-        self.check_stop()
-        restart = {"force_stop_requested": True, "status": "restarting"}
-        attempt["restart"] = restart
-        self.report['restart_requests'] += 1
-        self.persist()
-        self.log(f"广告 BACK {BACK_RECOVERY_SECONDS:g} 秒未返回：关闭并重启日服游戏，再回到奖励页")
-        # 只关闭本任务已请求广告的日服进程；不会触碰其他应用或调用演出控制器。
-        self.device.shell("am force-stop com.sega.pjsekai")
-        self.check_stop()
-        self.device.shell("monkey -p com.sega.pjsekai -c android.intent.category.LAUNCHER 1")
-        if self.game_login is None:
-            raise RuntimeError("广告重启缺少共用登录服务，停止追加请求")
-        restart["login"] = self.game_login.run(wait_for_home=True)
-        restart["status"] = "login_returned"
-        self.persist()
-        self.device.preflight()
-        return self.navigate()[0]
-
-    def record_return(self, attempt, state, *, restarted=False):
-        attempt.update(status='restarted' if restarted else 'returned', returned_at=self.clock(),
-                       returned_after_restart=restarted)
-        if restarted:
-            self.report['consecutive_restarts'] += 1
-        else:
-            self.report['normal_returns'] += 1
-            self.report['consecutive_restarts'] = 0
+    def record_return(self, attempt, state):
+        attempt.update(status="returned", returned_at=self.clock(), returned_after_restart=False)
+        self.report["normal_returns"] += 1
         write_image(self.directory / f"ad-{attempt['index']:02d}-returned.png", self.last_frame)
         self.persist()
         return state
+
 
     def start_ad(self, state):
         attempt = {'index': len(self.report['ads']) + 1, 'status': 'opening_confirmation',
@@ -353,38 +328,13 @@ class AdRewards:
         return None
 
     def watch(self, attempt):
-        self.log(f"广告奖励：第 {attempt['index']} 次，先等待 10 秒，再按 BACK 返回")
-        self.pause(10.)
-        deadline = self.clock() + 120.
-        recovery_at = self.clock() + BACK_RECOVERY_SECONDS
-        while self.clock() < deadline:
-            state, _ = self.observe()
-            if self.clock() >= deadline:
-                break
-            if state["state"] == "rewards":
-                return self.record_return(attempt, state)
-            if self.clock() >= recovery_at:
-                if self.report['consecutive_restarts'] >= 2:
-                    attempt['final_recovery_only'] = True
-                restored = self.restart_game(attempt)
-                return self.record_return(attempt, restored, restarted=True)
-            if state["state"] in {"home", "map", "street", "street_cm", "watch_confirm", "title"}:
-                raise RuntimeError("广告等待已离开播放器或返回确认弹窗，停止 BACK 并保留未完成记录")
-            self.check_stop()
-            attempt["back_requests"] += 1
-            self.persist()
-            # 广告页只使用用户指定的 BACK，不触碰外链、购买、下载或安装按钮。
-            self.device.back()
-            self.pause(1.)
-        self.check_stop()
-        attempt['hard_timeout_recovery'] = True
-        restored = self.restart_game(attempt)
-        return self.record_return(attempt, restored, restarted=True)
+        return AdPlayback(self, attempt).watch()
+
 
     def run(self):
         self.directory = self.report_root / (datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:8])
         make_directory(self.directory, parents=True)
-        self.report = {"schema_version": 2, "task": "ad_rewards", "completed": False,
+        self.report = {"schema_version": 3, "task": "ad_rewards", "completed": False,
                        "started_at": datetime.now().astimezone().isoformat(), "navigation": [],
                        "ads": [], "started_ads": 0, "normal_returns": 0, "restart_requests": 0,
                        "consecutive_restarts": 0, "completed_ads": None, "rewards_claimed": None,
@@ -405,11 +355,6 @@ class AdRewards:
                     self.log('固定位置未弹出观看确认，结束本次点击循环')
                     break
                 state = self.watch(attempt)
-                if self.report['consecutive_restarts'] >= 3:
-                    self.report['finish_reason'] = 'consecutive_restart_limit'
-                    self.report['error'] = '连续三次 BACK 无效，已恢复游戏页面，结束本次点击循环'
-                    self.log('连续三次 BACK 无效，已恢复游戏页面，结束本次点击循环')
-                    break
             else:
                 self.report['finish_reason'] = 'start_request_limit'
                 self.report['completed'] = True

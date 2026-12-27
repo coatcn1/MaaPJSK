@@ -44,6 +44,10 @@ class MaaDevice:
     def back(self) -> None:
         self.controller.post_click_key(4).wait()
 
+    def checked_back(self) -> None:
+        if not self.controller.post_click_key(4).wait().succeeded:
+            raise RuntimeError("MFA 控制器 BACK 输入失败")
+
     def home(self) -> None:
         # HOME 将游戏留在后台；回执失败时不能声称已返回模拟器主页。
         if not self.controller.post_click_key(3).wait().succeeded:

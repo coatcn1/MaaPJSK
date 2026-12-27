@@ -12,6 +12,9 @@ import numpy as np
 
 from agent import ad_rewards as agent
 from project_sekai.ad_rewards import AdRewardPages, AdRewards, REWARD_POINT, WATCH_POINT, loading_spinner
+from project_sekai.ad_controls import AdControl, visible_control, tiktok_reveal
+from project_sekai.ad_playback import MIN_PLAYBACK, REVEAL_AFTER, WATCH_LIMIT
+from project_sekai.maa_device import MaaDevice
 from project_sekai.ocr import Reading
 from project_sekai.navigator import Navigator
 from project_sekai.song_identity import read_image
@@ -22,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class SimulatedAdDevice:
     def __init__(self, clock, *, returns=True, popups=True, max_popup_starts=None, card_counts=(4, 3, 1),
-                 world_map=False, ignored_world_requests=0, return_sequence=None):
+                 world_map=False, ignored_world_requests=0):
         self.clock, self.state, self.events = clock, 'home', []
         self.returns, self.popups = returns, popups
         self.max_popup_starts = max_popup_starts
@@ -30,7 +33,9 @@ class SimulatedAdDevice:
         self.starts, self.returned, self.screenshots = 0, 0, 0
         self.screens_before_taps, self.fixed_click_observations = [], []
         self.last_reward_seen = None
-        self.return_sequence = return_sequence
+        self.store = False
+        self.live_activity = "TTRewardVideoActivity"
+        self.window = None
         self.preflight = Mock()
         self.shell = Mock(side_effect=self._shell)
         self.world_map, self.ignored_world_requests = world_map, ignored_world_requests
@@ -43,10 +48,22 @@ class SimulatedAdDevice:
         return ''
 
     def screenshot(self):
+        if self.store:
+            raise AssertionError("不能采集商店页面")
         self.screenshots += 1
         frame = np.full((720, 1280, 3), 255, np.uint8)
         frame[0, 0] = self.card_count
+        if self.state == "unknown" and self.returns:
+            _add_cross(frame)
         return frame
+
+    def checked_shell(self, command):
+        if command != "dumpsys window":
+            raise AssertionError("广告只能读取当前窗口")
+        activity = self.live_activity if self.state == "unknown" else "UnityPlayerActivity"
+        window = self.window or ("com.android.vending/.AssetBrowserActivity" if self.store
+                                 else "com.sega.pjsekai/." + activity)
+        return "mCurrentFocus=Window{ab u0 " + window + "}"
 
     def observe(self, frame):
         if self.state == 'rewards':
@@ -80,6 +97,10 @@ class SimulatedAdDevice:
                 raise AssertionError('未知页不得点击观看开始')
             self.starts += 1
             self.state = 'unknown'
+        elif (x, y) == (1234, 40) and self.state == "unknown" and not self.store:
+            self.state = "rewards"
+            self.returned += 1
+            self.card_count = self.card_counts[min(self.returned, len(self.card_counts) - 1)]
         else:
             raise AssertionError('未经授权的广告页面点击')
 
@@ -87,15 +108,16 @@ class SimulatedAdDevice:
         self.events.append(('swipe', args, self.clock.now))
         self.state = 'street_cm'
 
-    def back(self):
+    def checked_back(self):
+        if not self.store:
+            raise AssertionError("BACK 只能用于已确认的商店")
         self.events.append(('back', (), self.clock.now))
-        if self.state == 'rewards':
-            raise AssertionError('已返奖励页不能再发送 BACK')
-        returns = self.returns if self.return_sequence is None else self.return_sequence[self.starts - 1]
-        if returns:
-            self.state = 'rewards'
-            self.returned += 1
-            self.card_count = self.card_counts[min(self.returned, len(self.card_counts) - 1)]
+        self.store = False
+
+
+def _add_cross(frame, x=1234, y=40):
+    for sign in (-1, 1):
+        cv2.line(frame, (x-7, y-sign*7), (x+7, y+sign*7), (0, 0, 0), 2, cv2.LINE_AA)
 
 
 class AdRewardsTests(unittest.TestCase):
@@ -150,7 +172,7 @@ class AdRewardsTests(unittest.TestCase):
         self.assertEqual(report['finish_reason'], 'fixed_position_no_confirmation')
         self.assertIs(report['completed'], False)
         self.assertIn('观看确认', report['error'])
-        self.assertTrue(all(event[1] in {REWARD_POINT, WATCH_POINT, (42, 42), (223, 435), (1152, 190)}
+        self.assertTrue(all(event[1] in {REWARD_POINT, WATCH_POINT, (42, 42), (223, 435), (1152, 190), (1234, 40)}
                             for event in device.events if event[0] == 'tap'))
         for _, clicked_at, observed_at in device.fixed_click_observations[1:3]:
             self.assertEqual(clicked_at, observed_at)
@@ -194,86 +216,296 @@ class AdRewardsTests(unittest.TestCase):
         self.assertEqual(len([e for e in device.events if e[:2] == ('tap', WATCH_POINT)]), 7)
         self.assert_agent_completion(report, True)
 
-    def test_back_waits_ten_seconds_and_third_restart_recovers_then_stops(self):
+    def test_close_only_after_playback_and_no_game_back_or_restart(self):
         with tempfile.TemporaryDirectory() as directory:
-            workflow, device, _ = self.workflow(Path(directory), returns=False)
+            workflow, device, _ = self.workflow(Path(directory), max_popup_starts=1)
             report = workflow.run()
-        starts = [e[2] for e in device.events if e[:2] == ('tap', WATCH_POINT)]
-        stops = [e[2] for e in device.events if e[0] == 'shell' and e[1].startswith('am force-stop')]
-        backs = [e[2] for e in device.events if e[0] == 'back']
-        self.assertEqual(len(starts), 3)
-        self.assertEqual(len(stops), 3)
-        self.assertGreaterEqual(backs[0] - starts[0], 10.)
-        for started_at, stopped_at in zip(starts, stops):
-            self.assertAlmostEqual(stopped_at - started_at, 100., places=5)
-            attempt_backs = [at for at in backs if started_at <= at < stopped_at]
-            self.assertEqual(len(attempt_backs), 90)
-            self.assertAlmostEqual(attempt_backs[0] - started_at, 10., places=5)
-            self.assertTrue(all(abs(later - earlier - 1.) < 1e-6
-                                for earlier, later in zip(attempt_backs, attempt_backs[1:])))
-        self.assertEqual(report['restart_requests'], 3)
-        self.assertEqual(report['finish_reason'], 'consecutive_restart_limit')
-        self.assertIs(report['completed'], False)
-        self.assertIn('连续三次', report['error'])
-        self.assertEqual(device.state, 'rewards')
-        self.assertIsNone(report['completed_ads'])
-        self.assert_agent_completion(report, False)
+        started = next(e[2] for e in device.events if e[:2] == ("tap", WATCH_POINT))
+        controls = [e for e in device.events if e[:2] == ("tap", (1234, 40))]
+        self.assertEqual(len(controls), 1)
+        self.assertGreaterEqual(controls[0][2] - started, MIN_PLAYBACK)
+        self.assertEqual(report["ads"][0]["controls"][0]["action"], "close")
+        self.assertEqual(report["normal_returns"], 1)
+        self.assertEqual(report["restart_requests"], 0)
+        self.assertFalse(any(e[0] == "back" for e in device.events))
+        device.shell.assert_not_called()
 
-    def test_return_after_old_twenty_second_limit_keeps_back_and_avoids_restart(self):
-        for return_after in (21., 89., 90.):
-            with self.subTest(return_after=return_after), tempfile.TemporaryDirectory() as directory:
-                workflow, device, clock = self.workflow(Path(directory), returns=False, max_popup_starts=1)
-                original_observe = device.observe
-                watching_since = None
+    def test_applovin_immersive_window_is_a_player_only_in_game(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workflow, device, _ = self.workflow(Path(directory), max_popup_starts=1)
+            device.live_activity = "AppLovinFullscreenImmersiveActivity"
+            report = workflow.run()
+        self.assertEqual(report["normal_returns"], 1)
+        self.assertEqual(report["ads"][0]["controls"][0]["action"], "close")
+        self.assertFalse(any(e[0] == "back" for e in device.events))
 
-                def observe(frame):
-                    nonlocal watching_since
-                    if device.state == 'unknown' and device.starts:
-                        if watching_since is None:
-                            watching_since = clock.now
-                        if clock.now - watching_since >= return_after - 1e-6:
-                            device.state = 'rewards'
-                    return original_observe(frame)
+    def test_two_skip_layers_then_close_are_one_playback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workflow, device, clock = self.workflow(Path(directory), max_popup_starts=1)
+            device.live_activity = "AppLovinFullscreenImmersiveActivity"
+            stages = [(41, 35, 17), (1234, 28, 22)]
+            original_tap, original_frame = device.tap, device.screenshot
 
-                device.observe = observe
-                report = workflow.run()
-                backs = [event[2] for event in device.events if event[0] == 'back']
-                self.assertEqual(report['normal_returns'], 1)
-                self.assertEqual(report['restart_requests'], 0)
-                self.assertEqual(len(backs), int(return_after))
-                self.assertLess(backs[-1], watching_since + return_after)
+            def frame():
+                result = original_frame()
+                if stages and device.state == "unknown":
+                    x, y, radius = stages[0]
+                    result[:] = 218
+                    cv2.circle(result, (x, y), radius, (169,)*3, -1)
+                    cv2.fillConvexPoly(result, np.int32([[x-6, y-5], [x+1, y], [x-6, y+4]]), (255,)*3)
+                    result[y-6:y+6, x+5:x+7] = 255
+                return result
+
+            def tap(x, y):
+                if device.state == "unknown" and stages:
+                    self.assertEqual((x, y), stages.pop(0)[:2])
+                    device.events.append(("skip", (x, y), clock.now))
+                    return
+                original_tap(x, y)
+
+            device.screenshot, device.tap = frame, tap
+            report = workflow.run()
+        self.assertEqual(report["normal_returns"], 1)
+        self.assertEqual([c["action"] for c in report["ads"][0]["controls"]], ["skip", "skip", "close"])
+        self.assertFalse(any(e[0] == "back" for e in device.events))
+
+    def test_missing_button_times_out_with_zero_game_input(self):
+        for activity in ("TTRewardVideoActivity", "UnityPlayerActivity", "ActivityNotRecognized"):
+            with self.subTest(activity=activity), tempfile.TemporaryDirectory() as directory:
+                workflow, device, clock = self.workflow(Path(directory), returns=activity != "TTRewardVideoActivity")
+                device.live_activity = activity
+                with self.assertRaisesRegex(TimeoutError, "150"):
+                    workflow.run()
+                self.assertEqual(workflow.report["ads"][0]["status"], "timeout")
+                self.assertFalse(workflow.report["completed"])
+                self.assertEqual(device.events[-1][:2], ("tap", WATCH_POINT))
+                self.assertAlmostEqual(clock.now-device.events[-1][2], WATCH_LIMIT, places=4)
                 device.shell.assert_not_called()
 
-    def test_slow_observation_retains_back_hard_timeout(self):
+    def test_slow_observation_preserves_absolute_deadline_and_no_late_input(self):
         with tempfile.TemporaryDirectory() as directory:
-            workflow, device, clock = self.workflow(Path(directory), returns=False, max_popup_starts=1)
-            original_observe = device.observe
+            workflow, device, clock = self.workflow(Path(directory))
+            original = device.observe
 
             def observe(frame):
-                if device.state == 'unknown' and device.starts:
-                    clock.now += 120.
-                return original_observe(frame)
+                if device.state == "unknown":
+                    clock.now += WATCH_LIMIT+3.
+                return original(frame)
 
             device.observe = observe
-            report = workflow.run()
-        self.assertTrue(report['ads'][0]['hard_timeout_recovery'])
-        self.assertEqual(report['ads'][0]['back_requests'], 0)
-        self.assertEqual(report['restart_requests'], 1)
-        started_at = next(e[2] for e in device.events if e[:2] == ('tap', WATCH_POINT))
-        stopped_at = next(e[2] for e in device.events if e[0] == 'shell')
-        self.assertAlmostEqual(stopped_at - started_at, 130., places=5)
+            with self.assertRaises(TimeoutError):
+                workflow.run()
+            self.assertEqual(device.events[-1][:2], ("tap", WATCH_POINT))
+            device.shell.assert_not_called()
 
-    def test_normal_return_resets_consecutive_restart_counter(self):
+    def test_known_store_visit_gets_one_back_then_waits_for_close(self):
         with tempfile.TemporaryDirectory() as directory:
-            workflow, _, _ = self.workflow(Path(directory), max_popup_starts=6,
-                return_sequence=[False, False, True, False, False, False])
-            report = workflow.run()
-        self.assertEqual(report['started_ads'], 6)
-        self.assertEqual(report['normal_returns'], 1)
-        self.assertEqual(report['restart_requests'], 5)
-        self.assertEqual(report['consecutive_restarts'], 3)
+            workflow, device, clock = self.workflow(Path(directory), max_popup_starts=1)
+            original = device.checked_shell
+            visited = False
 
-    def test_stop_interrupts_no_popup_ten_second_wait_and_back_loop(self):
+            def focus(command):
+                nonlocal visited
+                if device.state == "unknown" and clock.now > 16. and not visited:
+                    device.store = visited = True
+                return original(command)
+
+            device.checked_shell = focus
+            report = workflow.run()
+        self.assertTrue(visited)
+        self.assertEqual(len([e for e in device.events if e[0] == "back"]), 1)
+        self.assertEqual(report["ads"][0]["store_returns"], 1)
+        self.assertEqual(report["normal_returns"], 1)
+        self.assertIsNone(report["rewards_claimed"])
+
+    def test_stuck_store_never_gets_a_second_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workflow, device, clock = self.workflow(Path(directory))
+            original = device.checked_shell
+
+            def focus(command):
+                if device.state == "unknown" and clock.now > 11.:
+                    device.store = True
+                return original(command)
+
+            device.checked_shell = focus
+            device.checked_back = Mock()
+            with self.assertRaises(TimeoutError):
+                workflow.run()
+            device.checked_back.assert_called_once_with()
+            self.assertEqual(device.events[-1][:2], ("tap", WATCH_POINT))
+
+    def test_foreground_loss_and_direct_store_never_get_input(self):
+        for name in ("com.android.vending/.Main", "com.android.browser/.Tab", "com.sega.pjsekai.other/.AdActivity"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+                workflow, device, _ = self.workflow(Path(directory))
+                device.window = name
+                with self.assertRaisesRegex(RuntimeError, "商店|Google Play"):
+                    workflow.run()
+                self.assertEqual(device.events[-1][:2], ("tap", WATCH_POINT))
+                device.shell.assert_not_called()
+
+    def test_persistent_close_button_is_not_repeated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workflow, device, _ = self.workflow(Path(directory))
+            original = device.tap
+
+            def tap(x, y):
+                original(x, y)
+                if (x, y) == (1234, 40):
+                    device.state = "unknown"
+
+            device.tap = tap
+            with self.assertRaises(TimeoutError):
+                workflow.run()
+            self.assertEqual(sum(e[:2] == ("tap", (1234, 40)) for e in device.events), 1)
+
+    def test_tiktok_blank_margin_is_only_tried_once_after_the_long_wait(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workflow, device, clock = self.workflow(Path(directory), returns=False, max_popup_starts=1)
+            original = device.tap
+
+            def tap(x, y):
+                if (x, y) == (1234, 40):
+                    device.events.append(("reveal", (x, y), clock.now))
+                    return
+                original(x, y)
+
+            device.tap = tap
+            with patch("project_sekai.ad_playback.tiktok_reveal", return_value=AdControl("reveal", 1234, 40)):
+                with self.assertRaises(TimeoutError):
+                    workflow.run()
+            requested = next(e[2] for e in device.events if e[:2] == ("tap", WATCH_POINT))
+            touches = [e for e in device.events if e[0] == "reveal"]
+            self.assertEqual(len(touches), 1)
+            self.assertGreaterEqual(touches[0][2]-requested, REVEAL_AFTER)
+
+    def test_lost_control_at_last_recheck_never_gets_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workflow, device, _ = self.workflow(Path(directory))
+            button = AdControl("close", 1234, 40)
+            samples = iter([button, button, None])
+            with patch("project_sekai.ad_playback.visible_control", side_effect=lambda *_: next(samples, None)):
+                with self.assertRaises(TimeoutError):
+                    workflow.run()
+            self.assertEqual(device.events[-1][:2], ("tap", WATCH_POINT))
+
+    def test_close_cross_requires_one_isolated_diagonal_pair_near_a_top_corner(self):
+        frame = np.full((720, 1280, 3), 255, np.uint8)
+        _add_cross(frame, 563, 45)
+        _add_cross(frame, 48, 670)
+        self.assertIsNone(visible_control(frame))
+        _add_cross(frame)
+        self.assertEqual(visible_control(frame), AdControl("close", 1234, 40))
+        _add_cross(frame, 30, 39)
+        self.assertIsNone(visible_control(frame))
+
+    def test_skip_icon_needs_separate_bar_triangle_and_dark_disk(self):
+        for x, y, radius in ((41, 35, 17), (1239, 37, 17), (1234, 28, 22)):
+            frame = np.full((720, 1280, 3), 218, np.uint8)
+            cv2.circle(frame, (x, y), radius, (169, 169, 169), -1)
+            cv2.fillConvexPoly(frame, np.int32([[x-6, y-5], [x+1, y], [x-6, y+4]]), (255, 255, 255))
+            self.assertIsNone(visible_control(frame))
+            frame[y-6:y+6, x+5:x+7] = 255
+            self.assertEqual(visible_control(frame), AdControl("skip", x, y))
+            flat = frame.copy()
+            flat[flat == 218] = 169
+            self.assertIsNone(visible_control(flat))
+            _add_cross(frame, 1234 if x < 500 else 42, 41)
+            self.assertIsNone(visible_control(frame))
+
+    def test_skip_icon_on_black_letterbox_needs_a_complete_outline(self):
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        cv2.circle(frame, (41, 35), 17, (7,)*3, -1)
+        cv2.fillConvexPoly(frame, np.int32([[35, 30], [42, 35], [35, 39]]), (255,)*3)
+        frame[29:41, 46:48] = 255
+        self.assertIsNone(visible_control(frame))
+        cv2.ellipse(frame, (41, 35), (17, 17), 0, 0, 250, (23,)*3)
+        self.assertIsNone(visible_control(frame))
+        cv2.circle(frame, (41, 35), 17, (23,)*3)
+        self.assertEqual(visible_control(frame), AdControl("skip", 41, 35))
+
+    def test_skip_icon_on_dark_blue_needs_the_colored_rim(self):
+        frame = np.full((720, 1280, 3), (185, 63, 31), np.uint8)
+        cv2.circle(frame, (41, 35), 17, (155, 57, 32), -1)
+        cv2.fillConvexPoly(frame, np.int32([[35, 30], [42, 35], [35, 39]]), (255,)*3)
+        frame[29:41, 46:48] = 255
+        self.assertEqual(visible_control(frame), AdControl("skip", 41, 35))
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        self.assertIsNone(visible_control(cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)))
+        frame[np.all(frame == (185, 63, 31), axis=2)] = (155, 57, 32)
+        self.assertIsNone(visible_control(frame))
+
+    def test_mintegral_arrow_over_scoreboard_checks_radial_opacity(self):
+        frame = np.full((720, 1280, 3), 221, np.uint8)
+        frame[51:74, 1216:1244] = 255
+        frame[59:75, 1233:1240] = 0
+        ocr = Mock()
+        ocr.read.return_value = Reading("Mintegral", .994)
+        mask = np.zeros(frame.shape[:2], np.uint8)
+        cv2.circle(mask, (1236, 45), 22, 1, -1)
+        for opacity in (.74, .4):
+            tile = frame.copy()
+            tile[mask > 0] = tile[mask > 0]*opacity
+            cv2.polylines(tile, [np.int32([[1232, 36], [1241, 45], [1232, 54]])], False, (255,)*3, 3)
+            found = visible_control(tile, ocr, "MBRewardVideoActivity")
+            self.assertEqual(found, AdControl("skip", 1236, 45) if opacity == .4 else None)
+
+    def test_mintegral_arrow_needs_watermark_activity_and_exact_circle(self):
+        player = "MBRewardVideoActivity"
+        frame = np.full((720, 1280, 3), 174, np.uint8)
+        cv2.circle(frame, (1236, 45), 22, (69,)*3, -1)
+        cv2.polylines(frame, [np.int32([[1232, 36], [1241, 45], [1232, 54]])], False, (255,)*3, 3)
+        ocr = Mock()
+        ocr.read.return_value = Reading("Mintegral", .994)
+        self.assertIsNone(visible_control(frame, ocr))
+        self.assertEqual(visible_control(frame, ocr, player), AdControl("skip", 1236, 45))
+        ocr.read.return_value = Reading("Mintegral", .91)
+        self.assertIsNone(visible_control(frame, ocr, player))
+        ocr.read.return_value = Reading("Next", .99)
+        self.assertIsNone(visible_control(frame, ocr, player))
+        ocr.read.return_value = Reading("Mintegral", .99)
+        frame[:, 1201:] = frame[:, 1201:][:, ::-1]
+        self.assertIsNone(visible_control(frame, ocr, player))
+
+    def test_skip_labels_refuse_countdown_unknown_or_install_text(self):
+        frame = np.full((720, 1280, 3), 15, np.uint8)
+        cv2.putText(frame, "Skip", (1156, 56), cv2.FONT_HERSHEY_SIMPLEX, .91, (255,255,255), 2)
+        ocr = Mock()
+        for text in ("5 スキップ", "広告まで", "Install", "開く", "Google Play", "視聴開始", "ダウンロード"):
+            ocr.read.return_value = Reading(text, .999)
+            self.assertIsNone(visible_control(frame, ocr))
+        for text in ("スキップ", "Skip Ad", "跳过", "閉じる"):
+            ocr.read.return_value = Reading(text, .99)
+            self.assertEqual(visible_control(frame, ocr).kind, "close" if text == "閉じる" else "skip")
+        ocr.read.return_value = Reading("閉じる", .67)
+        self.assertIsNone(visible_control(frame, ocr))
+
+    def test_local_tiktok_video_margin_and_tiny_close_are_mutually_exclusive(self):
+        folder = ROOT/".local/ad-rewards-20261007"
+        if not (folder/"first-ad-loop-final.png").exists():
+            self.skipTest("缺少可选的旧广告采样")
+        from project_sekai.ocr import LineOcr
+        ocr = LineOcr(ROOT/"resource/models/song_title_ocr")
+        for name in ("first-ad-loop-final", "first-ad-end-back", "first-ad-escape111", "first-ad-after10"):
+            with self.subTest(name=name):
+                frame = read_image(folder/(name+".png"))
+                reveal = tiktok_reveal(frame, ocr)
+                close = visible_control(frame, ocr)
+                self.assertEqual(reveal, AdControl("reveal", 1234, 40) if name == "first-ad-loop-final" else None)
+                self.assertEqual(close, AdControl("close", 1234, 40) if name == "first-ad-end-back" else None)
+                if reveal:
+                    frame[29:55, 1210:1250] = 0
+                    self.assertIsNone(tiktok_reveal(frame, ocr))
+
+    def test_checked_back_requires_a_successful_job(self):
+        controller = Mock()
+        controller.post_click_key.return_value.wait.return_value.succeeded = False
+        with self.assertRaisesRegex(RuntimeError, "BACK"):
+            MaaDevice(controller).checked_back()
+        controller.post_click_key.assert_called_once_with(4)
+
+    def test_stop_interrupts_no_popup_wait_and_player_loop(self):
         for stop_after, popups in [(1., False), (5., True), (14., True), (99., True)]:
             with self.subTest(stop_after=stop_after), tempfile.TemporaryDirectory() as directory:
                 workflow, device, clock = self.workflow(Path(directory), returns=False, popups=popups)
@@ -284,6 +516,7 @@ class AdRewardsTests(unittest.TestCase):
                 self.assertLessEqual(clock.now, stop_after + .1)
                 self.assertTrue(workflow.report['cancelled'])
                 self.assertFalse(any(e[2] >= stop_after for e in device.events))
+
 
     def test_manual_unknown_ad_does_not_get_fixed_click_or_force_stop(self):
         with tempfile.TemporaryDirectory() as directory:
