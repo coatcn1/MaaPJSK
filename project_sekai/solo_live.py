@@ -125,6 +125,8 @@ class LiveResult:
 
 
 class SoloLive:
+    task_label = "单人谱面演出"
+
     def __init__(self, device, template_config: Path, chart_root: Path, model_root: Path, report_root: Path,
                  *, stop_requested=lambda: False, log_message=print) -> None:
         self.device, self.stop_requested, self.log = device, stop_requested, log_message
@@ -452,13 +454,19 @@ class SoloLive:
             return 'ready'
         return 'unknown'
 
-    def select(self, difficulty: str, song_mode: str, *, song_name: str | None = None):
-        expected_song_id = self.resolve_specified_song(song_name, difficulty) if song_mode == 'specified' else None
+    def open_song_select(self):
         self.navigator.return_to_home()
         self.navigator.tap(1194, 649, "主页 Live")
         self.navigator.wait_stable_live_menu()
         self.navigator.tap(722, 235, "单人 Live")
-        frame = self.navigator.wait("song_select")
+        return self.navigator.wait("song_select")
+
+    def wait_preparation(self):
+        return self.navigator.wait("prepare")
+
+    def select(self, difficulty: str, song_mode: str, *, song_name: str | None = None):
+        expected_song_id = self.resolve_specified_song(song_name, difficulty) if song_mode == 'specified' else None
+        frame = self.open_song_select()
         selected = self.matcher.match(frame, difficulty, "song_select") if song_mode == "current" else None
         if song_mode == 'specified':
             # 先确认目标歌曲，再切换该歌曲的难度组；上一首没有APPEND不能阻止有APPEND的指定目标。
@@ -494,7 +502,7 @@ class SoloLive:
             if state != 'ready':
                 raise RuntimeError("指定歌曲的决定按钮未确认可用，拒绝点击")
         self.navigator.tap(1007, 590, "选曲确认")
-        frame = self.navigator.wait("prepare")
+        frame = self.wait_preparation()
         prepared = self.matcher.match(frame, difficulty, "prepare")
         if selected is not None and selected.song_id != prepared.song_id:
             raise RuntimeError("切换难度后当前歌曲发生变化，拒绝演出其他歌曲")
@@ -581,6 +589,11 @@ class SoloLive:
         # 只有菜单保存及返回成功才缓存；每局可用体力和回复证据不属于设置快照。
         snapshot.update({key: bonus[key] for key in ("requested_consumption", "consumption", "confirmed",
                                                    "original_consumption", "source_report")})
+
+    def prepare_round(self, report, directory, bonus_snapshot, bonus_consumption, recovery_mode, recovery_count):
+        self.prepare_task_bonus(bonus_consumption, report, directory, bonus_snapshot)
+        self.prepare_playback(report)
+        self.ensure_bonus_available(recovery_mode, recovery_count, report, directory)
 
     def prepare_playback(self, report, *, frame=None):
         self.navigator.ensure_auto(False)
@@ -1594,11 +1607,24 @@ class SoloLive:
         return {'updated': asdict(updated), 'return_to_title': asdict(title),
                 'modal_box': [int(modal[0] + 220), int(modal[1] + 220), int(modal[2]), int(modal[3])]}
 
-    def recover_settlement_title(self, report, directory, error, deadline):
+    @staticmethod
+    def can_recover_settlement(report):
         end = report.get('end_detection', {})
-        if (not input_finished(report) or report.get('phase') != 'settlement'
-                or end.get('input_and_release_complete') is not True or end.get('confirmation_frames', 0) < 2
-                or any(report.get(key) for key in ('death_confirmed', 'cancelled', 'release_error', 'playback_error'))):
+        return (report.get('phase') == 'settlement' and input_finished(report)
+                and end.get('input_and_release_complete') is True and end.get('confirmation_frames', 0) >= 2
+                and report.get('live_status') != 'failed'
+                and not any(report.get(key) for key in ('death_confirmed', 'cancelled', 'release_error', 'playback_error')))
+
+    def settlement_login_service(self, report):
+        if getattr(self, '_settlement_login_report', None) is not report:
+            self.settlement_login = GameLogin(
+                self.device, self.navigator, self.report_root.parent / 'game-login-runs',
+                stop_requested=self.stop_requested, log_message=self.log, ocr=self.ocr)
+            self._settlement_login_report = report
+        return self.settlement_login
+
+    def recover_settlement_title(self, report, directory, error, deadline):
+        if not self.can_recover_settlement(report):
             raise error
         self.navigator._check_stop()
         if not title_screen_visible(error.frame, self.navigator):
@@ -1616,24 +1642,20 @@ class SoloLive:
                                                         'confirmation_frames': 2})
         write_image(directory / 'settlement-title-first.png', error.frame)
         write_image(directory / 'settlement-title-confirmed.png', fresh)
-        if getattr(self, '_settlement_login_report', None) is not report:
-            self._settlement_login_report = report
-            self.settlement_login = GameLogin(
-                self.device, self.navigator, self.report_root.parent / 'game-login-runs',
-                stop_requested=self.stop_requested, log_message=self.log, ocr=self.ocr)
+        login = self.settlement_login_service(report)
         try:
             self.log('结算后确认登录页，停止 BACK 并登录，回主页后计入已演出次数')
-            outcome = self.settlement_login.run(wait_for_home=True, resume=True, deadline=deadline)
+            outcome = login.run(wait_for_home=True, resume=True, deadline=deadline)
             recovery.update(status='home_confirmed', report=outcome)
         except Exception as login_error:
             recovery.update(status='failed', error=f'{type(login_error).__name__}: {login_error}',
-                            report=getattr(self.settlement_login, 'report', {}))
+                            report=getattr(login, 'report', {}))
             raise
         self.navigator._check_stop()
         # 登录服务的回执后仍获取实际主页，不以标题消失代替本局的返回证明。
         return self.check_observation_frame(self.device.screenshot())
 
-    def collect(self, report: dict, directory: Path):
+    def collect(self, report: dict, directory: Path, *, handle_overlay=None):
         deadline = time.monotonic() + 120
         completed = False
         failed = False
@@ -1697,6 +1719,11 @@ class SoloLive:
                 failed = True
                 report["live_status"] = "failed"
                 write_image(directory / "live-failed.png", frame)
+            # 挑战印章会遮住成绩。首次观察和 BACK 前的新帧均须拦截，避免把弹窗背后的数字当成成绩。
+            if handle_overlay is not None and handle_overlay(frame, end_guard.ended, deadline):
+                last_candidate = None
+                stable = 0
+                return True
             # 标签来自本帧既有 OCR；数字尚未就绪也能证明已到成绩页，不沿用上一帧或上一局标记。
             self._result_label_visible = False
             candidate = None
@@ -1713,7 +1740,7 @@ class SoloLive:
                     result["total_matches_chart"] = result["total"] == expected_total if expected_total else None
                     report["judgements"] = result
                     write_image(directory / "result.png", frame)
-            return candidate
+            return False
 
         def wait_for_result_digits(frame):
             nonlocal result_observation_deadline
@@ -1771,7 +1798,8 @@ class SoloLive:
                 continue
             if wait_for_transition(frame):
                 continue
-            inspect_settlement(frame)
+            if inspect_settlement(frame):
+                continue
             if self.navigator.match(frame, "home")[0] >= self.navigator.threshold:
                 require_current_release()
                 if failed:
@@ -1819,7 +1847,8 @@ class SoloLive:
                 continue
             if wait_for_transition(confirmation):
                 continue
-            inspect_settlement(confirmation)
+            if inspect_settlement(confirmation):
+                continue
             if wait_for_result_digits(confirmation):
                 continue
             if self.navigator.match(confirmation, "home")[0] >= self.navigator.threshold:
@@ -1863,7 +1892,7 @@ class SoloLive:
         consumption_label = "沿用游戏设置" if bonus_consumption == "current" else f"每局 {bonus_consumption} 体力"
         recovery_label = "自动用药关闭" if recovery_mode == "off" else f"不足时使用{'小' if recovery_mode == 'small' else '大'}饮料补足下一局所需体力"
         trace_requested = trace_opening_head_guard_requested()
-        self.log(f"单人谱面演出：已完成 0 / 总数 {count}；{difficulty.upper()}；{consumption_label}；{recovery_label}；"
+        self.log(f"{self.task_label}：已完成 0 / 总数 {count}；{difficulty.upper()}；{consumption_label}；{recovery_label}；"
                  f"TRACE首头候选请求：{'开启' if trace_requested else '关闭'}")
         while self.performed_rounds < count:
             if self.stop_requested():
@@ -1908,9 +1937,7 @@ class SoloLive:
                 self.set_performance_trace_plan(events)
                 report["chart"]["duration"] = chart.duration
                 report["chart"]["planned_actions"] = len(events)
-                self.prepare_task_bonus(bonus_consumption, report, directory, bonus_snapshot)
-                self.prepare_playback(report)
-                self.ensure_bonus_available(recovery_mode, recovery_count, report, directory)
+                self.prepare_round(report, directory, bonus_snapshot, bonus_consumption, recovery_mode, recovery_count)
                 if engine == "native":
                     from .native_player import NativePlayer, NativeStartupRejected
                     native_player = NativePlayer(self.device.controller, events, directory, self.stop_requested,
@@ -2104,7 +2131,7 @@ class SoloLive:
             self.performed_rounds += 1
             if report.get("completed"):
                 self.completed_rounds += 1
-            self.log(f"单人谱面演出：已完成 {self.performed_rounds} / 总数 {count}；完整成绩 {self.completed_rounds}；{("报告 " + directory.name) if enabled() else "本局未写入日志"}")
+            self.log(f"{self.task_label}：已完成 {self.performed_rounds} / 总数 {count}；完整成绩 {self.completed_rounds}；{("报告 " + directory.name) if enabled() else "本局未写入日志"}")
             if report.get("settlement_warning"):
                 self.log(f"{report['settlement_warning']}；已演出 {round_index}/{count}，完整记录 {self.completed_rounds}")
             if report.get("judgements"):

@@ -11,12 +11,15 @@ from maa.custom_action import CustomAction
 from project_sekai.maa_device import MaaDevice
 from project_sekai.game_login import login_at_task_start
 from project_sekai.solo_live import SoloLive
+from project_sekai.challenge_live import ChallengeLive, TEAMS, validate_character
+from project_sekai.challenge_rewards import REWARD_MODES
 from project_sekai.performance_settings import PerformanceSettings
 from project_sekai.failure_summary import attach_failure_summary, finish_failure_summary
 from project_sekai.calibration import CalibrationProfiles, CalibrationRunner, environment_signature
 
 
 _SETTINGS: dict[int, dict] = {}
+_CHALLENGE_SETTINGS: dict[int, dict] = {}
 
 
 def load_performance(root: Path):
@@ -41,14 +44,17 @@ def tap_feedback_options(settings):
     return {}
 
 
-def create_workflow(context, root: Path):
+def create_workflow(context, root: Path, *, challenge=None):
     config = Path(os.environ.get("MAAPJSK_TEMPLATE_CONFIG", root / "config/maapjsk-templates.json"))
     chart_config = json.loads((root / "config/chart-sync.json").read_text(encoding="utf-8-sig"))
     device = MaaDevice(context.tasker.controller)
-    workflow = SoloLive(device, config, Path(chart_config["output_root"]),
-                    root / "resource/models/song_title_ocr", root / "debug/solo-chart-runs",
-                    stop_requested=lambda: bool(context.tasker.stopping),
-                    log_message=lambda message: visible_log(context, message))
+    workflow_type = ChallengeLive if challenge else SoloLive
+    reports = "challenge-chart-runs" if challenge else "solo-chart-runs"
+    workflow = workflow_type(device, config, Path(chart_config["output_root"]),
+                             root / "resource/models/song_title_ocr", root / "debug" / reports,
+                             stop_requested=lambda: bool(context.tasker.stopping),
+                             log_message=lambda message: visible_log(context, message),
+                             **(challenge or {}))
     # MaaFramework 5.10.2 再取远程 controller 会替换旧代理；登录与演奏必须共用同一设备句柄。
     login_at_task_start(context, root, lambda message: visible_log(context, message), device=device)
     return workflow
@@ -98,55 +104,94 @@ def visible_log(context, content: str):
 
 @AgentServer.custom_action("ProjectSekaiSoloLiveConfig")
 class ProjectSekaiSoloLiveConfig(CustomAction):
+    settings = _SETTINGS
+    label = "单人谱面"
+
+    def validate(self, identifier, key, value):
+        return validate_option(key, value)
+
     def run(self, context, argv) -> bool:
         identifier = None
         try:
-            if context.tasker.stopping:
-                return False
             identifier = task_id(argv)
+            if context.tasker.stopping:
+                self.settings.pop(identifier, None)
+                return False
             options = json.loads(argv.custom_action_param or "{}")
             if len(options) != 1:
                 raise ValueError("每个配置节点必须只提供一项选项")
             key, value = next(iter(options.items()))
-            validated = validate_option(key, value)
+            validated = self.validate(identifier, key, value)
             if key == "difficulty":
                 # 入口重置本任务数据；不复用上一局或其他 MFA 任务的难度配置。
-                _SETTINGS[identifier] = {"difficulty": validated}
+                self.settings[identifier] = {"difficulty": validated}
             else:
-                _SETTINGS[identifier][key] = validated
+                self.settings[identifier][key] = validated
             return True
         except Exception as error:
             if identifier is not None:
-                _SETTINGS.pop(identifier, None)
-            print(f"单人谱面设置失败：{error}", flush=True)
+                self.settings.pop(identifier, None)
+            print(f"{self.label}设置失败：{error}", flush=True)
             return False
+
+
+@AgentServer.custom_action("ProjectSekaiChallengeLiveConfig")
+class ProjectSekaiChallengeLiveConfig(ProjectSekaiSoloLiveConfig):
+    settings = _CHALLENGE_SETTINGS
+    label = "挑战演出"
+
+    def validate(self, identifier, key, value):
+        if key == "reward" and value in REWARD_MODES:
+            return value
+        if key == "team" and isinstance(value, str) and value in TEAMS:
+            return value
+        if key == "character":
+            validate_character(self.settings[identifier].get("team"), value)
+            return value
+        if key in {"difficulty", "song_mode", "song_name"}:
+            return validate_option(key, value)
+        raise ValueError(f"挑战演出选项无效：{key}")
 
 
 @AgentServer.custom_action("ProjectSekaiSoloLive")
 class ProjectSekaiSoloLive(CustomAction):
+    config = _SETTINGS
+    challenge = False
+    label = "单人谱面演出"
+
     def run(self, context, argv) -> bool:
         workflow = None
         settings = None
         summary = None
         outcome = 'failed'
         try:
+            settings = self.config.pop(task_id(argv), None)
             if context.tasker.stopping:
                 return False
-            settings = _SETTINGS.pop(task_id(argv))
-            expected_keys = {"difficulty", "song_mode", "count", "recovery_mode"}
+            if settings is None:
+                raise ValueError(f"{self.label}缺少本次任务配置")
+            expected_keys = {"difficulty", "song_mode"}
+            expected_keys.update({"team", "character", "reward"} if self.challenge else {"count", "recovery_mode"})
             if settings.get("song_mode") == "specified":
                 expected_keys.add("song_name")
-            if set(settings) - {"recovery_count"} != expected_keys:
-                raise ValueError("单人谱面任务配置不完整")
+            if set(settings) - (set() if self.challenge else {"recovery_count"}) != expected_keys:
+                raise ValueError(f"{self.label}任务配置不完整")
             root = Path(__file__).resolve().parents[1]
             performance = load_performance(root)
-            retry_limit = getattr(performance, 'play_failure_retry_count', 0)
-            summary = attach_failure_summary(root, getattr(argv, 'custom_action_param', ''), 'solo', retry_limit)
-            if summary is not None:
-                summary.update({'target_rounds': settings['count']})
-            workflow = create_workflow(context, root)
-            if summary is not None:
-                workflow.failure_retry_changed = summary.update
+            if self.challenge:
+                validate_character(settings["team"], settings["character"])
+                settings.update(count=1, recovery_mode="off")
+                retry_limit = 0
+                workflow = create_workflow(context, root, challenge={
+                    "team": settings["team"], "character": settings["character"], "reward": settings["reward"]})
+            else:
+                retry_limit = getattr(performance, 'play_failure_retry_count', 0)
+                summary = attach_failure_summary(root, getattr(argv, 'custom_action_param', ''), 'solo', retry_limit)
+                if summary is not None:
+                    summary.update({'target_rounds': settings['count']})
+                workflow = create_workflow(context, root)
+                if summary is not None:
+                    workflow.failure_retry_changed = summary.update
             profile = None
             if performance.engine == "native" and performance.use_calibration_profile:
                 environment = environment_signature(workflow.device)
@@ -159,7 +204,8 @@ class ProjectSekaiSoloLive(CustomAction):
             visible_log(context, f"演奏设置：{performance.engine}；实际触控偏移 {offset} ms；"
                         f"{'已加载校准配置' if profile else '使用手动偏移'}；判定反馈微调：{feedback_status}")
             workflow.run(settings["count"], settings["difficulty"], settings["song_mode"], offset,
-                         bonus_consumption=performance.bonus_consumption, recovery_mode=settings["recovery_mode"],
+                         bonus_consumption=0 if self.challenge else performance.bonus_consumption,
+                         recovery_mode=settings["recovery_mode"],
                          recovery_count=settings.get("recovery_count", 1), engine=performance.engine,
                          latency_offsets=profile.get("latency_offsets", {}) if profile else None,
                          calibration_profile=profile,
@@ -191,7 +237,7 @@ class ProjectSekaiSoloLive(CustomAction):
                     if report.get("settlement_error"):
                         details.append(f"结算异常：{report['settlement_error']}")
                     details.append(str(error))
-                    visible_log(context, f"单人谱面演出中止：已完成 {completed} / 总数 {count}；{'；'.join(details)}")
+                    visible_log(context, f"{self.label}中止：已完成 {completed} / 总数 {count}；{'；'.join(details)}")
                 except Exception:
                     traceback.print_exc()
             traceback.print_exc()
@@ -199,6 +245,13 @@ class ProjectSekaiSoloLive(CustomAction):
         finally:
             if not finish_failure_summary(summary, workflow, 'stopped' if context.tasker.stopping else outcome):
                 return False
+
+
+@AgentServer.custom_action("ProjectSekaiChallengeLive")
+class ProjectSekaiChallengeLive(ProjectSekaiSoloLive):
+    config = _CHALLENGE_SETTINGS
+    challenge = True
+    label = "挑战演出"
 
 
 @AgentServer.custom_action("ProjectSekaiNativeCalibration")

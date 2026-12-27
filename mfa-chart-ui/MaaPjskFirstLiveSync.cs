@@ -20,7 +20,7 @@ public static class MaaPjskFirstLiveSync
         lock (MaaPjskMaintenance.Sync)
             return !_completed && System.Linq.Enumerable.Any(entries, IsLiveEntry);
     }
-    public static bool IsLiveEntry(string? entry) => entry is "AutoLive" or "SoloChartLive"
+    public static bool IsLiveEntry(string? entry) => entry is "AutoLive" or "SoloChartLive" or "ChallengeChartLive"
         or "CooperativeChartLive" or "OneShotChartLive" or "SoloChartCalibration";
     public static async Task PrepareAsync(CancellationToken token, MaaProcessor? owner = null)
     {

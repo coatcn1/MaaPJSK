@@ -35,7 +35,7 @@ internal static partial class Program
     private static void CheckFirstLiveSync(string python, string fixture, string modePath,
         List<ISukiDialog> dialogs, ISukiDialogManager manager)
     {
-        string[] entries = ["AutoLive", "SoloChartLive", "CooperativeChartLive", "OneShotChartLive", "SoloChartCalibration"];
+        string[] entries = ["AutoLive", "SoloChartLive", "ChallengeChartLive", "CooperativeChartLive", "OneShotChartLive", "SoloChartCalibration"];
         Require(entries.All(entry => MaaPjskFirstLiveSync.NeedsSync([entry])), "所有演出入口均须首次同步");
         Require(!MaaPjskFirstLiveSync.NeedsSync(["UuGameStart", "AdRewards", "Connection", "CheckUpdate", null])
             && !MaaPjskFirstLiveSync.NeedsSync([]), "广告、连接、更新和空队列不触发首次同步");
