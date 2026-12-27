@@ -172,6 +172,14 @@ if (Test-Path -LiteralPath $chartSettingsLibrary -PathType Leaf) {
     if ($compatibility.stock_sha256 -ne $stockHash) {
         throw 'MFA Core 库已变化，请重新运行 build-chart-settings.ps1 后部署。'
     }
+    $projectIcon = Join-Path $projectRoot 'mfa-chart-ui\MaaPJSK.ico'
+    $projectHost = Join-Path $projectRoot '.local\chart-settings\build\MFAAvalonia.exe'
+    if ($compatibility.stock_host_sha256 -ne (Get-FileHash -LiteralPath $sourceExe -Algorithm SHA256).Hash -or
+        $compatibility.host_sha256 -ne (Get-FileHash -LiteralPath $projectHost -Algorithm SHA256).Hash -or
+        $compatibility.icon_sha256 -ne (Get-FileHash -LiteralPath $projectIcon -Algorithm SHA256).Hash) {
+        throw 'MFA 桌面宿主或图标已变化，请重新运行 build-chart-settings.ps1 后部署。'
+    }
+    Copy-Item -LiteralPath $projectHost -Destination $targetExe -Force
     Copy-Item -LiteralPath $chartSettingsLibrary -Destination (Join-Path $targetRoot 'libs\MFAAvalonia.Core.dll') -Force
 }
 
