@@ -56,6 +56,24 @@ class MaaDevice:
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 450) -> None:
         self.controller.post_swipe(x1, y1, x2, y2, duration_ms).wait()
 
+    def checked_swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int) -> None:
+        if not self.controller.post_swipe(x1, y1, x2, y2, duration_ms).wait().succeeded:
+            raise RuntimeError("MFA 控制器移动失败")
+
+    def joystick_down(self) -> None:
+        if not self.controller.post_touch_down(260, 500, 0, 1).wait().succeeded:
+            raise RuntimeError("家园摇杆按下失败")
+
+    def joystick_move(self, dx: int, dy: int) -> None:
+        if dx*dx + dy*dy > 150**2:
+            raise ValueError("超出家园摇杆区域")
+        if not self.controller.post_touch_move(260+dx, 500+dy, 0, 1).wait().succeeded:
+            raise RuntimeError("家园摇杆移动失败")
+
+    def joystick_up(self) -> None:
+        if not self.controller.post_touch_up(0).wait().succeeded:
+            raise RuntimeError("家园摇杆释放未确认，停止后续输入")
+
     def shell(self, command: str) -> str:
         _bind_shell_api()
         return str(self.controller.post_shell(command, 5000).wait().get())

@@ -23,6 +23,20 @@ internal static partial class Program
         try
         {
             field.SetValue(null, definition);
+            var garden = definition.Task!.Single(t => t.Entry == "MySekai");
+            var mode = garden.Option!.Single();
+            TaskLoader.SetDefaultOptionValue(definition, mode);
+            Require(garden.Check == false && mode.Index == 0, "家园任务独立添加，默认日常巡回");
+            string[] modes = ["daily", "talk", "record", "gather", "gather_reserve", "pickup"];
+            for (int index = 0; index < modes.Length; index++)
+            {
+                mode.Index = index;
+                var node = new MaaToken();
+                process.Invoke(processor, [node, garden.Option, null, null]);
+                var merged = JArray.Parse(node.ToString()).Single();
+                Require((string?)merged["MySekai"]?["custom_action_param"]?["mode"] == modes[index],
+                    "家园行动使用当前选项，不能沿用上次模式");
+            }
             var task = definition.Task!.Single(t => t.Entry == "ChallengeChartLive");
             var options = task.Option!;
             foreach (var option in options) TaskLoader.SetDefaultOptionValue(definition, option);

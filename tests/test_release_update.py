@@ -292,6 +292,9 @@ class ReleaseUpdateTests(unittest.TestCase):
             put(source, name)
         put(source, "interface.json", b'{"version":"0.9.0","agent":{"child_exec":"python"}}')
         put(source, "resource/pipeline/test.json", b"{}")
+        for name in release_package.MYSEKAI_MAPS:
+            put(source, name, name.encode())
+        put(source, "resource/mysekai/probe.png", b"private")
         model_hashes = {}
         for name in ["inference.onnx", "inference.yml"]:
             put(source, "resource/models/song_title_ocr/" + name, name.encode())
@@ -330,6 +333,9 @@ class ReleaseUpdateTests(unittest.TestCase):
             self.assertFalse(any(name.startswith(("runtime/", "config/", "profiles/", "debug/", "resource/charts/")) for name in package.namelist()))
             self.assertNotIn("docs/images/full-screenshot.png", package.namelist())
         self.assertEqual(release_package.check_package(target)["release_validation"], "passed")
+        for name in release_package.MYSEKAI_MAPS:
+            self.assertEqual((target / name).read_bytes(), name.encode())
+        self.assertFalse((target / "resource/mysekai/probe.png").exists())
 
     def test_online_prepare_at_current_version_does_not_fetch_assets(self):
         output = StringIO()

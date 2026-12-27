@@ -64,6 +64,8 @@ dotnet run --project tests/MfaChartSettingsSmoke/MfaChartSettingsSmoke.csproj -c
 git diff --check
 ```
 
+修改家园地图或巡路后，在仓库根目录运行 `& $pjskPython -X utf8 scripts/check_mysekai_routes.py`。默认按各区实测的镜头朝向估算地标可见范围。追加 `--yaw 0` 可统一朝向，`--json` 会输出路径和未覆盖点。该估算可用于比较路线，实际定位、碰撞和采集仍需实机验证。
+
 纯文档修改检查本地链接、标题结构、代码围栏与差异。不要把当前测试数量作为永久门槛。
 
 自动测试、离线回放、部署哈希、连接检查与真实演出验收分别报告。设备测试沿用 [AGENTS.md](AGENTS.md) 的授权、进程互斥、资源消耗、防息屏和触点释放要求；用户要求停止后不自行恢复。独立 CLI `scripts/test_solo_live.py` 与 MFA 互斥，不作为普通启动替代。

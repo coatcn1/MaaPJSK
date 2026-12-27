@@ -13,6 +13,7 @@
 - 🎯 **Native 校准**：排练与正式验证，保存匹配设备环境的校准配置。
 - 🔄 **曲库维护**：MFA 内增量同步谱面、歌曲信息与封面。
 - 🔋 **体力与演奏设置**：按用户指定消耗和饮料补足体力，支持偏移设置与自动保存。
+- 🏡 **MySEKAI 家园**　在自宅找来访角色对话，去遗迹找唱片宝箱，到野外徒手采集。
 - 📺 **广告奖励**：独立选择的有限广告请求与返回流程。
 - 🧾 **演出记录**：成绩、失败证据与可选诊断日志，支持清理缓存。
 
@@ -49,6 +50,7 @@
 | [一键演出](docs/one-shot-chart-live.md) | 手动准备与开场等待 |
 | [Native 与校准](docs/native-calibration.md) | 引擎、校准和解析候选 |
 | [日服谱面库](docs/sekai-chart-repository.md) | 数据来源、增量维护与本地校验 |
+| [MySEKAI 家园](docs/mysekai.md) | 自宅对话、野外巡路、体力与足迹回看 |
 | [广告奖励](docs/ad-rewards.md) | 独立广告任务及返回流程 |
 | [演奏诊断](docs/performance-trace.md) | 日志、报告和回放证据 |
 | [Windows 运行包](docs/release-package.md) | 安装、更新与数据保留 |

@@ -115,6 +115,14 @@
       ]
     },
     {
+      "name": "MySekai",
+      "label": "🏡 MySEKAI 家园",
+      "entry": "MySekai",
+      "default_check": false,
+      "description": "在自宅找人对话，前往遗迹找唱片宝箱。野外用俯拍视角沿地图寻路，优先找发光点和漂流桶。只用现有体力，不用钥匙，不砍树挖矿。请先完成游戏内新手引导。",
+      "option": ["MySekaiMode"]
+    },
+    {
       "name": "AdRewards",
       "label": "📺 广告奖励",
       "entry": "AdRewards",
@@ -124,6 +132,43 @@
     }
   ],
   "option": {
+    "MySekaiMode": {
+      "type": "select",
+      "label": "家园行动",
+      "default_case": "Daily",
+      "cases": [
+        {
+          "name": "Daily",
+          "label": "日常巡回（对话、唱片宝箱、野外采集）",
+          "pipeline_override": {"MySekai": {"custom_action_param": {"mode": "daily"}}}
+        },
+        {
+          "name": "Talk",
+          "label": "仅自宅找人对话",
+          "pipeline_override": {"MySekai": {"custom_action_param": {"mode": "talk"}}}
+        },
+        {
+          "name": "Record",
+          "label": "仅遗迹唱片宝箱",
+          "pipeline_override": {"MySekai": {"custom_action_param": {"mode": "record"}}}
+        },
+        {
+          "name": "Gather",
+          "label": "仅野外采集",
+          "pipeline_override": {"MySekai": {"custom_action_param": {"mode": "gather"}}}
+        },
+        {
+          "name": "GatherReserve",
+          "label": "仅野外采集（留约一格体力给下次宝箱）",
+          "pipeline_override": {"MySekai": {"custom_action_param": {"mode": "gather_reserve"}}}
+        },
+        {
+          "name": "Pickup",
+          "label": "仅捡野外遗留物（不点采集）",
+          "pipeline_override": {"MySekai": {"custom_action_param": {"mode": "pickup"}}}
+        }
+      ]
+    },
     "ChallengeChartLiveReward": {
       "type": "select",
       "label": "每周自选奖励",
