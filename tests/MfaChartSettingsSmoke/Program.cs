@@ -254,6 +254,7 @@ internal static partial class Program
             junction.WaitForExit();
             Require(junction.ExitCode == 0, "重解析点 fixture 必须成功创建");
         }
+        CheckRetention(cacheFixture, outside);
         var unsafeResult = MaaPjskCacheMaintenance.Clear(cacheFixture);
         Require(unsafeResult.Errors.Count > 0 && File.Exists(Path.Combine(outside, "protected.txt")), "重解析点须拒绝且不得越界删除");
         Directory.Delete(link);

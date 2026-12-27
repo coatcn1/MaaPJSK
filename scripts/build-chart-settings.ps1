@@ -187,11 +187,15 @@ $performanceModel = [regex]::Replace($performanceModel, $preferenceWritePattern,
 
 $appPath = Join-Path $sourceRoot 'MFAAvalonia\App.axaml.cs'
 $appSource = [IO.File]::ReadAllText($appPath)
+$startupMarker = 'desktop.MainWindow = window;'
+if ([regex]::Matches($appSource, [regex]::Escape($startupMarker)).Count -ne 1) { throw '上游自动清理启动入口不匹配' }
+$appSource = $appSource.Replace($startupMarker, $startupMarker + "`n                MaaPjskCacheMaintenance.Start();")
 $shutdownPattern = 'private void OnShutdownRequested\(object sender, ShutdownRequestedEventArgs e\)\s*\{'
 if ([regex]::Matches($appSource, $shutdownPattern).Count -ne 1) { throw '上游退出清理入口不匹配' }
 $shutdown = @'
 private void OnShutdownRequested(object sender, ShutdownRequestedEventArgs e)
     {
+        MaaPjskCacheMaintenance.Shutdown();
         SystemSleepHelper.Shutdown();
         MaaPjskFirstLiveSync.Shutdown();
 '@
