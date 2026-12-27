@@ -96,6 +96,7 @@ $settings = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | Convert
 $settings.NoAutoStart = 'True'
 $settings | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $settingsPath -Encoding UTF8
 Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\server.py') -Destination $agentTarget -Force
+Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\uu_game_start.py') -Destination $agentTarget -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\auto_live.py') -Destination $agentTarget -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\solo_live.py') -Destination $agentTarget -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\cooperative_live.py') -Destination $agentTarget -Force

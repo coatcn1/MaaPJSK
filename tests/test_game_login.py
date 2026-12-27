@@ -50,6 +50,12 @@ class LoginDevice:
 
 
 class GameLoginTests(unittest.TestCase):
+    def test_stop_poll_cannot_pass_negative_sleep_time(self):
+        login = GameLogin(None, None, ".", clock=Mock(side_effect=[0., .099, .101, .102]), sleeper=Mock())
+        login.pause(.1)
+        login.sleeper.assert_called_once()
+        self.assertAlmostEqual(login.sleeper.call_args.args[0], .001)
+
     def workflow(self, root, **options):
         device = LoginDevice(**options)
         clock = SimpleNamespace(now=0.)

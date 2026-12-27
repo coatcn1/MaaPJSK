@@ -35,9 +35,10 @@ class GameLogin:
 
     def pause(self, duration):
         deadline = self.clock() + duration
-        while self.clock() < deadline:
+        # 停止检查可能跨过截止时刻，不能用两次读到的不同时间计算同一次休眠。
+        while (remaining := deadline - self.clock()) > 0:
             self.check_stop()
-            self.sleeper(min(.1, deadline - self.clock()))
+            self.sleeper(min(.1, remaining))
         self.check_stop()
 
     def foreground(self):

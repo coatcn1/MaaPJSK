@@ -36,8 +36,8 @@ internal static partial class Program
         List<ISukiDialog> dialogs, ISukiDialogManager manager)
     {
         string[] entries = ["AutoLive", "SoloChartLive", "CooperativeChartLive", "OneShotChartLive", "SoloChartCalibration"];
-        Require(entries.All(entry => MaaPjskFirstLiveSync.NeedsSync([entry])), "五个演出入口均须首次同步");
-        Require(!MaaPjskFirstLiveSync.NeedsSync(["AdRewards", "Connection", "CheckUpdate", null])
+        Require(entries.All(entry => MaaPjskFirstLiveSync.NeedsSync([entry])), "所有演出入口均须首次同步");
+        Require(!MaaPjskFirstLiveSync.NeedsSync(["UuGameStart", "AdRewards", "Connection", "CheckUpdate", null])
             && !MaaPjskFirstLiveSync.NeedsSync([]), "广告、连接、更新和空队列不触发首次同步");
         Require(!MaaPjskFirstLiveSync.IsPrepared, "手动完整同步和近期检查不替代首次自动同步");
         var script = Path.Combine(fixture, "automatic-sync.py");

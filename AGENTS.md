@@ -33,6 +33,7 @@
 | --- | --- |
 | `interface.json`、`resource/pipeline/` | MFA 任务、选项和 Pipeline 入口；变更时核对 Agent 注册与配置节点。 |
 | `agent/server.py`、`agent/auto_live.py` | Agent 注册、游戏内 AUTO LIVE 任务。 |
+| `uu_game_start.py` | 可选 UU 加速启动，确认日服主页。 |
 | `agent/ad_rewards.py`、`project_sekai/ad_rewards.py`、`game_login.py` | 独立广告奖励、90 秒 BACK 无效后的有限重启、任务启动阶段共用标题登录。 |
 | `agent/solo_live.py` | 单人谱面任务、校准入口及任务配置生命周期。 |
 | `agent/cooperative_live.py`、`project_sekai/cooperative_live.py` | 公房协力任务、实际抽选身份、有限重匹配、个人成绩、普通故障恢复及真实死亡 HOME。 |

@@ -769,7 +769,7 @@ class SoloTests(unittest.TestCase):
         self.assertFalse(task['default_check'])
         cases = interface['option']['SoloChartLiveDifficulty']['cases']
         self.assertEqual([case['name'] for case in cases], ['EASY', 'NORMAL', 'HARD', 'EXPERT', 'MASTER', 'APPEND'])
-        self.assertEqual(interface['task'][0]['name'], 'AutoLive')
+        self.assertEqual([t['name'] for t in interface['task'][:2]], ['UuGameStart', 'AutoLive'])
 
     def test_option_nodes_store_one_task_and_do_not_overwrite_other_options(self):
         context = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
