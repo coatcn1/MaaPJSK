@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <None Include="../../mfa-chart-ui/MaaPJSK.ico" Link="expected-pjsk.ico" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="Avalonia.Headless" Version="11.3.12" />
     <ProjectReference Include="../../.local/chart-settings/source/MFAAvalonia/MFAAvalonia.csproj" />
   </ItemGroup>

@@ -180,6 +180,15 @@ internal static partial class Program
             .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false })
             .SetupWithoutStarting();
 
+        using (var asset = Avalonia.Platform.AssetLoader.Open(new Uri("avares://MFAAvalonia.Core/Assets/logo.ico")))
+        using (var expected = File.OpenRead(Path.Combine(AppContext.BaseDirectory, "expected-pjsk.ico")))
+        {
+            Require(System.Security.Cryptography.SHA256.HashData(asset).SequenceEqual(System.Security.Cryptography.SHA256.HashData(expected)),
+                "MFA 内嵌图标必须与项目图标一致");
+            Require(IconHelper.Icon.PixelSize == new PixelSize(256, 256) && IconHelper.WindowIcon is not null,
+                "窗口和托盘须能加载高清图标");
+        }
+
         // 队列末项已经出队时，更新仍必须等待真实执行作用域结束；重叠作用域独立释放。
         var firstExecution = MaaPjskReleaseUpdate.BeginExecution();
         var secondExecution = MaaPjskReleaseUpdate.BeginExecution();

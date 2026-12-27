@@ -27,6 +27,9 @@ if (Test-Path -LiteralPath $sourceResolved) {
     Remove-Item -LiteralPath $sourceResolved -Recurse -Force
 }
 Expand-Archive -LiteralPath $archive -DestinationPath $sourceRoot -Force
+# 桌面宿主和窗口、托盘共用导出目录中的同一份多尺寸图标。
+$projectIcon = Join-Path $projectRoot 'mfa-chart-ui\MaaPJSK.ico'
+Copy-Item -LiteralPath $projectIcon -Destination (Join-Path $sourceRoot 'MFAAvalonia\Assets\logo.ico') -Force
 $modelTarget = Join-Path $sourceRoot 'MFAAvalonia\ViewModels\UsersControls\Settings'
 $viewTarget = Join-Path $sourceRoot 'MFAAvalonia\Views\UserControls\Settings'
 foreach ($name in @('ChartCatalogSettingsUserControlModel.cs', 'PerformanceSettingsUserControlModel.cs')) {
@@ -292,17 +295,21 @@ if ($patchedProcessor.Contains('Action stopAction') -or $patchedProcessor.Contai
 }
 
 $buildRoot = Join-Path $outputRoot 'build'
-dotnet build (Join-Path $sourceRoot 'MFAAvalonia\MFAAvalonia.csproj') -c Release -r win-x64 -o $buildRoot --nologo -v quiet
+$desktopProject = Join-Path $sourceRoot 'MFAAvalonia.Desktop\MFAAvalonia.Desktop.csproj'
+dotnet build $desktopProject -c Release -r win-x64 -o $buildRoot --nologo -v quiet
 if ($LASTEXITCODE -ne 0) { throw '谱面管理设置页编译失败' }
 Copy-Item -LiteralPath (Join-Path $buildRoot 'MFAAvalonia.Core.dll') -Destination $outputRoot -Force
 @{
     source_ref = 'v2.12.0'
+    icon_sha256 = (Get-FileHash -LiteralPath $projectIcon -Algorithm SHA256).Hash
+    host_sha256 = (Get-FileHash -LiteralPath (Join-Path $buildRoot 'MFAAvalonia.exe') -Algorithm SHA256).Hash
+    stock_host_sha256 = (Get-FileHash -LiteralPath (Join-Path $RuntimeSource 'MFAAvalonia.exe') -Algorithm SHA256).Hash
     stock_sha256 = (Get-FileHash -LiteralPath $stockLibrary -Algorithm SHA256).Hash
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $outputRoot 'compatibility.json') -Encoding UTF8
 Write-Host '谱面管理设置页已生成，下次部署 MaaPJSK 时自动应用。'
 if ($ReleasePackage) {
     if (-not $PublishOutput) { $PublishOutput = Join-Path $projectRoot '.local\release-v0.9.4\mfa-self-contained' }
-    $desktopProject = Join-Path $sourceRoot 'MFAAvalonia.Desktop\MFAAvalonia.Desktop.csproj'
+
     $desktop = [IO.File]::ReadAllText($desktopProject)
     $branding = @'
     <PropertyGroup Condition="'$(MaaPjskPackageBuild)' == 'true'">
