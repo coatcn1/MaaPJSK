@@ -14,10 +14,12 @@ namespace MFAAvalonia.ViewModels.UsersControls.Settings;
 
 public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
 {
-    [ObservableProperty] private int _engineIndex;
+    [ObservableProperty, NotifyPropertyChangedFor(nameof(IsNative))] private int _engineIndex = 1;
+    public bool IsNative => EngineIndex == 1;
+    [ObservableProperty] private bool _autoCleanLogs = true;
     [ObservableProperty] private int _touchOffsetMs;
     [ObservableProperty] private int _bonusIndex;
-    [ObservableProperty] private bool _useCalibrationProfile = true;
+    [ObservableProperty] private bool _useCalibrationProfile;
     [ObservableProperty] private bool _tapFeedbackEnabled;
     [ObservableProperty] private string _tapFeedbackStepText = "45";
     [ObservableProperty] private bool _disableLogging;
@@ -50,7 +52,7 @@ public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
             if (args.PropertyName is nameof(TouchOffsetMs)) TouchOffsetText = TouchOffsetMs.ToString(CultureInfo.InvariantCulture);
             if (args.PropertyName is nameof(PlayFailureRetryCount)) RetryCountText = PlayFailureRetryCount.ToString(CultureInfo.InvariantCulture);
             if (args.PropertyName is not (nameof(EngineIndex) or nameof(TouchOffsetMs) or nameof(BonusIndex)
-                or nameof(UseCalibrationProfile) or nameof(TapFeedbackEnabled)
+                or nameof(AutoCleanLogs) or nameof(UseCalibrationProfile) or nameof(TapFeedbackEnabled)
                 or nameof(TapFeedbackStepText) or nameof(DisableLogging) or nameof(FrameworkLogging) or nameof(FullPerformanceScreenshots)
                 or nameof(PlayFailureRetryCount) or nameof(TouchOffsetText) or nameof(RetryCountText))) return;
             _dirty = true;
@@ -120,6 +122,9 @@ public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
                 var initialStep = value["tap_feedback_initial_step_ms"];
                 if (initialStep is not null && (initialStep.Type != JTokenType.Integer || initialStep.Value<long>() is < 30 or > 45))
                     throw new InvalidDataException("判定反馈首次幅度必须为 30 到 45 ms 的整数");
+                var retention = value["auto_clean_logs"];
+                if (retention is not null && retention.Type != JTokenType.Boolean)
+                    throw new InvalidDataException("自动清理日志开关必须为布尔值");
                 var logging = value["disable_logging"];
                 if (logging is not null && logging.Type != JTokenType.Boolean)
                     throw new InvalidDataException("禁用日志开关必须为布尔值");
@@ -143,6 +148,7 @@ public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
                 UseCalibrationProfile = useCalibrationProfile;
                 TapFeedbackEnabled = tapFeedback?.Value<bool>() ?? false;
                 TapFeedbackStepText = (initialStep?.Value<int>() ?? 45).ToString(CultureInfo.InvariantCulture);
+                AutoCleanLogs = retention?.Value<bool>() ?? true;
                 DisableLogging = disableLogging;
                 FrameworkLogging = frameworkLogging;
                 FullPerformanceScreenshots = fullScreenshots?.Value<bool>() ?? false;
@@ -156,12 +162,12 @@ public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
                 ? Directory.GetFiles(profileRoot, "*.json").Select(path => JObject.Parse(File.ReadAllText(path)))
                     .Where(profile => profile.Value<bool?>("accepted") == true).ToArray()
                 : Array.Empty<JObject>();
-            CalibrationText = profiles.Length == 0 ? "尚未生成已通过验证的校准配置。"
+            CalibrationText = profiles.Length == 0 ? "暂无校准记录，请保持关闭。"
                 : string.Join(Environment.NewLine, profiles.Select(profile =>
                     $"{profile.Value<string>("difficulty")?.ToUpperInvariant()}：校准偏移 {profile.Value<int>("offset_ms")} ms · "
                     + $"FAST {FeedbackText(profile["validation"]?["fast"])} / LATE {FeedbackText(profile["validation"]?["late"])}"));
             _dirty = false;
-            StatusText = "已读取保存的演奏设置。";
+            StatusText = "修改后自动保存";
         }
         catch (Exception error)
         {
@@ -225,6 +231,7 @@ public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
                 ["use_calibration_profile"] = UseCalibrationProfile,
                 ["tap_feedback_enabled"] = TapFeedbackEnabled,
                 ["tap_feedback_initial_step_ms"] = initialStep,
+                ["auto_clean_logs"] = AutoCleanLogs,
                 ["disable_logging"] = DisableLogging, ["framework_logging"] = FrameworkLogging,
                 ["full_performance_screenshots"] = FullPerformanceScreenshots,
                 ["play_failure_retry_count"] = PlayFailureRetryCount
@@ -248,8 +255,8 @@ public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
             _saved = true;
             if (!_active && !ReferenceEquals(this, Shared)) Editors.Remove(this);
             StatusText = (FrameworkLogging && !DisableLogging) != MaaPjskDiagnostics.StartupFrameworkLoggingEnabled
-                ? "演奏设置已自动保存；框架日志设置须重启 MFA 后生效，其他设置在下次任务生效。"
-                : "演奏设置已自动保存，下次启动任务生效。";
+                ? "已保存，框架日志需重启 MFA"
+                : "已自动保存，下次任务生效";
         }
         catch (Exception error)
         {
