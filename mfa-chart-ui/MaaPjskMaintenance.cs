@@ -12,22 +12,44 @@ public static class MaaPjskMaintenance
     public static readonly object Sync = new();
     private static bool _maintenance;
     private static int _executing;
+    private static long _idleVersion;
+
+    // 只在 UI 线程检查实例和队列。开始任务或保存设置后，旧扫描即使跨过短任务也不能继续删除。
+    public static long? CaptureIdleVersion()
+    {
+        lock (Sync) return CanBegin() ? _idleVersion : null;
+    }
+
+    public static void WhileIdle(long version, Action action)
+    {
+        lock (Sync)
+        {
+            if (_maintenance || _executing != 0 || version != _idleVersion)
+                throw new OperationCanceledException();
+            action();
+        }
+    }
     public static bool HasExecuting { get { lock (Sync) return _executing != 0; } }
     public static bool IsBusy { get { lock (Sync) return _maintenance; } }
     public static IDisposable EnterTaskStart()
     {
         Monitor.Enter(Sync);
+        _idleVersion++;
         return new Scope(() => Monitor.Exit(Sync));
     }
+    private static bool CanBegin() =>
+        !_maintenance && _executing == 0
+        && !(Instances.IsResolved<RootViewModel>() && Instances.RootViewModel.IsRunning)
+        && !(Instances.IsResolved<InstanceTabBarViewModel>() && Instances.InstanceTabBarViewModel.Tabs.Any(tab => tab.IsRunning))
+        && !MaaProcessor.Processors.Any(p => p.TaskQueue.Count > 0 || p.IsConnecting
+            || p.MaaTasker?.IsRunning == true || p.MaaTasker?.IsStopping == true);
+
     public static bool TryBegin()
     {
         lock (Sync)
         {
-            if (_maintenance || _executing != 0
-                || (Instances.IsResolved<RootViewModel>() && Instances.RootViewModel.IsRunning)
-                || (Instances.IsResolved<InstanceTabBarViewModel>() && Instances.InstanceTabBarViewModel.Tabs.Any(tab => tab.IsRunning))
-                || MaaProcessor.Processors.Any(p => p.TaskQueue.Count > 0 || p.IsConnecting
-                    || p.MaaTasker?.IsRunning == true || p.MaaTasker?.IsStopping == true)) return false;
+            if (!CanBegin()) return false;
+            _idleVersion++;
             _maintenance = true;
             return true;
         }
@@ -50,6 +72,7 @@ public static class MaaPjskMaintenance
         lock (Sync)
         {
             if (_maintenance) throw new InvalidOperationException("维护正在进行，不能开始任务。");
+            _idleVersion++;
             _executing++;
         }
         return new Scope(() => { lock (Sync) _executing--; });

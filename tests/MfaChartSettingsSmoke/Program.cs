@@ -31,7 +31,7 @@ public sealed class SmokeApplication : Application
     public override void Initialize()
     {
         Styles.Add(new FluentTheme());
-        Styles.Add(new SukiTheme());
+        Styles.Add(new SukiTheme { ThemeColor = SukiUI.Enums.SukiColor.Blue });
     }
 }
 
@@ -180,6 +180,15 @@ internal static partial class Program
             .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false })
             .SetupWithoutStarting();
 
+        using (var asset = Avalonia.Platform.AssetLoader.Open(new Uri("avares://MFAAvalonia.Core/Assets/logo.ico")))
+        using (var expected = File.OpenRead(Path.Combine(AppContext.BaseDirectory, "expected-pjsk.ico")))
+        {
+            Require(System.Security.Cryptography.SHA256.HashData(asset).SequenceEqual(System.Security.Cryptography.SHA256.HashData(expected)),
+                "MFA 内嵌图标必须与项目图标一致");
+            Require(IconHelper.Icon.PixelSize == new PixelSize(256, 256) && IconHelper.WindowIcon is not null,
+                "窗口和托盘须能加载高清图标");
+        }
+
         // 队列末项已经出队时，更新仍必须等待真实执行作用域结束；重叠作用域独立释放。
         var firstExecution = MaaPjskReleaseUpdate.BeginExecution();
         var secondExecution = MaaPjskReleaseUpdate.BeginExecution();
@@ -245,6 +254,7 @@ internal static partial class Program
             junction.WaitForExit();
             Require(junction.ExitCode == 0, "重解析点 fixture 必须成功创建");
         }
+        CheckRetention(cacheFixture, outside);
         var unsafeResult = MaaPjskCacheMaintenance.Clear(cacheFixture);
         Require(unsafeResult.Errors.Count > 0 && File.Exists(Path.Combine(outside, "protected.txt")), "重解析点须拒绝且不得越界删除");
         Directory.Delete(link);
@@ -475,9 +485,24 @@ sys.exit(2 if mode == 'partial' else 0)
         performanceWindow.Show();
         Dispatcher.UIThread.RunJobs();
         var performance = (PerformanceSettingsUserControlModel)performanceControl.DataContext!;
-        Require(performanceControl.GetVisualDescendants().OfType<TextBlock>().Any(block =>
-                block.Text?.Contains("以实际 FAST 与 LATE（SLOW）接近平衡为目标") == true
-                && block.Text.Contains("不因 MISS")), "校准帮助必须显示平衡目标而非旧 MASTER 精度门槛");
+        var pages = performanceControl.GetVisualDescendants().OfType<TabControl>().Single();
+        void OpenPage(int index, string name)
+        {
+            pages.SelectedIndex = index;
+            // 等待首次装载和页签切换的淡入动画，避免把空白输入框当作成品截图。
+            using (var animation = new CancellationTokenSource(400))
+                Dispatcher.UIThread.MainLoop(animation.Token);
+            Dispatcher.UIThread.RunJobs();
+            AvaloniaHeadlessPlatform.ForceRenderTimerTick();
+            Dispatcher.UIThread.RunJobs();
+            Require(pages.SelectedItem is TabItem selected && Equals(selected.Header, name), $"未打开{name}页");
+            using var frame = performanceWindow.CaptureRenderedFrame() ?? throw new InvalidOperationException($"{name}未渲染");
+            frame.Save(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(args[1]))!, $"performance-tab-{index}.png"));
+        }
+        ToggleSwitch Switch(string name) => performanceControl.GetVisualDescendants().OfType<ToggleSwitch>()
+            .Single(control => Avalonia.Automation.AutomationProperties.GetName(control) == name);
+        OpenPage(0, "常用");
+        Require(performance.IsNative && !performance.UseCalibrationProfile, "全新设置应能直接使用 Native 手动偏移");
         var profileTestRoot = Path.Combine(configDirectory, "calibration-profiles");
         Directory.CreateDirectory(profileTestRoot);
         var profileTestPath = Path.Combine(profileTestRoot, "feedback-smoke.json");
@@ -502,12 +527,20 @@ sys.exit(2 if mode == 'partial' else 0)
             "演奏设置必须提供引擎与每局体力选项");
         Require(!new PerformanceSettingsUserControlModel().FrameworkLogging,
             "新增框架流水与调试图必须默认关闭");
-        Require(!performanceControl.GetVisualDescendants().OfType<CheckBox>().Any(checkBox =>
-            Equals(checkBox.Content, "协力演奏中按 FAST / LATE 微调（试验）")), "设置页只提供新版判定反馈");
-        var tapCheckBox = performanceControl.GetVisualDescendants().OfType<CheckBox>().Single(checkBox =>
-            Equals(checkBox.Content, "判定反馈微调"));
+        OpenPage(1, "校准与微调");
+        Require(performanceControl.GetVisualDescendants().OfType<TextBlock>().Any(block =>
+            block.Text?.Contains("Native 谱面校准") == true && block.Text.Contains("协力和一键演出请关闭")),
+            "应明确说明如何生成校准和不适用的模式");
+        var tapCheckBox = Switch("判定反馈微调");
+        var calibration = Switch("使用校准偏移");
+        performance.EngineIndex = 0;
+        Dispatcher.UIThread.RunJobs();
+        Require(!calibration.IsEffectivelyEnabled && !tapCheckBox.IsEffectivelyEnabled, "兼容引擎不使用 Native 微调与校准");
+        performance.EngineIndex = 1;
+        Dispatcher.UIThread.RunJobs();
+        Require(calibration.IsEffectivelyEnabled && tapCheckBox.IsEffectivelyEnabled, "切回 Native 应恢复设置");
         var tapStep = performanceControl.GetVisualDescendants().OfType<TextBox>().Single(box =>
-            box.Watermark == "30 到 45 的整数");
+            box.Watermark == "30 至 45");
         Require(!performance.TapFeedbackEnabled && tapStep.Text == "45", "普通单键微调初始设置为关闭、首次幅度 45 ms");
         tapCheckBox.IsChecked = true;
         tapStep.Text = "36";
@@ -528,8 +561,18 @@ sys.exit(2 if mode == 'partial' else 0)
         Dispatcher.UIThread.RunJobs();
         performance.SaveCommand.Execute(null);
         Require(saved.Value<bool?>("framework_logging") == false, "普通保存不得自动打开框架流水");
-        var fullScreenshotsCheckBox = performanceControl.GetVisualDescendants().OfType<CheckBox>().Single(checkBox =>
-            Equals(checkBox.Content, "保留完整演出截图（排障时开启）"));
+        OpenPage(2, "日志");
+        var autoClean = Switch("自动清理旧日志");
+        Require(autoClean.IsChecked == true && performance.AutoCleanLogs, "默认自动清理超过七天的诊断文件");
+        autoClean.IsChecked = false;
+        Dispatcher.UIThread.RunJobs();
+        Require(performance.FlushPending() && JObject.Parse(File.ReadAllText(savedPerformance))["auto_clean_logs"]?.Value<bool>() == false,
+            "关闭自动清理应写入设置");
+        var retentionReload = new PerformanceSettingsUserControlModel();
+        retentionReload.RefreshCommand.Execute(null);
+        Require(!retentionReload.AutoCleanLogs, "重新打开仍应保持关闭");
+        autoClean.IsChecked = true;
+        var fullScreenshotsCheckBox = Switch("保留完整演出截图");
         Require(!performance.FullPerformanceScreenshots && fullScreenshotsCheckBox.IsChecked == false,
             "默认采用按需截图");
         fullScreenshotsCheckBox.IsChecked = true;
@@ -543,8 +586,7 @@ sys.exit(2 if mode == 'partial' else 0)
         fullScreenshotsCheckBox.IsChecked = false;
         Dispatcher.UIThread.RunJobs();
         performance.SaveCommand.Execute(null);
-        var frameworkCheckBox = performanceControl.GetVisualDescendants().OfType<CheckBox>().Single(checkBox =>
-            Equals(checkBox.Content, "MaaFramework 日志与调试图（排障时开启）"));
+        var frameworkCheckBox = Switch("MaaFramework 日志与调试图");
         frameworkCheckBox.IsChecked = true;
         Dispatcher.UIThread.RunJobs();
         performance.SaveCommand.Execute(null);
@@ -623,8 +665,7 @@ sys.exit(2 if mode == 'partial' else 0)
             "关闭试验微调也须持久化，不能改写手动偏移");
         performance.TapFeedbackEnabled = true;
         performance.SaveCommand.Execute(null);
-        var loggingCheckBox = performanceControl.GetVisualDescendants().OfType<CheckBox>().Single(checkBox =>
-            Equals(checkBox.Content, "不写入任何日志"));
+        var loggingCheckBox = Switch("不写入任何日志");
         loggingCheckBox.IsChecked = true;
         Dispatcher.UIThread.RunJobs();
         Require(performance.DisableLogging, "不写日志复选框须双向绑定");
@@ -660,6 +701,7 @@ sys.exit(2 if mode == 'partial' else 0)
         performance.RefreshCommand.Execute(null);
         Dispatcher.UIThread.RunJobs();
         Require(beforeRefresh.SequenceEqual(File.ReadAllBytes(savedPerformance)), "初始化读取不能触发保存");
+        OpenPage(0, "常用");
         performanceControl.GetVisualDescendants().OfType<TextBox>().First().Text = "-";
         Dispatcher.UIThread.RunJobs();
         Require(performance.TouchOffsetText == "-", "数值文本编辑必须立即同步，不能等失焦提交");

@@ -14,10 +14,10 @@ _OLD_FEEDBACK_KEY = "cooperative_game_timing_feedback"
 @dataclass(frozen=True)
 class PerformanceSettings:
     schema_version: int = 1
-    engine: str = "legacy"
+    engine: str = "native"
     touch_offset_ms: int = 0
     bonus_consumption: str | int = "current"
-    use_calibration_profile: bool = True
+    use_calibration_profile: bool = False
     disable_logging: bool = False
     framework_logging: bool = False
     full_performance_screenshots: bool = False

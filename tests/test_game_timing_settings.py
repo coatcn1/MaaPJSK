@@ -147,10 +147,16 @@ class GameTimingSettingsTests(unittest.TestCase):
                         migrate_settings(root)
                     self.assertEqual(path.read_bytes(), before)
 
+    def test_new_settings_use_native_without_requiring_calibration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings = PerformanceSettings.load(Path(directory) / "settings.json")
+            self.assertEqual(settings.engine, "native")
+            self.assertFalse(settings.use_calibration_profile)
+
     def test_legacy_engine_preserves_switch_for_a_future_native_task(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
-            path.write_text(json.dumps(asdict(PerformanceSettings(tap_feedback_enabled=True))), encoding="utf-8")
+            path.write_text(json.dumps(asdict(PerformanceSettings(engine="legacy", tap_feedback_enabled=True))), encoding="utf-8")
             loaded = PerformanceSettings.load(path)
             self.assertEqual(loaded.engine, "legacy")
             self.assertIs(loaded.tap_feedback_enabled, True)

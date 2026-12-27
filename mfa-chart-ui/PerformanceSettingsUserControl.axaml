@@ -4,55 +4,145 @@
              xmlns:settings="clr-namespace:MFAAvalonia.ViewModels.UsersControls.Settings"
              x:Class="MFAAvalonia.Views.UserControls.Settings.PerformanceSettingsUserControl"
              x:DataType="settings:PerformanceSettingsUserControlModel">
-    <suki:GlassCard Padding="24,18">
-        <StackPanel Spacing="14">
-            <TextBlock Text="谱面演奏设置" FontSize="18" FontWeight="SemiBold" />
-            <Grid ColumnDefinitions="190,*" RowDefinitions="Auto,Auto,Auto" RowSpacing="16">
-                <TextBlock Grid.Row="0" Text="演奏引擎" VerticalAlignment="Center" />
-                <ComboBox Grid.Row="0" Grid.Column="1" SelectedIndex="{Binding EngineIndex, Mode=TwoWay}">
-                    <ComboBoxItem Content="MaaFramework 逐条触控" />
-                    <ComboBoxItem Content="Native 设备端定时演奏" />
-                </ComboBox>
-                <TextBlock Grid.Row="1" Text="谱面触控偏移（ms）" VerticalAlignment="Center" />
-                <TextBox Grid.Row="1" Grid.Column="1" Text="{Binding TouchOffsetText, Mode=TwoWay}" Watermark="-300 到 300 的整数" />
-                <TextBlock Grid.Row="2" Text="每局体力消耗检测" VerticalAlignment="Center" />
-                <ComboBox Grid.Row="2" Grid.Column="1" SelectedIndex="{Binding BonusIndex, Mode=TwoWay}">
-                    <ComboBoxItem Content="沿用游戏当前数量" />
-                    <ComboBoxItem Content="0 体力" /><ComboBoxItem Content="1 体力" /><ComboBoxItem Content="2 体力" />
-                    <ComboBoxItem Content="3 体力" /><ComboBoxItem Content="4 体力" /><ComboBoxItem Content="5 体力" />
-                    <ComboBoxItem Content="6 体力" /><ComboBoxItem Content="7 体力" /><ComboBoxItem Content="8 体力" />
-                    <ComboBoxItem Content="9 体力" /><ComboBoxItem Content="10 体力" />
-                </ComboBox>
-            </Grid>
-            <TextBlock Text="中途失败重试次数（整次任务共用，0 关闭）" />
-            <TextBox Text="{Binding RetryCountText, Mode=TwoWay}" Watermark="0 到 99 的整数" />
-            <TextBlock Text="仅普通单人／协力的真实演出死亡可重试，失败局不计目标，成功不重置预算。单人退出游戏主页后继续；协力切出后关闭并重新登录日服游戏。任务结束或手动停止时显示累计失败次数。挑战、校准、一键和 AUTO 不使用此设置。" TextWrapping="Wrap" />
-            <CheckBox Content="自动使用当前设备、难度已通过验证的 Native 校准配置"
-                      IsChecked="{Binding UseCalibrationProfile, Mode=TwoWay}" />
-            <CheckBox Content="判定反馈微调" IsChecked="{Binding TapFeedbackEnabled, Mode=TwoWay}" />
-            <Grid ColumnDefinitions="190,*">
-                <TextBlock Text="首次微调幅度（ms）" VerticalAlignment="Center" />
-                <TextBox Grid.Column="1" Text="{Binding TapFeedbackStepText, Mode=TwoWay}" Watermark="30 到 45 的整数" />
-            </Grid>
-            <TextBlock Text="适用于 Native 单人、挑战、协力和一键演出。请在游戏内开启 FAST／LATE 显示。三个不同普通单键连续出现同向 GREAT 后，FAST 延后、LATE 提前。首次默认 45 ms，后续每次 30 ms，本局累计最多 ±60 ms。"
-                       TextWrapping="Wrap" />
-            <TextBlock Text="实际偏移 = 已验证的校准偏移 + 上方手动偏移。正值延后触控，负值提前触控。每局开演前锁定。单人和协力按任务中的用药设置处理体力不足。挑战演出不调整体力、不用药。"
-                       TextWrapping="Wrap" />
-            <TextBlock Text="Native 校准按上方体力数量完成一局排练和一局正式验证，校准期间关闭用药。以实际 FAST 与 LATE（SLOW）接近平衡为目标，不因 MISS 等其他判定单独拒绝；仍要求 LIVE CLEAR、音数匹配、完整输入与释放。通过后保存当前设备和难度的配置。"
-                       TextWrapping="Wrap" />
-            <CheckBox Content="保留完整演出截图（排障时开启）" IsChecked="{Binding FullPerformanceScreenshots, Mode=TwoWay}" />
-            <TextBlock Text="默认按需保存。正常局保留封面、成绩或结束截图及 Trace，异常局额外保留排障现场。修改自动保存，下次任务生效。"
-                       TextWrapping="Wrap" />
-            <CheckBox Content="MaaFramework 日志与调试图（排障时开启）" IsChecked="{Binding FrameworkLogging, Mode=TwoWay}" />
-            <TextBlock Text="默认关闭框架底层流水和调试图，保留演出报告、成绩、项目截图及触控回执。修改自动保存，重启 MFA 后生效；历史文件不会自动删除。" TextWrapping="Wrap" />
-            <CheckBox Content="不写入任何日志" IsChecked="{Binding DisableLogging, Mode=TwoWay}" />
-            <TextBlock Text="关闭截图、成绩、演奏与框架文件日志。界面进度继续显示；设置、校准配置、谱面及用药状态仍会保存。修改会自动保存；框架文件日志须重启 MFA 后生效，其余日志在下次任务生效；演出或维护期间须停止后重试。" TextWrapping="Wrap" />
-            <TextBlock Text="{Binding CalibrationText}" TextWrapping="Wrap" />
-            <WrapPanel>
-                <Button Content="立即保存／重试" Command="{Binding SaveCommand}" Margin="0,0,12,8" />
-                <Button Content="刷新设置与校准状态" Command="{Binding RefreshCommand}" Margin="0,0,0,8" />
-            </WrapPanel>
-            <TextBlock Text="{Binding StatusText}" TextWrapping="Wrap" />
+    <UserControl.Styles>
+        <Style Selector="TextBlock">
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="VerticalAlignment" Value="Center" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+        </Style>
+        <Style Selector="TextBlock.title">
+            <Setter Property="FontSize" Value="20" />
+            <Setter Property="FontWeight" Value="DemiBold" />
+        </Style>
+        <Style Selector="TextBlock.section">
+            <Setter Property="FontSize" Value="17" />
+            <Setter Property="FontWeight" Value="DemiBold" />
+        </Style>
+        <Style Selector="TextBlock.hint">
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="Opacity" Value="0.8" />
+        </Style>
+        <Style Selector="TabItem">
+            <Setter Property="FontSize" Value="14" />
+        </Style>
+        <Style Selector="TabItem:selected">
+            <Setter Property="Foreground" Value="{DynamicResource SukiPrimaryColor}" />
+        </Style>
+        <Style Selector="TextBox">
+            <Setter Property="Width" Value="186" />
+            <Setter Property="HorizontalAlignment" Value="Right" />
+        </Style>
+        <Style Selector="ComboBox">
+            <Setter Property="Width" Value="186" />
+            <Setter Property="HorizontalAlignment" Value="Right" />
+        </Style>
+    </UserControl.Styles>
+    <suki:GlassCard Margin="0,15,0,0" Padding="20" VerticalAlignment="Top">
+        <StackPanel Spacing="12">
+            <TextBlock Classes="title" Text="演奏设置" />
+            <TabControl>
+                <TabItem Header="常用">
+                    <StackPanel Spacing="14" Margin="0,12,0,0">
+                        <TextBlock Classes="section" Text="谱面演奏" />
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Text="演奏引擎" />
+                            <ComboBox Grid.Column="1" SelectedIndex="{Binding EngineIndex, Mode=TwoWay}"
+                                      AutomationProperties.Name="演奏引擎" ToolTip.Tip="Native 由设备定时执行。旧设备可选 MaaFramework 逐条触控。">
+                                <ComboBoxItem Content="MaaFramework（兼容）" />
+                                <ComboBoxItem Content="Native（推荐）" />
+                            </ComboBox>
+                        </Grid>
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Text="手动偏移（ms）" />
+                            <TextBox Grid.Column="1" AutomationProperties.Name="手动偏移" Watermark="-300 至 300"
+                                     Text="{Binding TouchOffsetText, Mode=TwoWay}" />
+                        </Grid>
+                        <TextBlock Classes="hint" Text="负值提前，正值延后。开启校准时，两项偏移相加。" />
+                        <TextBlock Classes="section" Text="体力与重试" Margin="0,4,0,0" />
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Text="每局消耗" />
+                            <ComboBox Grid.Column="1" AutomationProperties.Name="每局消耗" SelectedIndex="{Binding BonusIndex, Mode=TwoWay}">
+                                <ComboBoxItem Content="沿用游戏当前数量" />
+                                <ComboBoxItem Content="0 体力" /><ComboBoxItem Content="1 体力" /><ComboBoxItem Content="2 体力" />
+                                <ComboBoxItem Content="3 体力" /><ComboBoxItem Content="4 体力" /><ComboBoxItem Content="5 体力" />
+                                <ComboBoxItem Content="6 体力" /><ComboBoxItem Content="7 体力" /><ComboBoxItem Content="8 体力" />
+                                <ComboBoxItem Content="9 体力" /><ComboBoxItem Content="10 体力" />
+                            </ComboBox>
+                        </Grid>
+                        <Grid ColumnDefinitions="*,Auto">
+                            <TextBlock Text="生命归零后重试（次）" />
+                            <TextBox Grid.Column="1" Text="{Binding RetryCountText, Mode=TwoWay}"
+                                     AutomationProperties.Name="重试次数" Watermark="0 至 99" />
+                        </Grid>
+                        <TextBlock Classes="hint" Text="仅单人和协力，整次任务共用次数。填 0 关闭。" />
+                    </StackPanel>
+                </TabItem>
+                <TabItem Header="校准与微调">
+                    <StackPanel Spacing="14" Margin="0,12,0,0">
+                        <TextBlock Classes="hint" IsVisible="{Binding !IsNative}" Text="切换到 Native 后可使用以下功能。" />
+                        <StackPanel Spacing="12" IsEnabled="{Binding IsNative}">
+                            <TextBlock Classes="section" Text="判定反馈" />
+                            <DockPanel>
+                                <ToggleSwitch Classes="Switch" DockPanel.Dock="Right" AutomationProperties.Name="判定反馈微调"
+                                              IsChecked="{Binding TapFeedbackEnabled, Mode=TwoWay}" />
+                                <TextBlock Text="按 FAST / LATE 微调" />
+                            </DockPanel>
+                            <TextBlock Classes="hint" Text="需在游戏内显示 FAST / LATE。连续三次同向单键 GREAT 后，仅调整本局。" />
+                            <Grid ColumnDefinitions="*,Auto">
+                                <TextBlock Text="首次调整（ms）" />
+                                <TextBox Grid.Column="1" AutomationProperties.Name="首次调整" Watermark="30 至 45"
+                                         Text="{Binding TapFeedbackStepText, Mode=TwoWay}" />
+                            </Grid>
+                            <TextBlock Classes="section" Text="设备校准" Margin="0,6,0,0" />
+                            <DockPanel>
+                                <ToggleSwitch Classes="Switch" DockPanel.Dock="Right" AutomationProperties.Name="使用校准偏移"
+                                              IsChecked="{Binding UseCalibrationProfile, Mode=TwoWay}" />
+                                <TextBlock Text="使用校准偏移" />
+                            </DockPanel>
+                            <TextBlock Classes="hint" Text="先运行「Native 谱面校准」，按设备和难度匹配。协力和一键演出请关闭。" />
+                            <TextBlock Text="{Binding CalibrationText}" />
+                        </StackPanel>
+                    </StackPanel>
+                </TabItem>
+                <TabItem Header="日志">
+                    <StackPanel Spacing="14" Margin="0,12,0,0">
+                        <TextBlock Classes="section" Text="空间管理" />
+                        <DockPanel>
+                            <ToggleSwitch Classes="Switch" DockPanel.Dock="Right" AutomationProperties.Name="自动清理旧日志"
+                                          IsChecked="{Binding AutoCleanLogs, Mode=TwoWay}" />
+                            <TextBlock Text="自动清理超过 7 天的日志" />
+                        </DockPanel>
+                        <TextBlock Classes="hint" Text="空闲时清理日志、截图和追踪记录，保留成绩 CSV。" />
+                        <TextBlock Classes="section" Text="诊断记录" Margin="0,4,0,0" />
+                        <DockPanel>
+                            <ToggleSwitch Classes="Switch" DockPanel.Dock="Right" AutomationProperties.Name="不写入任何日志"
+                                          IsChecked="{Binding DisableLogging, Mode=TwoWay}" />
+                            <TextBlock Text="不写入任何日志" />
+                        </DockPanel>
+                        <StackPanel Spacing="14" IsEnabled="{Binding !DisableLogging}">
+                            <DockPanel>
+                                <ToggleSwitch Classes="Switch" DockPanel.Dock="Right" AutomationProperties.Name="保留完整演出截图"
+                                              IsChecked="{Binding FullPerformanceScreenshots, Mode=TwoWay}" />
+                                <TextBlock Text="保留完整演出截图" />
+                            </DockPanel>
+                            <DockPanel>
+                                <ToggleSwitch Classes="Switch" DockPanel.Dock="Right" AutomationProperties.Name="MaaFramework 日志与调试图"
+                                              IsChecked="{Binding FrameworkLogging, Mode=TwoWay}" />
+                                <TextBlock Text="MaaFramework 日志与调试图" />
+                            </DockPanel>
+                        </StackPanel>
+                        <TextBlock Classes="hint" Text="框架日志需重启 MFA 生效。禁用全部日志也会停止记录成绩。" />
+                    </StackPanel>
+                </TabItem>
+            </TabControl>
+            <Separator Margin="0,4" />
+            <DockPanel>
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="8">
+                    <Button Content="刷新" Command="{Binding RefreshCommand}" ToolTip.Tip="刷新设置和校准记录" />
+                    <Button Content="保存 / 重试" Command="{Binding SaveCommand}" />
+                </StackPanel>
+                <TextBlock Classes="hint" Text="{Binding StatusText}" Margin="0,0,10,0" />
+            </DockPanel>
         </StackPanel>
     </suki:GlassCard>
 </UserControl>
