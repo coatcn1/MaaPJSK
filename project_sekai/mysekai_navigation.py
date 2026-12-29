@@ -4,7 +4,8 @@ import math
 
 from .mysekai_atlas import (NORMAL, OVERHEAD, Pose, TerrainAtlas, TerrainCamera,
                              edge_translation, register, track_translation)
-from .mysekai_pages import field_hud
+from .mysekai_motion import MapMemoryError
+from .mysekai_pages import PageWaitTimeout, field_hud
 from .mysekai_vision import dash_state
 
 
@@ -49,7 +50,8 @@ class TerrainTracker:
 
     def anchor(self, frame, *, landing=True):
         view = self.camera.extract(frame)
-        fix = self.atlas.locate(view, landing=landing, station_zoom=self.station_zoom)
+        fix = self.atlas.locate(view, landing=landing, station_zoom=self.station_zoom,
+                                extra_headings=landing and self.camera.projection == OVERHEAD)
         if not fix:
             return None
         self.pose = fix.pose
@@ -82,11 +84,12 @@ class TerrainTracker:
     def update(self, frame, max_shift, *, settle=False, direction=None):
         if self.pose is None or self.last is None:
             return None
+        moving = not settle and direction is not None
         if self.flow_steps:
             # 光流没有生成描述子。撤回到完整配准时必须从最后确认的画面重建，不能重算这段位移。
-            self.last = self.camera.extract(self.last_frame)
+            self.last = self.camera.extract(self.last_frame, moving=moving)
             self.flow_steps = 0
-        view = self.camera.extract(frame)
+        view = self.camera.extract(frame, moving=moving)
         roof = self.station_zoom and math.hypot(self.pose.x-1610., self.pose.y-1210.) < 720.
         overhead = self.camera.projection == OVERHEAD
         found = register(self.last, view, heading=0., max_shift=max_shift/self.unit, minimum=11,
@@ -189,6 +192,7 @@ class FieldNavigator:
         self.temporary_dash = False
         self.last_stop = None
         self.last_path = ()
+        self.blocked_heading = None
 
     @property
     def pose(self):
@@ -196,8 +200,25 @@ class FieldNavigator:
 
     def locate(self, *, landing=True):
         task = self.task
-        _, frame = task.wait(task.on_site, "家园定位", timeout=6)
+        deadline = min(task.deadline, task.clock() + 6.)
+        _, frame = task.wait(task.on_site, "家园定位", timeout=6, dismiss_panels=True, receipts=True)
         pose = self.tracker.anchor(frame, landing=landing)
+        if (pose is None and landing and self.tracker.camera.projection == OVERHEAD
+                and task.site != "garden" and deadline-task.clock() >= 1.):
+            # 传送后角色与水纹可能短暂挡住地标。原地再看一对新帧，不给关闭弹窗、
+            # 转镜头或传送追加次数，也不拿上一次成功的坐标代替这次定位。
+            task.event("landing_recheck")
+            task.log("传送点地标暂时不足，原地重新确认位置和朝向")
+            task.pause(.25)
+            remaining = deadline-task.clock()
+            if remaining > 0.:
+                try:
+                    _, frame = task.wait(task.on_site, "复核传送点", timeout=remaining)
+                except PageWaitTimeout:
+                    # 可选复查没等到场景时，交回原有的换区重定位流程。用户停止与总超时仍优先。
+                    task.check()
+                else:
+                    pose = self.tracker.anchor(frame, landing=True)
         if pose is None:
             task.event("location_lost", landing=landing)
             return None
@@ -252,6 +273,7 @@ class FieldNavigator:
     def travel(self, points, *, radius=84, seconds=9., observe_target=None, picking_up=False):
         task, tracker = self.task, self.tracker
         self.last_path = ()
+        self.blocked_heading = None
         if not points or self.pose is None or task.site != tracker.atlas.site:
             raise RuntimeError("未定位或没有可用路径，拒绝推摇杆")
         if not 0.1 <= seconds <= 10. or not 30 <= radius <= 210:
@@ -259,7 +281,7 @@ class FieldNavigator:
         goals = [(float(x), float(y)) for x, y in points]
         if not all(math.isfinite(x+y) and abs(x)+abs(y) < 60000 for x, y in goals):
             raise ValueError("行走目标位置无效")
-        _, frame = task.wait(task.on_site, "地图路线起点", timeout=6)
+        _, frame = task.wait(task.on_site, "地图路线起点", timeout=6, dismiss_panels=True, receipts=True)
         running = False
         straight = False
         if task.site != "garden" and tracker.camera.projection == OVERHEAD:
@@ -291,6 +313,7 @@ class FieldNavigator:
         direction = None
         lever = 0
         released = False
+        low_memory = False
         gap = None
         # 花田存在相隔约一屏的重复草纹。全速跑步时若一秒没有新位置，即便在旧位置附近
         # 找到局部匹配，也可能已经越过整块草地。超出可追踪距离时只松杆，交给传送点重新定位。
@@ -353,11 +376,16 @@ class FieldNavigator:
                     gap, reason = task.clock()-last_good, "lost"
                     break
                 limit = min(470., 72.+dt*(775. if running else 490.))
-                if (observe_target is not None and radius >= 84. and task.site != "garden"
-                        and tracker.camera.projection == OVERHEAD and length > 270.):
-                    pose = tracker.follow(frame, limit, direction)
-                else:
-                    pose = tracker.update(frame, limit, direction=direction)
+                try:
+                    if (observe_target is not None and radius >= 84. and task.site != "garden"
+                            and tracker.camera.projection == OVERHEAD and length > 270.):
+                        pose = tracker.follow(frame, limit, direction)
+                    else:
+                        pose = tracker.update(frame, limit, direction=direction)
+                except MapMemoryError:
+                    # 不持杆重试，沿用丢定位后的时距上限和停步复核，不能直接续走旧方向。
+                    low_memory, reason = True, "lost"
+                    break
                 if pose is None:
                     if dt > .30:
                         reason = "lost"
@@ -389,35 +417,49 @@ class FieldNavigator:
             # 停止、截止、截图失败、前台变化和摇杆回执异常都要先抬起，未确认抬起时不再导航。
             task.device.joystick_up()
             released = True
-        elapsed = task.clock()-began
+        released_at = task.clock()
+        elapsed = released_at-began
         task.check()
-        if (monitor and gap is None and reason != "scene" and direction is not None
-                and task.clock()-last_good > interval):
-            gap, reason = task.clock()-last_good, "lost"
-        if reason == "scene" and (picking_up or observe_target is not None) and task.site != "garden" and frame is not None:
-            # 临近掉落时稀有物品横幅可能先于松杆出现。只对已识别的领取结果走双帧复核。
-            if task.pages.reward_banner(frame):
-                reason = "receipt"
+        if low_memory:
+            task.event("tracking_memory", released=released)
+            task.log("家园地标提取内存不足，已松杆，改用分块定位复核")
+        if reason == "scene":
+            # 行走中的一帧可能只拍到横幅淡入或空白转场。它只触发松杆，不能用来
+            # 判定获得了物品或决定关闭哪个面板，后续输入一律由松杆后的新帧决定。
+            task.event("scene_recheck", released=released, pose=self.pose.data(), deferred=True)
+            task.log("家园行走画面被遮挡，已松开摇杆，重新检查提示和位置")
+        if monitor and gap is None and direction is not None and released_at-last_good > interval:
+            gap, reason = released_at-last_good, "lost"
         if gap is not None:
             task.event("tracking_gap", seconds=round(gap, 2), running=running)
-        elif reason != "scene":
+            # 即使不能沿用刚才的位置，也要复核游戏侧已结束移动，再交回传送恢复。
+            task.wait(task.on_site, "定位中断后的松杆", timeout=7, receipts=True,
+                      dismiss_panels=True, verify_stick=True)
+        else:
             task.pause(.17)
-            _, frame = task.wait(task.on_site, "松开摇杆", timeout=7, receipts=True)
+            start = len(task.report["events"]) if reason == "scene" else None
+            _, frame = task.wait(task.on_site, "松开摇杆", timeout=7, receipts=True,
+                                 dismiss_panels=True, verify_stick=True)
             settled = tracker.update(frame, 390. if running else 310., settle=True, direction=direction)
-            if settled is None:
+            # 遮挡或丢定位后，只靠相邻帧的平移不足以证明位置。未重新对上地图或
+            # 双向地面特征前，不把这张图写入足迹，也不向沿途观察者发布新坐标。
+            needs_fix = reason in ("lost", "scene")
+            if settled is None or (needs_fix and tracker.source not in ("map", "edge")):
                 reason = "lost"
             else:
                 self._record(frame, settled, route)
-                if reason == "lost":
-                    # 必须先停下，用底图或双向地面匹配重新确认位移，再重算下一段路线。
-                    if tracker.source in ("map", "edge"):
-                        reason = "recovered"
+                if needs_fix:
+                    # 提示自行消失或关闭面板不算获得物品，只认松杆后双帧确认的提示。
+                    received = start is not None and any(
+                        e["kind"] == "reward" for e in task.report["events"][start:])
+                    reason = "receipt" if received else "recovered"
                 elif reason == "arrived" and math.hypot(*settled.local(*goals[-1])) > radius:
                     reason = "overshoot"
         self.last_stop = reason
         self.last_path = tuple(tuple(row["pose"][:2]) for row in route)
+        if reason == "blocked" and direction is not None:
+            # 弯道终点可能在另一侧，障碍只取松杆前实际推过的方向。
+            self.blocked_heading = self.pose.vector(*direction)
         task.event("route", path=route, goal=list(goals[-1]), waypoints=goals, reached=current,
                    seconds=round(elapsed, 2), released=released, reason=reason, running=running)
-        if reason == "scene":
-            raise RuntimeError("行走时场景改变，已松开摇杆")
         return reason

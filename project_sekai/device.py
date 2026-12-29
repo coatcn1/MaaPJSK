@@ -2,9 +2,35 @@ from __future__ import annotations
 
 import re
 import subprocess
+import time
 
 import cv2
 import numpy as np
+
+
+class DeviceReadError(RuntimeError):
+    """设备只读作业未成功，不能信任该次返回的数据。"""
+
+
+def navigation_read(read, *, check_stop, retry_log, pause=time.sleep, expired=None):
+    # 仅供演出外的只读查询。重试必须重新提交作业，绝不重放点击、用药或开演。
+    for attempt in range(3):
+        check_stop()
+        try:
+            value = read()
+        except InterruptedError:
+            raise
+        except (DeviceReadError, OSError):
+            check_stop()
+            if attempt == 2 or (expired and expired()):
+                raise
+            retry_log(f"设备读取暂时失败，重新获取当前状态（{attempt + 1}/2）")
+            pause(.25)
+            if expired and expired():
+                raise
+        else:
+            check_stop()
+            return value
 
 
 class AdbDevice:

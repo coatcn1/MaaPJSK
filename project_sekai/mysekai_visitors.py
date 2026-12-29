@@ -5,6 +5,7 @@ import math
 import cv2
 import numpy as np
 
+from .mysekai_dialogue import GardenDialogue, talk_input
 from .mysekai_navigation import FieldNavigator
 from .mysekai_routes import GardenObstacles
 from .mysekai_vision import Target
@@ -241,22 +242,143 @@ def visitors(frames):
     return sorted(result, key=lambda t: t.distance / t.score)
 
 
+def _crown_sides(frame, x, y, h):
+    # 浅发和帽檐重叠时，网点未必比周围暗。只在两者有横向错位时，分别取靠外的一侧
+    # 和靠近玩家的一侧。两侧各自颜色集中、差异明确才保留，排除整顶帽子和大片背景。
+    if not .06*h < abs(x-640) < .65*h:
+        return ()
+    half, width = round(.2*h), round(.14*h)
+    strip = frame[y+round(.12*h):y+round(.32*h), x-half:x+half]
+    lab = cv2.cvtColor(strip, cv2.COLOR_BGR2LAB).astype(np.float32)
+    sides = np.stack((lab[:, :width], lab[:, -width:]))
+    medians = np.median(sides, axis=(1, 2))
+    scale = (.26, 1., 1.)
+    if not 9. < np.linalg.norm((medians[0]-medians[1])*scale) < 32.:
+        return ()
+    near = np.linalg.norm((sides-medians[:, None, None, :])*scale, axis=3) < 7.
+    if np.min(np.mean(near, axis=(1, 2))) < .55:
+        return ()
+    return (medians if x < 640 else medians[::-1]).ravel()
+
+
+def _visitor_height(y):
+    return round((54 + .165*y) / .835)
+
+
 def appearance(frame, pin):
     # 定位标下方相对高度随透视变化。在头顶和衣服处分别取中值，避开脸、背景和眼睛的变化。
     x, y = pin
-    h = round((54 + .165*y) / .835)
+    h = _visitor_height(y)
     colors = []
     for top, bottom in ((.09, .29), (.62, .78)):
         crop = frame[y+round(h*top):y+round(h*bottom), x-round(.14*h):x+round(.14*h)]
         color = np.median(cv2.cvtColor(crop, cv2.COLOR_BGR2LAB), axis=(0, 1))
         colors.extend(color.tolist())
+    # 来访者与玩家重叠时，游戏会用网点显示被挡住的头发。中值此时很可能是玩家的
+    # 帽子或气泡背景。仅在近身处有足够集中、带颜色的暗网点时，另记一份去重线索。
+    if abs(x-640) < h:
+        crown = frame[y+round(.06*h):y+round(.36*h), x-round(.25*h):x+round(.25*h)]
+        lab = cv2.cvtColor(crown, cv2.COLOR_BGR2LAB).astype(np.float32)
+        light = lab[:, :, 0]
+        dots = ((cv2.GaussianBlur(light, (7, 7), 1.15)-light > 16)
+                & (np.linalg.norm(lab[:, :, 1:]-128, axis=2) > 13))
+        if dots.mean() >= .04:
+            samples = lab[dots]
+            delta = (samples-np.median(samples, axis=0)) * (.26, 1., 1.)
+            cluster = np.linalg.norm(delta, axis=1) < 9.
+            if cluster.mean() >= .38:
+                colors.extend(np.median(samples[cluster], axis=0).tolist())
+        if len(colors) == 6:
+            colors.extend(_crown_sides(frame, x, y, h))
     return np.array(colors)
 
 
+def _look_distance(a, b):
+    diff = (a[:6] - b[:6]) * (.26, 1., 1., .16, .44, .44)
+    return np.linalg.norm(diff)
+
+
 def same_look(a, b):
-    # 只在本次庭院内去重。外观相近时宁可少追一次，不把它当作角色身份或奖励到账证据。
-    diff = (a - b) * (.26, 1., 1., .16, .44, .44)
-    return np.linalg.norm(diff) < 17
+    return _look_distance(a, b) < 17
+
+
+def seen_look(a, b, *, contrast=1., isolated=False):
+    # 从玩家身后经过时，衣服采样可能整块落在玩家身上。头发颜色很接近只能用于少追一次，
+    # 不能用它确认交谈对象、重发交谈输入或推断奖励。
+    scale = (.26, 1., 1.)
+    gap = np.linalg.norm((a[:3]-b[:3])*scale)
+    # 暗光会压缩亮度差。相对于场景仍相差明显的头顶，不能只因衣服落在同一色段就合并。
+    different_light = contrast < .75 and gap >= 5. and abs(a[0]-b[0]) > 44.*contrast
+    # 强光下两人的头发都可能接近白色。只有头顶和衣服一样亮、两处衣服也一样亮时
+    # 才比较衣服的色差，避免将明暗交替的帽檐、阴影误当成换人。
+    shirt_light = abs(a[3]-b[3])
+    shirt_color = np.linalg.norm(a[4:6]-b[4:6])
+    different_color = (shirt_light <= 10. and max(abs(a[0]-a[3]), abs(b[0]-b[3])) < 22.
+                       and shirt_color > 25.*contrast)
+    ordinary = len(a) == len(b) == 6
+    if isolated and ordinary and shirt_light > 25.*contrast and shirt_color > 8.*contrast:
+        # 远离玩家时衣服不易采到玩家本身。两处头顶同时过曝，或弱光下两种浅发
+        # 仍能分出色差时，衣服的亮度和颜色都明显冲突就保留交谈机会。
+        pale = max(np.linalg.norm(a[1:3]-128.), np.linalg.norm(b[1:3]-128.)) < 18.
+        if min(a[0], b[0]) >= 253. or (contrast < .75 and gap >= 5. and pale):
+            return False
+    # 仅对普通外观做部分修正。网点和帽檐的对比度受遮挡层影响，不能按草地亮度缩放。
+    # 不把亮场的容差调大，不影响原处重试使用的 same_look。
+    limit = 17.
+    if contrast < .75 and ordinary:
+        limit *= math.sqrt(contrast/.75)
+    if not different_light and not different_color and (_look_distance(a, b) < limit or gap < 5):
+        return True
+    # 转身时衣服可能整块被玩家盖住。两张头顶都明显带色才容许小幅色偏，
+    # 保留浅发、白帽和灰色家具原有的严格距离，不放宽补点用的同人判断。
+    if not different_color and gap < 7. and min(np.linalg.norm(a[1:3]-128.), np.linalg.norm(b[1:3]-128.)) >= 18.:
+        return True
+    if len(a) == len(b) == 9:
+        return np.linalg.norm((a[6:]-b[6:])*scale) < 7
+    if len(a) == len(b) == 12:
+        # 两帧都能分出两侧时，同时比对两处颜色及其相对变化。仅帽子一侧吻合不够。
+        delta = (a[6:]-b[6:]).reshape(2, 3)*scale
+        return np.max(np.linalg.norm(delta, axis=1)) < 12. and np.linalg.norm(delta[0]-delta[1]) < 6.
+    return False
+
+
+def _guest_point(pose, pin):
+    # 定位标落在头顶，按庭院透视还原脚下的位置，才能跨玩家移动和转向比较。
+    return pose.project(pin[0], (pin[1]+54)/.835)
+
+
+def _exposed_crown(frame, pin, look):
+    # 靠近玩家时，帽檐和网点会形成假边缘。这里只检查远离玩家、躯干处几乎没有细节的平面遮挡。
+    x, y = pin
+    h = _visitor_height(y)
+    if abs(x-640) < .8*h:
+        return None
+    contrast = _garden_contrast(frame)
+    width = round(.16*h)
+    body = frame[y+round(.32*h):y+round(.72*h), x-width:x+width].astype(np.float32)
+    dx, dy = np.diff(body, axis=1), np.diff(body, axis=0)
+    edges = np.maximum(np.sum(dx[:-1]**2, axis=2), np.sum(dy[:, :-1]**2, axis=2))
+    if np.mean(edges > (21.*contrast)**2) > .06:
+        return None
+
+    # 越过门沿只露出一侧头顶时，另一侧应与定位标上方的背景连续。两侧都变色、
+    # 露出的颜色与遮挡面混在一起或已经过曝时，不凭这一小片颜色排除新访客。
+    half, width = round(.19*h), round(.13*h)
+    band = frame[y-round(.05*h):y+round(.11*h), x-half:x+half]
+    lab = cv2.cvtColor(band, cv2.COLOR_BGR2LAB).astype(np.float32)
+    sides = np.stack((lab[:, :width], lab[:, -width:]))
+    background = np.median(sides[:, :round(.043*h)], axis=(1, 2))
+    samples = sides[:, -round(.078*h):]
+    colors = np.median(samples, axis=(1, 2))
+    scale = (.26, 1., 1.)
+    gaps = np.linalg.norm((colors-background)*scale, axis=1)
+    side = int(np.argmax(gaps))
+    color = colors[side]
+    if (gaps[1-side] > 9. or gaps[side] < 17.*contrast or color[0] >= 254.
+            or np.linalg.norm((color-look[:3])*scale) < 13.*contrast
+            or np.mean(np.linalg.norm((samples[side]-color)*scale, axis=2) < 6.) < .6):
+        return None
+    return side, color
 
 
 class VisitorPatrol:
@@ -272,73 +394,151 @@ class VisitorPatrol:
         self.obstacles = GardenObstacles()
         self.talked = False
         self.last_contact = None
+        self.completed_contacts = []
+        self.completed_heads = []
+        self.requested = None
+        self.returned_pin = None
         self.other_visitors = []
 
     def check_memoria(self, frame):
         task = self.run
         previous = task.pages.material(task.previous_frame)
-        # 左侧获得提示会滑入，庭院按钮可能先恢复。给提示留出短窗口，不复用单帧结果。
-        for _ in range(5):
+        # 左侧获得提示会滑入。检查当前帧和最多五张新帧，最后一张也参与相邻双帧确认。
+        for index in range(6):
+            if index:
+                task.pause(.14)
+                frame = task.read_still()
+                if frame is None or not task.pages.garden(frame):
+                    break
             item = task.pages.material(frame)
             if item and item == previous and item[0].endswith("メモリア") and item[1] == 1:
                 return item[0]
             previous = item
-            task.pause(.14)
-            frame = task.sample()
-            if frame is None or not task.pages.garden(frame):
-                break
         return None
+
+    def retry_open(self):
+        task = self.run
+        if self.requested is None:
+            return False
+        pin, look = self.requested
+        for frame in (task.previous_frame, task.last_frame):
+            current = active_visitor(frame)
+            if not current or math.dist(pin, current) > 63 or not same_look(look, appearance(frame, current)):
+                return False
+        point = talk_button(task.last_frame)
+        if point is None:
+            return False
+        talk_input(task, point, "重新交谈")
+        task.event("tap", action="重新交谈", point=point, pin=current)
+        task.log("角色还在原处，已重新请求交谈")
+        return True
 
     def finish_talk(self):
         task = self.run
-        deadline = task.clock() + 76
-        speakers = []
-        previous = None
-
-        def state(frame):
-            if task.pages.garden(frame):
-                return ("garden", None) if speakers else None
-            name = task.pages.dialogue(frame)
-            if name:
-                return "dialogue", name
+        conversation = GardenDialogue(task)
+        speakers = conversation.finish(self.retry_open)
+        request = self.requested
+        self.requested = None
+        self.talked = True
+        if speakers is None:
             return None
+        if request is not None and self.last_contact is not None:
+            # 只有双帧确认对话完成后才记地点。记录点击时的位置，不能用对话后自动挪动的玩家坐标。
+            self.completed_contacts.append((_guest_point(*self.last_contact), task.clock()))
+            self.completed_heads.append(request[1][:3])
+        frame = task.last_frame
+        # 接续上次中断的对白时，没有点击前的定位标。从返回庭院的两帧开始跟踪，
+        # 不把素材提示消失以后才接近的其他角色归到这段对话里。
+        a, b = active_visitor(task.previous_frame), active_visitor(frame)
+        if a and b and math.dist(a, b) <= 63 and (request is None or math.dist(request[0], b) < 108):
+            self.returned_pin = b
+        chats = task.report.setdefault("dialogues", [])
+        reward = self.check_memoria(frame)
+        evidence = task.last_frame if reward else frame
+        task.evidence("visitor-" + str(len(chats) + 1), evidence[166:258, :470])
+        label = "与" + "、".join(speakers) + "对话" if speakers else "角色对话（姓名未确认）"
+        if reward:
+            label += " · " + reward + " ×1"
+        chats.append(speakers)
+        task.report["dialogue_speakers"] = list(dict.fromkeys(name for chat in chats for name in chat))
+        task.event("talk_finished", action=label, speakers=speakers, memoria=reward,
+                   skip_requested=bool(conversation.attempts["确认跳过"]))
+        task.log("已完成" + label)
+        return speakers
 
-        for _ in range(25):
-            remaining = deadline - task.clock()
-            if remaining <= 0:
+    def remember_returned(self):
+        pin, self.returned_pin = self.returned_pin, None
+        if not pin:
+            return
+        # 定位已得到两张新的庭院画面。只记录仍在原处的来访者，并且只在本轮庭院内使用。
+        first, second = self.run.previous_frame, self.run.last_frame
+        a, b = active_visitor(first), active_visitor(second)
+        if not a or not b or math.dist(a, b) > 63 or max(math.dist(pin, a), math.dist(pin, b)) >= 108:
+            return
+        point = _guest_point(self.nav.pose, b)
+        if self.last_contact is not None:
+            # 镜头恢复时定位标可能已经切换到了旁边的人，不能把邻居的外观也记成已交谈。
+            if math.dist(_guest_point(*self.last_contact), point) > 76.:
+                return
+        else:
+            self.completed_contacts.append((point, self.run.clock()))
+        self.last_contact = self.nav.pose, b
+        look = appearance(second, b)
+        if same_look(appearance(first, a), look) and not self.seen_before(look, second):
+            self.seen.append(look)
+
+    def follow_resumed(self, frames):
+        # 从对白中途接续时没有点击前的外观。来访者可能正从家具后走出，复用第一次
+        # 站定观察的画面，沿连续定位标找一对清晰外观。不扩大避让范围，也不重新计时。
+        if self.last_contact is None or not self.completed_contacts:
+            return
+        pose, previous = self.last_contact
+        origin, when = self.completed_contacts[-1]
+        earlier = None
+        for frame in frames:
+            pin = active_visitor(frame)
+            if not pin or math.dist(previous, pin) > 32.:
                 break
-            (kind, name), frame = task.wait(state, "人物对白或庭院", timeout=min(12, remaining))
-            if kind == "garden":
-                task.evidence("visitor-" + str(len(self.seen)), frame[166:258, :470])
-                reward = self.check_memoria(frame)
-                label = "与" + "、".join(speakers) + "对话"
-                if reward:
-                    label += " · " + reward + " ×1"
-                task.event("talk_finished", action=label, speakers=speakers, memoria=reward)
-                task.log("已完成" + label)
-                self.talked = True
-                return speakers
-            body = cv2.inRange(frame[536:647, 163:1100], (0, 0, 0), (156, 128, 128))
-            if previous is not None and cv2.countNonZero(cv2.absdiff(previous, body)) < 55:
-                raise RuntimeError("家园对白未推进，已停止重复点击")
-            if name not in speakers:
-                speakers.append(name)
-            previous = body
-            task.check()
-            task.device.tap(1080, 616)
-            task.event("dialogue", speaker=name)
-            task.pause(.68)
-        raise TimeoutError("家园单次对话超过等待上限")
+            point = _guest_point(pose, pin)
+            if math.dist(origin, point) >= 48.:
+                break
+            look = appearance(frame, pin)
+            if earlier is not None and same_look(earlier, look):
+                self.completed_contacts[-1] = point, when
+                self.last_contact = pose, pin
+                if not self.seen_before(look, frame):
+                    self.seen.append(look)
+            previous, earlier = pin, look
+
+    def seen_before(self, look, frame, *, pin=None):
+        if not self.seen:
+            return False
+        contrast = _garden_contrast(frame)
+        isolated = pin is not None and abs(pin[0]-640) >= _visitor_height(pin[1])
+        return any(seen_look(look, old, contrast=contrast, isolated=isolated) for old in self.seen)
+
+    def recent_contact(self, point, *, pinned=False):
+        # 旧线索短暂避开已交谈的位置。现场有定位标时缩短时限和距离，避免挡住刚走来的其他人。
+        if not self.completed_contacts:
+            return False
+        seconds, radius = (12., 48.) if pinned else (20., 72.)
+        now = self.run.clock()
+        return any(now-when < seconds and math.dist(point, p) < radius for p, when in self.completed_contacts)
 
     def just_met(self, pin, pose):
         # 对话结束时人物会转身，衣服和头饰也会被挡住。原地的同一定位标不能靠换色再次触发。
-        if self.last_contact is None or pose is None:
+        if pose is None:
+            return False
+        point = _guest_point(pose, pin)
+        if self.recent_contact(point, pinned=True):
+            return True
+        if self.last_contact is None:
             return False
         stand, previous_pin = self.last_contact
         if stand.distance(pose) >= 172.:
             self.last_contact = None
             return False
-        return math.dist(pin, previous_pin) < 108.
+        return math.dist(pin, previous_pin) < 108. and math.dist(point, _guest_point(stand, previous_pin)) <= 76.
 
     def candidate(self, first, second):
         pa, pb = active_visitor(first), active_visitor(second)
@@ -347,8 +547,19 @@ class VisitorPatrol:
         if self.just_met(pb, self.nav.pose if self.nav else None):
             return None
         look = appearance(second, pb)
-        if any(same_look(look, old) for old in self.seen):
+        if self.seen_before(look, second, pin=pb):
             return None
+        if self.completed_heads:
+            # 仅用已完成的对话作参照。连续两个画面要在同一侧露出与同一位访客相符的头顶。
+            # 这条线索既不写入外观记录，也不用于重试点击或识别姓名。
+            current = _exposed_crown(second, pb, look)
+            if current is not None:
+                previous = _exposed_crown(first, pa, appearance(first, pa))
+                if previous is not None and previous[0] == current[0]:
+                    pair = np.stack((previous[1], current[1]))
+                    if any(np.max(np.linalg.norm((pair-head)*(.26, 1., 1.), axis=1)) < 5.
+                           for head in self.completed_heads):
+                        return None
         return pb, look
 
     def start_talk(self, frames):
@@ -357,7 +568,7 @@ class VisitorPatrol:
             return False
         # 人物可在复核阶段走出范围。对话键或头顶定位标消失后，不能点击刚才的空地。
         task.foreground()
-        fresh = task.sample()
+        fresh = task.read_still()
         if fresh is None or not task.pages.garden(fresh):
             return False
         candidate = self.candidate(frames[-1], fresh)
@@ -367,21 +578,22 @@ class VisitorPatrol:
         point = talk_button(fresh)
         task.foreground()
         task.check()
-        task.device.tap(*point)
+        talk_input(task, point, "角色对话")
+        self.requested = pin, look
         self.seen.append(look)
         if self.nav and self.nav.pose:
             self.last_contact = self.nav.pose, pin
             # 若落地时已有可交谈对象，寻人循环会提前返回。在对白打开期间复用点击前的画面，
             # 记下旁边的来访者，既不推迟按钮复核，也不把对白界面拿来识别人。
-            for position, target in self.nearby([frames[0], fresh], pin):
+            for position, target in self.nearby([frames[0], fresh], pin, remembering=True):
                 if target.score >= .8:
                     self.remember(position)
-            self.forget_near(self.nav.pose.project(pin[0], (pin[1]+54)/.835))
+            self.forget_near(_guest_point(self.nav.pose, pin), radius=90.)
         task.event("tap", action="角色对话", point=point, pin=pin)
         return True
 
-    def forget_near(self, point):
-        self.other_visitors = [(p, when) for p, when in self.other_visitors if math.dist(point, p) > 155.]
+    def forget_near(self, point, *, radius=155.):
+        self.other_visitors = [(p, when) for p, when in self.other_visitors if math.dist(point, p) > radius]
 
     def remember(self, point):
         # 同时看到多位来访者时，先与最近的一位交谈。只短暂保留其余人的落脚处供转身后寻找。
@@ -401,7 +613,7 @@ class VisitorPatrol:
 
     def turn(self, direction):
         task = self.run
-        task.wait(task.pages.garden, "庭院转向", timeout=6)
+        task.wait(task.pages.garden, "庭院转向", timeout=6, dismiss_panels=True)
         task.check()
         # 原地转动后用共同地面重估朝向，不能用拖动的像素数推断人物视角。
         x = 477 if direction > 0 else 1029
@@ -411,7 +623,7 @@ class VisitorPatrol:
 
     def watch(self, frame, pose):
         pin = active_visitor(frame)
-        if pin and not self.just_met(pin, pose) and not any(same_look(appearance(frame, pin), old) for old in self.seen):
+        if pin and not self.just_met(pin, pose) and not self.seen_before(appearance(frame, pin), frame, pin=pin):
             return True
         close = False
         for target in speech(frame):
@@ -421,17 +633,56 @@ class VisitorPatrol:
                 close |= target.distance < 395.
         return close
 
-    def available(self, point):
-        return all(self.tries > until or math.dist(p, point) > 142. for p, until in self.cooldown)
+    def available(self, point, *, remembering=False):
+        return (not self.recent_contact(point)
+                and (remembering or all(self.tries > until or math.dist(p, point) > 142. for p, until in self.cooldown)))
 
-    def nearby(self, frames, pin):
+    def nearby(self, frames, pin, *, remembering=False):
         pose = self.nav.pose
         for t in visitors(frames):
-            if t.distance < 56 or (pin and math.hypot(t.x-pin[0], t.y-(pin[1]+54)/.835) < 139):
+            if t.distance < 56:
                 continue
             point = pose.project(t.x, t.y)
-            if self.available(point) and math.hypot(*pose.local(*point)) < 915.:
+            if pin and math.hypot(t.x-pin[0], t.y-(pin[1]+54)/.835) < 139:
+                # 两人并排时先保留另一侧的明确线索。只存地点，不能据此点击或越过后续冷却。
+                if not remembering or abs(t.x-pin[0]) < 80 or math.dist(point, _guest_point(pose, pin)) < 96.:
+                    continue
+            if self.available(point, remembering=remembering) and math.hypot(*pose.local(*point)) < 915.:
                 yield point, t
+
+    def visitor_leg(self, nearby):
+        # 人会沿着喷泉、围栏的另一侧走。新看到的角色和记住的线索都要避开本次撞过的地方，
+        # 只取绕路的第一段，走完再从现场找人，不沿整条旧路线追逐移动目标。
+        pose = self.nav.pose
+        here = pose.x, pose.y
+        for index, (point, target) in enumerate(nearby):
+            goal = self.obstacles.next_point(here, point)
+            if goal is not None:
+                for other, candidate in nearby[index+1:]:
+                    if candidate.score >= .8:
+                        self.remember(other)
+                self.forget_near(point)
+                break
+        else:
+            point = self.recall()
+            if point is None:
+                return None
+            target = None
+            goal = self.obstacles.next_point(here, point)
+            if goal is None:
+                return None
+        details = (dict(x=target.x, y=target.y, score=round(target.score, 3))
+                   if target is not None else dict(recalled=True))
+        self.run.event("visitor", point=list(map(round, point)), pose=pose.data(), **details)
+        if goal != point:
+            # 侧移尚未到达访客处，仅在这一小段内忽略同一气泡。后续仍须重新识别。
+            scale = min(1., 410./math.dist(here, goal))
+            goal = pose.x+(goal[0]-pose.x)*scale, pose.y+(goal[1]-pose.y)*scale
+            self.run.event("garden_detour", point=list(map(round, point)), goal=list(map(round, goal)))
+            self.cooldown.append((point, self.tries))
+        else:
+            self.cooldown.append((point, self.tries+2))
+        return goal
 
     def next_leg(self):
         here = self.nav.pose
@@ -451,6 +702,7 @@ class VisitorPatrol:
         task = self.run
         if task.site != "garden":
             raise RuntimeError("只允许在自己的庭院寻找来访角色")
+        resumed = self.nav is None and self.talked
         if self.nav is None:
             self.nav = FieldNavigator(task, None)
             if not self.nav.locate():
@@ -460,19 +712,21 @@ class VisitorPatrol:
                             (1000., -866.), (1060., 325.), (850., 875.), (120., 905.),
                             (-555., 855.), (-858., 394.), (-558., 80.), (-830., -498.)]
         elif self.talked:
-            self.talked = False
             if not self.nav.locate(landing=False):
                 return False
+        if self.talked:
+            self.talked = False
+            self.remember_returned()
         nav = self.nav
         while self.tries < max_steps and task.clock() < task.deadline-90:
             self.tries += 1
-            _, frame = task.wait(task.pages.garden, "自宅庭院", timeout=6)
+            _, frame = task.wait(task.pages.garden, "自宅庭院", timeout=6, dismiss_panels=True)
             frames = [task.previous_frame, frame]
             if self.start_talk(frames):
                 return True
             for _ in range(2):
                 task.pause(.16)
-                frame = task.sample()
+                frame = task.read_still()
                 if frame is None or not task.pages.garden(frame):
                     break
                 frames.append(frame)
@@ -480,22 +734,12 @@ class VisitorPatrol:
                     return True
             if len(frames) < 4:
                 continue
+            if resumed and self.tries == 1:
+                self.follow_resumed(frames)
             nearby = list(self.nearby(frames, active_visitor(frame)))
             exploring = False
-            if nearby:
-                goal, target = nearby[0]
-                for point, other in nearby[1:]:
-                    if other.score >= .8:
-                        self.remember(point)
-                self.forget_near(goal)
-                self.cooldown.append((goal, self.tries+2))
-                task.event("visitor", x=target.x, y=target.y, score=round(target.score, 3),
-                           point=list(map(round, goal)), pose=nav.pose.data())
-                result = nav.travel([goal], seconds=3.65, radius=86., observe_target=self.watch)
-            elif (goal := self.recall()) is not None:
-                # 先前的线索只允许用于走近一次。对话按钮必须在当前画面重新验证。
-                self.cooldown.append((goal, self.tries+2))
-                task.event("visitor", recalled=True, point=list(map(round, goal)), pose=nav.pose.data())
+            goal = self.visitor_leg(nearby)
+            if goal is not None:
                 result = nav.travel([goal], seconds=3.65, radius=86., observe_target=self.watch)
             else:
                 # 开阔处转头补看两侧，避免在门口面对建筑原地寻找。

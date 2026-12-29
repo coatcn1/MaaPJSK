@@ -1,17 +1,18 @@
 from __future__ import annotations
 
-from functools import lru_cache
+from functools import lru_cache, partial
 import math
 
 import cv2
 import numpy as np
 
 from .mysekai_atlas import NORMAL, Projection, TerrainAtlas, TerrainCamera
+from .mysekai_drops import chest_glows
 from .mysekai_harvest import projected, stable_targets
 from .mysekai_navigation import FieldNavigator
 from .mysekai_patrol import MAPS, batch_points, overhead_camera
 from .mysekai_routes import TerrainGraph
-from .mysekai_vision import Target, hand_button
+from .mysekai_vision import Target, dash_state, hand_button
 
 
 @lru_cache(maxsize=16)
@@ -315,16 +316,84 @@ class RuinsRoute:
                 return None
         return None
 
-    def find(self):
+    def _station_item(self, nav, previous, frame, *, adjust_only=False):
+        projection = self.camera.projection if self.camera is not None else NORMAL
+        detector = partial(chest_glows, adjust_only=adjust_only)
+        for drop in stable_targets(previous, frame, detector):
+            u, v = projection.ground(drop.x, drop.y)
+            point = nav.pose.world(u*nav.tracker.unit, v*nav.tracker.unit)
+            if math.dist(point, self.CHEST) <= 196.:
+                return drop, point
+        return None
+
+    def _check_record(self, start):
+        # 走到站台、换站位或靠近箱盖的途中就可能触发自动拾取。只接纳本次遗迹路线
+        # 经过双帧复核的唱片提示，不把启动时收起的旧横幅或其他地点的收获带进来。
+        report = self.run.report
+        receipts = [event["text"] for event in report["events"][start:]
+                    if event["kind"] == "reward" and event["site"] == "ruins"]
+        report["ruins_receipts"] = receipts
+        report["record_recovered"] = report.get("record_obtained") is True and any(
+            s.startswith("レコードを獲得しました") for s in receipts)
+        return report["record_recovered"]
+
+    def recover_drop(self, nav, previous, frame):
+        task = self.run
+        start = len(task.report["events"])
+        item = self._station_item(nav, previous, frame)
+        if not item:
+            if dash_state(frame) is None or dash_state(previous) is None:
+                return False
+            hint = self._station_item(nav, previous, frame, adjust_only=True)
+            if not hint:
+                return False
+            # 站台放大视角下，箱旁掉落可能偏远或被跑步键遮住。向避开箱子的一侧走一小段，
+            # 重新定位并再次双帧核对。远处或按钮下的线索永远不作为点击坐标。
+            x, y = nav.pose.x, nav.pose.y
+            dx, dy = hint[1][0]-x, hint[1][1]-y
+            distance = math.hypot(dx, dy)
+            if not 120. <= distance <= 390.:
+                return False
+            side = 58. if dx*(self.CHEST[1]-y) <= dy*(self.CHEST[0]-x) else -58.
+            step = min(155., distance*.60)
+            goal = x+(step*dx-side*dy)/distance, y+(step*dy+side*dx)/distance
+            task.event("station_adjust", goal=list(map(round, goal)))
+            task.log("遗迹掉落偏远或被遮挡，换位置后重新确认")
+            result = nav.travel([goal], radius=42., seconds=2.5)
+            if result not in ("lost", "blocked", "receipt"):
+                _, fresh = task.wait(task.on_site, "车站掉落复核", timeout=7, receipts=True, dismiss_panels=True)
+                if nav.tracker.update(fresh, 120., settle=True):
+                    task.evidence("ruins-adjusted")
+                    item = self._station_item(nav, task.previous_frame, fresh)
+                    if not item and not any(e["kind"] == "reward" for e in task.report["events"][start:]):
+                        # 刚换站位时外圈可能还在淡出。原地再等一次，确认仍有两次独立的亮弧观测。
+                        _, current = task.wait(task.on_site, "车站光圈复核", timeout=3, receipts=True)
+                        if nav.tracker.update(current, 40., settle=True):
+                            item = self._station_item(nav, fresh, current)
+        # 上次只开了箱时，站台附近可能还留着光圈。此处不点徒手按钮，也不把靠近算作新开箱。
+        if item and not any(e["kind"] == "reward" for e in task.report["events"][start:]):
+            drop, point = item
+            task.event("station_drop", point=list(map(round, point)), x=drop.x, y=drop.y)
+            task.evidence("ruins-unclaimed")
+            task.log("发现遗迹白箱附近的遗留掉落，尝试走近拾取")
+            self.harvest.pickup(None, chest=True)
+        self._check_record(start)
+        return True
+
+    def find(self, *, pickup_only=False):
         task, path = self.run, self.run.path
         if task.site != "ruins" or self.harvest.empty:
             return False
+        start = len(task.report["events"])
         nav = self.approach()
-        if nav is None:
+        if self._check_record(start) or nav is None:
             return False
         predicted = None
+        still = None
         for attempt in range(4):
-            _, frame = task.wait(task.on_site, "遗迹", timeout=6)
+            _, frame = task.wait(task.on_site, "遗迹", timeout=6, receipts=True, dismiss_panels=True)
+            if self._check_record(start):
+                break
             previous = task.previous_frame
             if not nav.tracker.update(frame, 385. if attempt else 120., settle=True):
                 break
@@ -349,7 +418,7 @@ class RuinsRoute:
             # 只有直接看到完整闭合箱盖，或上一步从已确认的箱子走到屋檐下，才接受徒手按钮。
             direct = target and target.score >= .77 and target.distance < 216
             arrived = predicted and predicted.score >= .77 and predicted.distance < 186
-            if (direct or arrived) and hand and distance < 225.:
+            if not pickup_only and (direct or arrived) and hand and distance < 225.:
                 self.harvest.interact(hand_button, "开启遗迹白箱")
                 task.report["ruins_chest_action"] = True
                 task.evidence("ruins-opened")
@@ -360,16 +429,35 @@ class RuinsRoute:
                 if not received:
                     task.log("已完成开箱动作，暂未读到唱片获得提示")
                 return True
+            # 闪烁有时恰好与截图间隔同步。只有原地等待、位姿和镜头比例未变，才允许用上次
+            # 站定后的最后一帧与本次新画面核对光圈。开箱和徒手动作只看本次的连续新帧。
+            earlier = previous
+            if still:
+                when, pose, unit, old = still
+                if (task.clock()-when <= 2. and pose.distance(nav.pose) < 9.
+                        and abs(pose.yaw-nav.pose.yaw) < 1. and abs(unit-nav.tracker.unit) < .025):
+                    earlier = old
+                still = None
+            if (pickup_only or not target) and self.recover_drop(nav, earlier, frame):
+                break
             if attempt >= 3 or path.lost or path.stuck:
                 break
             if not target and attempt == 0 and distance > 225.:
                 # 镜头在站台外，先到已实测能看到完整箱盖的位置，空箱不会触发交互。
-                if nav.travel([(1542., 1182.)], radius=53., seconds=2.) in ("blocked", "lost"):
+                result = nav.travel([(1542., 1182.)], radius=53., seconds=2.)
+                if self._check_record(start) or result in ("blocked", "lost"):
                     break
                 continue
-            if not target or target.distance < 45.:
+            if not target and distance <= 225. and not predicted:
+                # 光圈闪烁时两道亮边会短暂合并。留在原处等待下一对新画面，沿用车站四轮上限。
+                still = task.clock(), nav.pose, nav.tracker.unit, frame
+                task.pause(.23)
+                continue
+            if pickup_only or not target or target.distance < 45.:
                 break
             step = path.approach(target)
             _, motion = task.move(step[0], step[1], min(step[2], 790))
+            if self._check_record(start):
+                break
             predicted = projected(target, motion) if motion and 22 < motion.distance < 365 else None
         return False

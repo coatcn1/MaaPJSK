@@ -98,6 +98,7 @@ class Sightings:
         self.previous = []
         self.pending = []
         self.skipped = []
+        self.retried = []
         self.confirmed = {}
         self.tick = 0
 
@@ -125,6 +126,17 @@ class Sightings:
             if item.name == "遗留掉落" and math.dist(point, item.point) < 60.:
                 self.pending.remove(item)
                 self.confirmed.pop(item, None)
+
+    def defer_approach(self, item):
+        # 只在尚未发出徒手请求时撤销本次占位。音色和地面掉落可能走近就触发，
+        # 不纳入这个分支。旧位置只能用于规划，须再看见两次才允许重新靠近。
+        if item.name in ("音色波纹", "遗留掉落") or any(math.dist(p, item.point) <= 90. for p in self.retried):
+            return False
+        self.retried.append(item.point)
+        self.skipped.remove((item.point, False))
+        self.previous.clear()
+        self.pending.append(item)
+        return True
 
     def observe(self, frame, pose, weather=None, *, loose_only=False):
         self.tick += 1
@@ -210,9 +222,17 @@ class FieldSupplies:
                     if other.name == "遗留掉落" and math.dist(supply.point, other.point) < 207.:
                         self.sightings.forget_drop(other.point)
             return result
+
+        def interrupted(reason):
+            if self.sightings.defer_approach(supply):
+                task.event("approach_deferred", resource=supply.name, point=list(map(round, supply.point)),
+                           reason=reason)
+                task.log(f"尚未采集{supply.name}，重新定位后将复查一次")
+            return reason
+
         for attempt in range(3):
             if not self.scan():
-                return "lost"
+                return interrupted("lost")
             distance = supply.distance(nav.pose)
             if supply.name == "音色波纹" and distance <= 81. and not hand_button(task.last_frame):
                 return self.pickup(supply) if harvest.wait_in_ring() else "skip"
@@ -227,7 +247,7 @@ class FieldSupplies:
                 break
             result = nav.travel([supply.point], radius=37., seconds=2.7)
             if result in ("lost", "blocked"):
-                return result
+                return interrupted(result)
         task.event("missed", resource=supply.name, pose=nav.pose.data())
         if (distance <= 85. and supply.name in ("工具箱", "棉花", "绣球花", "发光植株")
                 and not hand_button(task.last_frame) and not hand_button(task.previous_frame)):

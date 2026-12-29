@@ -16,7 +16,8 @@ MATERIAL_NAMES = {
     "設計図のきれはし": "设计图碎片", "四葉のクローバー": "四叶草", "まっさらな音色": "纯净音色",
     "流れ星のかけら": "流星碎片", "月光石": "月光石", "雪の結晶": "雪结晶", "あおぞらシーグラス": "蓝天海玻璃",
     "電池": "电池", "ライト": "灯", "電子基板": "电路板", "モーター": "马达", "ねじ": "螺丝",
-    "最高のツルハシの先端": "顶级镐头", "あじさいの種": "绣球花种子", "彩虹のビードロ": "彩虹玻璃",
+    "最高のツルハシの先端": "顶级镐头", "最高のオノの刃": "顶级斧刃",
+    "あじさいの種": "绣球花种子", "彩虹のビードロ": "彩虹玻璃",
     "釘": "钉子", "プラスチック": "塑料", "おもたい木材": "厚重木材", "かるい木材": "轻木材",
     "ふわふわコットン": "蓬松棉花", "さらさらリネン": "亚麻", "夕桐": "夕桐", "ダイヤモンド": "钻石素材",
 }
@@ -30,6 +31,36 @@ def confirmed_items(events):
         elif event["kind"] == "talk_finished" and event.get("memoria"):
             counts[event["memoria"]] += 1
     return dict(counts)
+
+
+def patrol_progress(events, plans):
+    # 从传送点接续可能再次经过旧观察点。按区域和目标坐标去重，不能累加每段的计划数或重试次数。
+    order = next((e["areas"] for e in events if e["kind"] == "priority_order"), ())
+    if not order or not any(e["kind"] in ("itinerary", "survey_deferred") for e in events):
+        return {}
+    arrived = {(e["site"], tuple(e["goal"])) for e in events
+               if e["kind"] == "waypoint" and e.get("goal") and e.get("reason") == "arrived"}
+    result = {}
+    for site in order:
+        goals = plans[site]
+        missing = [i for i, p in enumerate(goals, 1) if (site, tuple(p)) not in arrived]
+        result[site] = dict(reached=len(goals)-len(missing), planned=len(goals), missing=missing)
+    return result
+
+
+def progress_text(progress):
+    if not progress:
+        return ""
+    reached = sum(row["reached"] for row in progress.values())
+    planned = sum(row["planned"] for row in progress.values())
+    details = []
+    for site, row in progress.items():
+        text = f'{SITES[site].label} {row["reached"]}/{row["planned"]}'
+        missing = row["missing"]
+        if 0 < len(missing) <= 3:
+            text += "（未到 " + "、".join(map(str, missing)) + " 号）"
+        details.append(text)
+    return f"野外观察点到达 {reached}/{planned}　" + "，".join(details)
 
 
 def _loot(report):
@@ -90,6 +121,7 @@ def _stats(events, duration):
         ("用时", f"{duration//60} 分 {duration%60:02d} 秒"),
         ("已到观察点", len(waypoints)),
         ("完成对话", sum(e["kind"] == "talk_finished" for e in events)),
+        ("不同姓名", len({name for e in events if e["kind"] == "talk_finished" for name in e.get("speakers", ())})),
         ("采集与开箱", sum(e["kind"] == "action_finished" for e in events)),
         ("读到的物品数", sum(confirmed_items(events).values())),
     )
@@ -101,6 +133,55 @@ def _jump(event, label):
     seconds = int(stamp)
     return (f'<button class="jump" data-seek="{stamp}" type="button">'
             f'<time>{seconds//60:02d}∶{seconds%60:02d}</time>{label}</button>')
+
+
+def _recoveries(events):
+    labels = {
+        "talk_resumed": "接续上次角色对话",
+        "talk_missed": "角色交谈未打开，继续巡路",
+        "garden_blocked": "庭院受阻，记下障碍位置",
+        "garden_detour": "访客前方有障碍，先绕行再找人",
+        "reward_resumed": "收起上次遗留的获得提示，不计入本轮收获",
+        "reward_retry": "再次尝试收起获得提示",
+        "scene_recheck": "行走画面被遮挡，松杆后重新检查提示和位置",
+        "landing_recheck": "传送点地标不足，原地复核位置和朝向",
+        "station_drop": "尝试拾取遗迹白箱附近的遗留物",
+        "station_adjust": "换位置复核偏远或被遮挡的箱旁掉落",
+        "tracking_memory": "定位内存不足，已松杆并切换到分块计算",
+        "stick_reset": "摇杆持续偏移，在原点按下并松开后复核",
+        "survey_deferred": "起点地标不足，稍后从传送点重新定位",
+        "return_recovery": "等待页面超时，复核现场后尝试安全回主页",
+        "navigation_input_error": "导航回执异常，重新核对画面",
+        "talk_input_error": "对话回执异常，重新核对画面",
+    }
+    rows = []
+    for event in events:
+        kind = event["kind"]
+        label = labels.get(kind)
+        if kind == "navigation_retry":
+            label = "重试" + event["action"]
+        elif kind == "obstruction":
+            label = "道路受阻，重新规划路线"
+            if len(event.get("lanes", ())) > 1:
+                label += f'（避开 {len(event["lanes"])} 段重叠道路）'
+        elif kind == "approach_deferred":
+            label = f'靠近{event["resource"]}时中断，保留一次复查机会'
+        elif kind == "panel_recovery":
+            label = f'{event["action"]}仍在，尝试{event["method"]}'
+        elif kind == "itinerary" and event.get("resuming"):
+            label = f'{SITES[event["site"]].label}重新定位，继续未走完的 {len(event["goals"])} 个观察点'
+        elif kind == "energy_checked":
+            label = f'体力复核　动画约 {event["estimate"]}%　菜单约 {event["energy_percent"]}%'
+        elif kind == "dialogue" and (event.get("attempt", 0) > 1 or event.get("action") in ("翻页", "返回对话")):
+            label = f'对话{event["action"]}（第 {event["attempt"]} 次）'
+        elif kind == "tap" and event.get("action") == "重新交谈":
+            label = "复核同一角色后重新交谈"
+        if label:
+            rows.append(_jump(event, escape(label)))
+    if not rows:
+        return ""
+    return (f'<details><summary>恢复记录（{len(rows)}）</summary>'
+            f'<div class="candidates">{"".join(rows)}</div></details>')
 
 
 def _vision(index, scale, nodes, segments, pos):
@@ -131,7 +212,7 @@ def _vision(index, scale, nodes, segments, pos):
     return definition+layer, reference, legend
 
 
-def _card(index, site, events, terrain=None):
+def _card(index, site, events, terrain=None, numbers=None):
     coords = [(0, 0)] + [tuple(e["position"]) for e in events if e["kind"] == "move"]
     graph = next((e for e in reversed(events) if e["kind"] == "atlas"), {})
     nodes = graph.get("nodes", [])
@@ -185,6 +266,8 @@ def _card(index, site, events, terrain=None):
         marks.append(f'<circle cx="{tx}" cy="{ty}" r="6" fill="#718aa3"/><text x="{tx+9}" y="{ty+4}">传送点</text>')
     stops, jumps = [], []
     for number, point in enumerate(itinerary, 1):
+        if numbers:
+            number = numbers.get(tuple(point), number)
         px, py = pos(*point)
         reached = next((e for e in waypoints if tuple(e["goal"]) == tuple(point)), None)
         label = f'{number} 号观察点'
@@ -286,24 +369,35 @@ def write_route(path, report):
     if not routes:
         return False
     terrain = report.get("terrain", {})
-    cards = "".join(_card(i, site, events, terrain.get(site)) for i, (site, events) in enumerate(routes, 1))
+    # 接续段只保留剩余目标。用本次报告首次出现的路线编号，也兼容没有编号的历史回放。
+    numbers = {}
+    for event in report["events"]:
+        if event["kind"] == "itinerary" and event["site"] not in numbers:
+            numbers[event["site"]] = {tuple(p): i for i, p in enumerate(event["goals"], 1)}
+    cards = "".join(_card(i, site, events, terrain.get(site), numbers.get(site))
+                    for i, (site, events) in enumerate(routes, 1))
     duration = max(1, round(report["events"][-1]["t"], 2))
     returned = any(e["kind"] == "home" for e in report["events"])
     status = "已返回主页" if returned else "中途停止"
-    if returned and not report.get("completed"):
+    if returned and report.get("skipped"):
+        status += "，已跳过未确认的目标　" + escape(report.get("error", ""))
+    elif returned and not report.get("completed"):
         status += "，目标未全部确认"
     energy = [e["energy_percent"] for e in report["events"] if e["kind"] == "energy"]
     if energy:
         status += f"　·　家园体力约 {energy[0]}% → {energy[-1]}%"
     weather = escape(report.get("weather") or "天气未读到")
     when = escape(report["started_at"][:16].replace("T", " "))
+    progress = progress_text(report.get("patrol_progress"))
     html = _STYLE + f"""
 <main><small>MySEKAI　 /　{when}　 /　{weather}</small>
 <h1>今日足迹</h1>
 <p>{status}</p>
 {_stats(report["events"], int(report["events"][-1]["t"]))}
+{f"<p>{escape(progress)}</p>" if progress else ""}
 <p>灰蓝线是已走通的道路，绿线是步行，蓝线是跑步。蓝点表示当前位置，箭头指向镜头前方。紫圈是沿途看到的候选物，橙点是尝试靠近的目标。地面由本次画面拼接，空白处未观测到。位置可能受遮挡和视角影响。</p>
 {_loot(report)}
+{_recoveries(report["events"])}
 <section><button id="play">回放</button><label for="scrub">时间轴</label><input aria-label="巡路经过秒数" type="range"
 id="scrub" min="0" step="0.01" max="{duration}" value="{duration}"><output id="clock">{duration} 秒</output>
 <select aria-label="回放速度" id="rate"><option>1×</option><option>4×</option><option selected>8×</option><option>24×</option></select></section>

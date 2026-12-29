@@ -20,7 +20,7 @@ from project_sekai.mysekai_patrol import (MAPS, PATROLS, MappedPatrol, batch_poi
 from project_sekai.mysekai_report import write_route
 from project_sekai.mysekai_resources import (cottons, hydrangeas, luminous_plants, overhead_barrels,
                                             overhead_rings, overhead_spots, toolboxes)
-from project_sekai.mysekai_routes import TerrainGraph, retreat_point, simplify
+from project_sekai.mysekai_routes import TerrainGraph, retreat_point, short_retreat, simplify
 from project_sekai.mysekai_supplies import FieldSupplies, Sightings, Supply, settled_drops, supply_priority
 from project_sekai.mysekai_vision import dash_state
 from scripts.check_mysekai_routes import inspect_route, visible_nodes
@@ -79,6 +79,42 @@ class GraphTests(unittest.TestCase):
         self.assertAlmostEqual(distance, 41.)
         np.testing.assert_allclose(joint, (120., 0.))
 
+    def test_meadow_tree_bend_stays_open_when_both_old_lanes_are_blocked(self):
+        atlas = TerrainAtlas.load(MAPS/"meadow.npz", "meadow")
+        original = len(atlas.poses)
+        graph = TerrainGraph(atlas)
+        self.assertEqual(len(atlas.poses), original)
+        self.assertEqual(len(graph.points), original+3)
+        self.assertEqual(len(graph.roads), len(atlas.edges)+4)
+        self.assertTrue(all(len(graph.adjacency[i]) == 2 for i in range(original, original+3)))
+        goal = PATROLS["meadow"][-1]
+        bend = (-1208., 1690.)
+        closed = {(69, 70), (187, 188)}
+        for here in ((-858.4, 2044.6), (-897., 2067.), (-1034.4, 1916.8), (0., 0.)):
+            with self.subTest(here=here):
+                for blocked in (set(), closed):
+                    path = graph.path(here, goal, forbidden=blocked)
+                    self.assertIn(bend, path)
+                    self.assertLess(math.dist(path[-1], goal), 5.)
+                inner = {(original+1, original)}
+                fallback = graph.path(here, goal, forbidden=inner)
+                self.assertTrue(fallback)
+                self.assertNotIn(bend, fallback)
+                self.assertFalse(graph.path(here, goal, forbidden=closed | inner))
+
+    def test_tree_bend_requires_matching_meadow_survey_and_complete_junctions(self):
+        atlas = TerrainAtlas.load(MAPS/"meadow.npz", "meadow")
+        atlas.site = "flowers"
+        self.assertEqual(len(TerrainGraph(atlas).points), len(atlas.poses))
+        atlas.site = "meadow"
+        for edge in ((68, 69), (69, 70), (70, 71), (187, 188)):
+            with self.subTest(edge=edge):
+                atlas.edges.remove(edge)
+                graph = TerrainGraph(atlas)
+                self.assertEqual(len(graph.points), len(atlas.poses))
+                self.assertFalse(graph.congested)
+                atlas.edges.add(edge)
+
     def test_shortening_preserves_turns_and_avoids_long_touch(self):
         straight = [(0, 0), (320, 8), (630, -12), (940, 1)]
         self.assertEqual(simplify(straight), [straight[0], straight[-1]])
@@ -114,6 +150,25 @@ class GraphTests(unittest.TestCase):
         self.assertIsNone(retreat_point(history[-3:]))
         self.assertIsNone(retreat_point([(8., 50.), (740., 0.)]))
         self.assertIsNone(retreat_point([(0., 0.), (135., 0.), (135., 120.)]))
+
+    def test_collision_only_groups_overlapping_roads_in_the_direction_of_motion(self):
+        points = [(0, 0), (280, 0), (240, 18), (15, 18), (0, 72), (220, 72),
+                  (100, -105), (100, 124), (99, 2), (270, 2), (-250, 0)]
+        graph = TerrainGraph(make_map(points, [(0, 1), (2, 3), (4, 5), (6, 7), (8, 9), (0, 10)]))
+        for heading in (None, (0., 1.), (-1., 0.)):
+            self.assertEqual(graph.blocked_lanes((0., 0.), (0, 1), heading), {(0, 1)})
+        self.assertEqual(graph.blocked_lanes((0., 0.), (0, 1), (1., 0.)), {(0, 1), (2, 3)})
+        self.assertEqual(graph.blocked_lanes((0., 0.), (6, 7), (1., 0.)), {(6, 7)})
+
+    def test_short_retreat_uses_only_continuous_entry_in_the_new_road(self):
+        history = [(0., 100.), (0., 58.), (3., 10.), (0., 0.)]
+        self.assertEqual(short_retreat(history, [(0., 30.), (20., 301.)]), history[0])
+        for road in ([], [(0., 100.)], [(0., 420.)], [(305., 0.)], [(0., -200.)]):
+            self.assertIsNone(short_retreat(history, road))
+        for trace in (history[::3], [(0., 135.), (0., 9.), (0., 0.)],
+                      [(0., 123.), (80., 60.), (0., 0.)], [(0., 100.), (0., 151.), (0., 0.)],
+                      [(0., 170.), (0., 80.), (0., 0.)]):
+            self.assertIsNone(short_retreat(trace, [(0., 290.)]))
 
     def test_box_recalculates_only_connected_routes_and_never_forgets_a_blockage(self):
         points = [(0, 0), (410, 0), (820, 0), (0, 300), (410, 300), (820, 300)]
@@ -176,6 +231,76 @@ class GraphTests(unittest.TestCase):
 
 
 class PatrolTests(unittest.TestCase):
+    def test_luminous_plant_needs_individual_petals_not_a_mossy_stone(self):
+        for flowers in (False, True):
+            scene = np.full((360, 640, 3), (83, 170, 73), np.uint8)
+            cv2.circle(scene, (245, 137), 19, (155, 179, 171) if flowers else (178, 214, 221), -1)
+            if not flowers:
+                cv2.circle(scene, (248, 139), 6, (97, 188, 143), -1)
+            for angle in np.arange(8)*math.pi/4.:
+                point = (245+round(math.cos(angle)*12), 137+round(math.sin(angle)*12))
+                if flowers:
+                    cv2.circle(scene, point, 5, (203, 208, 198), -1)
+                cv2.circle(scene, point, 2, (243, 235, 200) if flowers else (189, 215, 219), -1)
+            frame = cv2.resize(scene, (1280, 720), interpolation=cv2.INTER_NEAREST)
+            self.assertEqual(bool(luminous_plants(frame)), flowers)
+
+    def test_meadow_tree_on_two_surveys_is_one_obstruction_and_replans_from_last_entry(self):
+        task = Mock(site="meadow")
+        patrol = MappedPatrol(task, Mock())
+        patrol.graph = graph = TerrainGraph(TerrainAtlas.load(MAPS/"meadow.npz", "meadow"))
+        goal = PATROLS["meadow"][2]
+        trace = [(-2500., 758.1), (-2499.5, 719.1), (-2499.2, 677.6), (-2500.6, 667.1),
+                 (-2505.3, 661.8), (-2510.1, 661.1), (-2509.8, 668.2)]
+        nav = patrol.nav = Mock(pose=Pose(*trace[0], 56.58), last_path=trace, blocked_heading=(.05, -.999))
+        patrol.supplies = Mock()
+        patrol.gather_nearby = Mock(return_value="clear")
+        patrol.check_boxes = Mock()
+        moves = []
+
+        def travel(points, **kwargs):
+            moves.append((points, kwargs["radius"]))
+            if len(moves) == 1:
+                nav.pose = Pose(*trace[-1], 56.58)
+                return "blocked"
+            nav.pose = Pose(*points[-1], 56.58)
+            return "arrived"
+
+        nav.travel.side_effect = travel
+        self.assertEqual(patrol.navigate(goal), "arrived")
+        self.assertEqual(patrol.forbidden, {(93, 94), (205, 206)})
+        self.assertEqual(patrol.obstructions, {"meadow": 1})
+        self.assertEqual(moves[1], ([trace[0]], 45.))
+        self.assertLess(math.dist(moves[2][0][1], (-2232., 1054.)), 2.)
+        self.assertFalse(nav.allow_dash)
+        task.evidence.assert_called_once_with("meadow-blocked-1")
+
+    def test_obstruction_budget_stays_with_the_site_and_cannot_trigger_a_third_retreat(self):
+        patrol = MappedPatrol(Mock(site="flowers"), Mock())
+        patrol.nav = Mock(pose=Pose(0., 0., 0.))
+        patrol.nav.travel.return_value = "blocked"
+        patrol.graph = TerrainGraph(make_map([(0, 0), (300, 0)], [(0, 1)]))
+        patrol.obstructions["flowers"] = 2
+        patrol.gather_nearby = Mock(return_value="clear")
+        patrol.check_boxes = Mock()
+        self.assertEqual(patrol.navigate((300., 0.)), "blocked")
+        patrol.nav.travel.assert_called_once()
+        self.assertFalse(patrol.forbidden)
+
+    def test_overhead_glow_excludes_an_open_lid_in_sunset_but_not_the_closed_box(self):
+        frame = np.full((720, 1280, 3), (83, 119, 107), np.uint8)
+        cv2.rectangle(frame, (670, 278), (770, 363), (255, 223, 218), -1)
+        cv2.rectangle(frame, (676, 301), (764, 347), (203, 109, 137), -1)
+        target, = overhead_spots(frame)
+        self.assertLess(math.hypot(target.x-720, target.y-320), 5)
+        cv2.rectangle(frame, (676, 225), (764, 277), (203, 144, 161), -1)
+        for angle, exposure in ((0, 1.), (7, 1.), (0, .90), (0, 1.05)):
+            transform = cv2.getRotationMatrix2D((720, 320), angle, 1.)
+            view = cv2.warpAffine(frame, transform, (1280, 720))
+            view = np.clip(np.rint(view * exposure), 0, 255).astype(np.uint8)
+            with self.subTest(angle=angle, exposure=exposure):
+                self.assertEqual(overhead_spots(view), [])
+
     def test_arrival_reuses_only_the_registered_pair_for_observation(self):
         task = Mock(site="meadow", previous_frame=object(), last_frame=object())
         nav = Mock(pose=Pose(10., 50., 0.))
@@ -215,6 +340,23 @@ class PatrolTests(unittest.TestCase):
         self.assertTrue(math.isinf(supply_priority(report, "发光地面")))
         self.assertTrue(math.isfinite(supply_priority(report, "绣球花")))
 
+    def test_unknown_start_waits_for_departure_then_retries_once_without_blind_walking(self):
+        task = Mock(site="beach", deadline=500.)
+        task.clock.return_value = 12.
+        patrol = MappedPatrol(task, Mock(actions=0, end_search=False))
+        with patch.object(patrol, "enter", return_value=False) as enter, patch.object(patrol, "navigate") as go:
+            patrol.survey("beach")
+            self.assertEqual(patrol.unfinished["beach"], PATROLS["beach"])
+            patrol.resume()
+            self.assertEqual(enter.call_count, 1)
+            task.site = "flowers"
+            patrol.resume()
+            patrol.resume(last=True)
+            self.assertEqual(enter.call_count, 2)
+            self.assertFalse(patrol.unfinished)
+            go.assert_not_called()
+            task.travel.assert_not_called()
+
     def test_lost_under_trees_resumes_only_unfinished_goals_after_another_area_once(self):
         task = Mock(site="meadow", deadline=500., report={"weather": "雨"})
         task.clock.return_value = 10.
@@ -241,6 +383,17 @@ class PatrolTests(unittest.TestCase):
             self.assertEqual([call.args[0] for call in go.call_args_list], [goals[0], goals[1], *goals[1:]])
             self.assertFalse(patrol.unfinished)
             task.travel.assert_not_called()
+
+    def test_resumed_progress_shows_the_original_goal_number(self):
+        task = Mock(site="meadow", deadline=500., report={"weather": "虹"})
+        task.clock.return_value = 10.
+        patrol = MappedPatrol(task, Mock(actions=0, end_search=False))
+        patrol.nav = Mock(pose=Pose(2., 2., 0.))
+        patrol.history["meadow"] = Sightings("meadow")
+        with patch.object(patrol, "enter", return_value=True), patch.object(patrol, "navigate", return_value="arrived"):
+            patrol.survey("meadow", goals=PATROLS["meadow"][-1:], resuming=True)
+        self.assertIn("原野巡路 17/17", task.log.call_args_list[0].args[0])
+        self.assertFalse(patrol.nav.allow_dash)
 
     def test_last_area_requires_energy_time_and_verified_departure_before_return(self):
         task = Mock(site="flowers", deadline=500.)
@@ -435,6 +588,52 @@ class PatrolTests(unittest.TestCase):
         nav.travel.assert_called_once()
         harvest.interact.assert_not_called()
 
+    def test_failed_approach_gets_one_retry_after_two_fresh_observations(self):
+        for failure in ("lost", "blocked"):
+            with self.subTest(failure=failure):
+                task = Mock(site="beach", report={"mode": "gather", "energy_percent": 91})
+                nav = Mock(pose=Pose(2552., 703., 108.61))
+                nav.travel.return_value = failure
+                harvest = Mock(end_search=False)
+                supplies = FieldSupplies(task, nav, harvest)
+                memory = supplies.sightings
+                barrel = Supply("漂流桶", (2829., 643.), .93)
+                with patch("project_sekai.mysekai_supplies.scan_supplies", return_value=[barrel]), \
+                        patch.object(supplies, "scan", return_value=True):
+                    for _ in range(2):
+                        memory.observe(None, nav.pose)
+                    self.assertEqual(supplies.collect(barrel), failure)
+                    self.assertIn(barrel, memory.pending)
+                    self.assertEqual(supplies.near(), [])
+                    memory.new_visit()
+                    memory.observe(None, nav.pose)
+                    self.assertEqual(supplies.near(), [])
+                    memory.observe(None, nav.pose)
+                    self.assertEqual(supplies.near(), [barrel])
+                    self.assertEqual(supplies.collect(barrel), failure)
+                    memory.new_visit()
+                    for _ in range(2):
+                        memory.observe(None, nav.pose)
+                    self.assertNotIn(barrel, memory.pending)
+                self.assertEqual(nav.travel.call_count, 2)
+                harvest.interact.assert_not_called()
+
+    def test_lost_position_after_harvest_cannot_reopen_the_same_target(self):
+        task = Mock(site="beach", report={"mode": "gather", "energy_percent": 91})
+        harvest = Mock(end_search=False, actions=0)
+        supplies = FieldSupplies(task, Mock(pose=Pose(2800., 650., 0.)), harvest)
+        barrel = Supply("漂流桶", (2829., 643.), .93)
+        memory = supplies.sightings
+        memory.pending.append(barrel)
+        memory.confirmed[barrel] = 0
+        with patch.object(supplies, "scan", return_value=True), \
+                patch("project_sekai.mysekai_supplies.hand_button", return_value=(1058, 535)), \
+                patch.object(supplies, "pickup", return_value="lost"):
+            self.assertEqual(supplies.collect(barrel), "lost")
+            self.assertEqual(supplies.collect(barrel), "skip")
+            self.assertNotIn(barrel, memory.pending)
+        harvest.interact.assert_called_once()
+
     def test_pickup_only_rejects_regular_targets_even_if_visible_underfoot(self):
         task = Mock(site="meadow", report={"mode": "pickup"})
         nav = Mock(pose=Pose(0., 0., 0.))
@@ -565,6 +764,53 @@ class PatrolTests(unittest.TestCase):
             cv2.rectangle(frame, (x+14, y-7), (x+91, y+10), (255, 185, 191), -1)
         self.assertEqual(len(settled_drops(frame, frame.copy())), 2)
         self.assertEqual(settled_drops(frame, frame, include_loose=True), [])
+
+    def test_gold_reflections_are_not_loot_and_rainbow_tinted_cores_still_are(self):
+        for core, present in [((245, 247, 245), False), ((231, 255, 253), False),
+                              ((235, 244, 195), True), ((243, 218, 165), True)]:
+            with self.subTest(core=core):
+                frame = np.full((720, 1280, 3), 82, np.uint8)
+                cv2.circle(frame, (488, 268), 31, (115, 177, 208), -1)
+                cv2.circle(frame, (488, 268), 18, core, -1)
+                self.assertEqual(bool(loose_drops(frame)), present)
+        # 蓝绿色水面露在一侧时，即使另一侧的木板有金色，也没有完整的包围光环。
+        cv2.rectangle(frame, (484, 212), (551, 325), (235, 240, 189), -1)
+        cv2.circle(frame, (488, 268), 18, (235, 240, 189), -1)
+        self.assertFalse(loose_drops(frame))
+
+    def test_rotating_item_can_hide_the_center_but_still_needs_a_ring(self):
+        for kind in ("wood", "stone", "covered"):
+            for partial in (False, True):
+                with self.subTest(kind=kind, partial=partial):
+                    scene = np.full((360, 640, 3), (70, 182, 124), np.uint8)
+                    for x, y in ((257, 171), (398, 201), (320, 185), (512, 308)):
+                        cv2.circle(scene, (x, y), 15, (63, 222, 236), -1)
+                        if kind == "covered":
+                            cv2.circle(scene, (x, y), 10, (233, 235, 185), -1)
+                            cv2.circle(scene, (x, y), 5, (88, 130, 114), -1)
+                        else:
+                            color = (51, 122, 196) if kind == "wood" else (78, 94, 105)
+                            box = cv2.boxPoints(((x, y), (10, 20), 35))
+                            cv2.fillConvexPoly(scene, np.rint(box).astype(np.int32), color)
+                        if partial:
+                            scene[y-18:y+18, x+4:x+19] = (70, 182, 124)
+                    frame = cv2.resize(scene, (1280, 720), interpolation=cv2.INTER_NEAREST)
+                    for detector in (loose_drops, overhead_drops):
+                        found = {(t.x, t.y) for t in detector(frame)}
+                        self.assertEqual(found, set() if partial else {(514, 349), (796, 409)})
+
+    def test_bright_sand_needs_a_complete_gold_ring_and_contrasting_blue_core(self):
+        for color, visible in (((244, 225, 192), True), ((244, 228, 238), False), ((244, 215, 192), False)):
+            frame = np.full((720, 1280, 3), (182, 215, 243), np.uint8)
+            cv2.circle(frame, (816, 270), 34, (150, 220, 252), -1)
+            cv2.circle(frame, (816, 270), 18, color, -1)
+            obscured = frame.copy()
+            obscured[228:259, 791:850] = (192, 213, 205)
+            for detector in (loose_drops, overhead_drops):
+                with self.subTest(color=color, detector=detector.__name__):
+                    self.assertEqual(bool(detector(frame)), visible)
+                    self.assertFalse(detector(obscured))
+            self.assertFalse(settled_drops(frame, obscured))
 
     def test_drop_above_hat_requires_blue_center_and_gold_ring(self):
         frame = np.full((720, 1280, 3), 77, np.uint8)

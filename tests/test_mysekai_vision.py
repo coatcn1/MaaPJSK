@@ -8,10 +8,10 @@ import numpy as np
 from project_sekai.mysekai_harvest import stable_targets, projected
 from project_sekai.mysekai_chest import station_target, blueprint_boxes
 from project_sekai.mysekai_resources import barrels, field_order, tone_rings
-from project_sekai.mysekai_drops import drops
+from project_sekai.mysekai_drops import chest_glows, drops
 from project_sekai.mysekai_motion import GroundTracker, Motion, PatrolPath
 from project_sekai.mysekai_pages import MySekaiPages, SITES, field_hud
-from project_sekai.mysekai_vision import Target, beams, energy, hand_button
+from project_sekai.mysekai_vision import Target, beams, energy, hand_button, held_joystick
 from project_sekai.mysekai_visitors import active_visitor, idle_visitors, speech, talk_button, visitors
 from project_sekai.ocr import LineOcr, Reading
 
@@ -34,6 +34,172 @@ def weather_variants(frame):
         changed[:, 1175:] = frame[:, 1175:]
         changed[450:, 890:] = frame[450:, 890:]
         yield name, changed
+
+
+class ReceiptTests(unittest.TestCase):
+    def test_empty_pink_bolt_requires_a_known_position_and_three_empty_rings(self):
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        bolt = np.array([(-1, -10), (6, -7), (1, -2), (5, 0), (-5, 8), (-2, 1), (-7, -1)])
+        menu = (1112, 109)
+        for center in (menu, (734, 327), (460, 307)):
+            cv2.fillPoly(frame, [bolt + center], (135, 85, 255))
+            self.assertIsNone(energy(frame, center))
+            cv2.circle(frame, center, 31, (102, 68, 68), 16)
+        self.assertEqual(energy(frame, menu), 0.)
+        self.assertEqual(energy(frame), 0.)
+        self.assertIsNone(energy(frame, (460, 307)))
+        damaged = frame.copy()
+        damaged[70:83, 1085:1140] = 0
+        self.assertIsNone(energy(damaged, menu))
+        frame[92:127, 1098:1126] = 0
+        self.assertIsNone(energy(frame, menu))
+
+    def test_memoria_kana_need_an_independent_reading_of_the_name(self):
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        frame[205:219, 238:245] = frame[205:219, 259:264] = (125, 68, 250)
+        ocr = Mock()
+        pages = MySekaiPages(None, ocr)
+        for raw, expected in (("プルーグリーンメモリア", "ブルーグリーンメモリア"),
+                              ("プルーケリーンメモリア", "ブルーグリーンメモリア"),
+                              ("スカイプルーメモリア", "スカイブルーメモリア"),
+                              ("ポピーレツドメモリア", "ポピーレッドメモリア"),
+                              ("バツションイエローメモリア", "パッションイエローメモリア"),
+                              ("バッションイエローメモリア", "パッションイエローメモリア"),
+                              ("パツションイエローメモリア", "パッションイエローメモリア")):
+            for label, score, valid in ((expected, .96, True), (expected, .94, False), ("ピンクメモリア", .99, False)):
+                with self.subTest(raw=raw, label=label, score=score):
+                    ocr.read.side_effect = [Reading(raw+"×1", .91), Reading(label, score)]
+                    self.assertEqual(pages._material_row(frame, 191), (expected, 1) if valid else None)
+                    self.assertLess(ocr.read.call_args.args[1][2], 238)
+
+    def test_thin_cyan_sliver_disagrees_with_pink_bolt_and_survives_white_bolt(self):
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        menu = (1112, 109)
+        bolt = np.array([(-1, -10), (6, -7), (1, -2), (5, 0), (-5, 8), (-2, 1), (-7, -1)])
+        cv2.circle(frame, menu, 31, (102, 68, 68), 16)
+        frame[71:86, 1109:1112] = (255, 237, 102)
+        cv2.fillPoly(frame, [bolt + menu], (135, 85, 255))
+        self.assertIsNone(energy(frame, menu))
+        cv2.fillPoly(frame, [bolt + menu], (255, 255, 255))
+        self.assertGreater(energy(frame, menu), 0.)
+        self.assertLess(energy(frame, menu), .03)
+        cv2.circle(frame, menu, 31, (102, 68, 68), 16)
+        self.assertIsNone(energy(frame, menu))
+
+    def test_stick_requires_fixed_outer_rim_and_an_independent_inner_circle(self):
+        frame = np.full((720, 1280, 3), 107, np.uint8)
+        white = (255, 255, 255)
+        cv2.circle(frame, (260, 500), 79, white, 2)
+        self.assertIsNone(held_joystick(frame))
+        for point in ((260, 412), (260, 500), (340, 502), (269, 475)):
+            held = cv2.circle(frame.copy(), point, 38, white, 2)
+            self.assertEqual(held_joystick(held), point)
+            self.assertIsNone(held_joystick(np.roll(held, 30, axis=1)))
+        self.assertIsNone(held_joystick(np.full_like(frame, 255)))
+
+    def test_flashing_station_drop_with_a_detached_outer_ring(self):
+        image = np.full((720, 1280, 3), 97, np.uint8)
+        cv2.ellipse(image, (718, 605), (66, 45), 0, 0, 360, (241, 112, 231), -1)
+        cv2.ellipse(image, (718, 616), (38, 25), 0, 0, 360, (255, 185, 255), -1)
+        cv2.ellipse(image, (718, 606), (64, 43), 0, 216, 324, (255, 165, 245), 3)
+        self.assertFalse(list(chest_glows(image)))
+        cv2.ellipse(image, (718, 598), (68, 51), 0, 216, 324, (255, 165, 245), 3)
+        point, = chest_glows(image)
+        self.assertAlmostEqual(point.x, 718, delta=6)
+        self.assertAlmostEqual(point.y, 620, delta=8)
+        self.assertFalse(list(chest_glows(image, adjust_only=True)))
+        far = np.roll(image, 149, axis=1)
+        self.assertFalse(list(chest_glows(far)))
+        hint, = chest_glows(far, adjust_only=True)
+        self.assertEqual(hint.x, point.x+149)
+
+    def test_occluded_chest_drop_needs_bright_core_and_two_upper_arcs(self):
+        image = np.full((720, 1280, 3), 97, np.uint8)
+        cv2.ellipse(image, (820, 570), (69, 52), 0, 0, 360, (241, 112, 231), -1)
+        cv2.ellipse(image, (820, 580), (36, 24), 0, 0, 360, (255, 185, 255), -1)
+        cv2.ellipse(image, (820, 569), (66, 48), 0, 199, 340, (255, 165, 245), 3)
+        image[596:, 810:] = (106, 121, 90)
+        self.assertEqual(list(chest_glows(image)), [])
+        cv2.ellipse(image, (820, 579), (66, 48), 0, 199, 340, (255, 165, 245), 3)
+        point, = chest_glows(image)
+        self.assertAlmostEqual(point.x, 820, delta=12)
+        self.assertAlmostEqual(point.y, 580, delta=14)
+        nearby = drops(image, broad=True)
+        self.assertEqual(len(nearby), 1)
+        self.assertLess(np.hypot(nearby[0].x - point.x, nearby[0].y - point.y), 26)
+        self.assertNotIn(point, drops(image))
+        image[556:605, 783:858] = (242, 107, 238)
+        self.assertEqual(list(chest_glows(image)), [])
+
+    def test_duplicate_receipt_keeps_the_full_sentence_without_reading_extra_background(self):
+        frame = np.full((720, 1280, 3), 166, np.uint8)
+        frame[264:457] = 62
+        cv2.circle(frame, (48, 48), 17, (255, 255, 255), 3)
+        frame[208:230, 1218:1246] = 255
+        frame[213:226, 1224:1240] = 65
+        ocr = Mock()
+        pages = MySekaiPages(None, ocr)
+        for item in ("設計図", "レコード"):
+            message = f"{item}を獲得しましたが、すでに所持していたため「余った{item}」として獲得しました。"
+
+            def read(_, box):
+                x1, y1, x2, y2 = box
+                if x1 > 182 or x2 < 1086 or y1 > 405 or y2 < 430:
+                    return Reading(message[1:-2], .99)
+                return Reading(message + ("。" if x2 > 1100 else ""), .99)
+
+            ocr.read.side_effect = read
+            self.assertEqual(pages.reward_banner(frame), message)
+        ocr.read.side_effect = None
+        for text, confidence in ((message + "。", .99), (message, .87), (message.replace("余ったレコード", "余った設計図"), .99),
+                                 (message[:-3] + "すか？", .99), ("「鍵」を使用しますか？", .99)):
+            with self.subTest(text=text, confidence=confidence):
+                ocr.read.return_value = Reading(text, confidence)
+                self.assertIsNone(pages.reward_banner(frame))
+        ocr.read.return_value = Reading(message, .99)
+        for a, b, x, y in ((18, 78, 18, 78), (197, 242, 1208, 1257),
+                           (260, 270, 0, 1280), (450, 460, 0, 1280)):
+            changed = frame.copy()
+            changed[a:b, x:y] = 0
+            self.assertIsNone(pages.reward_banner(changed))
+
+    def test_material_spelling_corrections_require_an_independent_full_label(self):
+        frame = np.full((720, 1280, 3), 110, np.uint8)
+        frame[205:219, 238:245] = frame[205:219, 259:264] = (125, 68, 250)
+        ocr = Mock()
+        pages = MySekaiPages(None, ocr)
+        for raw, expected in (("彩虹のピードロ", "彩虹のビードロ"), ("彩虹のビードロ・", "彩虹のビードロ"),
+                              ("わわコットン", "ふわふわコットン"), ("ふわふわコットン・", "ふわふわコットン")):
+            for label, confidence, valid in ((expected, .96, True), (expected, .94, False), ("別の品", .99, False)):
+                with self.subTest(raw=raw, label=label, confidence=confidence):
+                    ocr.read.side_effect = [Reading(raw+"×2", .97), Reading(label, confidence)]
+                    self.assertEqual(pages._material_row(frame, 191), (expected, 2) if valid else None)
+                    self.assertLess(ocr.read.call_args.args[1][2], 238)
+        ocr.read.side_effect = [Reading("別のピードロ×2", .97)]
+        self.assertEqual(pages._material_row(frame, 191), ("別のピードロ", 2))
+
+    def test_long_blueprint_label_uses_centered_text_not_trailing_background(self):
+        frame = np.full((720, 1280, 3), 166, np.uint8)
+        frame[235:485] = 62
+        cv2.circle(frame, (48, 48), 17, (255, 255, 255), 3)
+        frame[208:230, 1218:1246] = 255
+        frame[213:226, 1224:1240] = 65
+        frame[438:457, 355:924] = 255
+        message = "「あわいろアクアドロップの鏡台の設計図」を獲得しました。"
+        ocr = Mock()
+        ocr.read.side_effect = lambda _, box: Reading(message if box == (345, 430, 934, 465) else message+"。", .99)
+        pages = MySekaiPages(None, ocr)
+        self.assertEqual(pages.reward_banner(frame), message)
+        for text in ("「設計図」を購入しますか？", "「設計図」を獲得しましたか？", "「設計図」を獲得しました。。"):
+            with self.subTest(text=text):
+                ocr.read.side_effect = None
+                ocr.read.return_value = Reading(text, .99)
+                self.assertIsNone(pages.reward_banner(frame))
+        ocr.read.return_value = Reading(message, .99)
+        for a, b, x, y in ((18, 78, 18, 78), (197, 242, 1208, 1257), (230, 241, 0, 1280)):
+            changed = frame.copy()
+            changed[a:b, x:y] = 0
+            self.assertIsNone(pages.reward_banner(changed))
 
 
 class MotionTests(unittest.TestCase):
@@ -122,6 +288,27 @@ class MotionTests(unittest.TestCase):
 
 
 class VisionTests(unittest.TestCase):
+    def test_map_fade_rejects_border_fragments_before_ocr_and_accepts_later_here(self):
+        frame = np.full((720, 1280, 3), 60, np.uint8)
+        labels = {(158, 34): "天気予報", (560, 635): "マイホーム", (395, 346): "願いの砂浜",
+                  (468, 112): "HERE!"}
+
+        def read(image, box):
+            x, y, right, bottom = box
+            self.assertTrue(0 <= x < right <= image.shape[1] and 0 <= y < bottom <= image.shape[0])
+            return Reading(labels.get(box[:2], ""), .98)
+
+        pages = MySekaiPages(None, Mock())
+        pages.ocr.read.side_effect = read
+        for x, y in ((175, 1), (0, 395), (1184, 399)):
+            frame[y:y+30, x:x+96] = (131, 112, 248)
+            frame[y+4:y+26, x+10:x+86] = 255
+        self.assertIsNone(pages.current_site(frame))
+        self.assertEqual(pages.ocr.read.call_count, 2)
+        frame[116:146, 472:568] = (131, 112, 248)
+        frame[120:142, 482:558] = 255
+        self.assertEqual(pages.current_site(frame), "beach")
+
     def test_map_needs_location_and_legible_name(self):
         frame = np.full((720, 1280, 3), 60, np.uint8)
         labels = {(158, 34): "天気予報", (560, 635): "マイホーム", (68, 620): "忘れ去られた場所",
@@ -167,6 +354,13 @@ class VisionTests(unittest.TestCase):
             order = field_order(weather)
             self.assertEqual(set(order), sites)
             self.assertEqual(order[0], "meadow" if weather in ("雨", "雨の夜") else "beach")
+
+    def test_weather_icon_noise_does_not_create_a_new_forecast(self):
+        pages = MySekaiPages(None, Mock())
+        for text, expected in (("🌈虹", "虹"), ("の虹", "虹"), ("😊夕焼け", "夕焼け"),
+                               ("の夕焼け", "夕焼け"), ("雨の夜", "雨の夜"), ("の虹色", "の虹色")):
+            pages.ocr.read.return_value = Reading(text, .95)
+            self.assertEqual(pages.weather(None), expected)
 
     def test_weak_single_character_weather_needs_both_header_lines(self):
         for second, third, expected in [
@@ -271,6 +465,10 @@ class LocalMySekaiTests(unittest.TestCase):
         self.assertAlmostEqual(energy(frame, (1112, 109)), .95, delta=.02)
         self.assertEqual(pages.exit_home(frame), (1177, 621))
         self.assertEqual(pages.close_menu(frame), (1253, 26))
+        self.assertEqual(pages.return_panel(frame, None), ("menu", None, (1253, 26)))
+        self.assertEqual(pages.return_panel(self.image("06_map"), "garden"), ("map", "garden", (42, 42)))
+        self.assertIsNone(pages.return_panel(self.image("plains_map_after"), "garden"))
+        self.assertIsNone(pages.return_panel(self.image("dropwalk_1"), "garden"))
         self.assertFalse(field_hud(frame))
         frame[618:669, 1170:1245] = 255
         self.assertIsNone(pages.exit_home(frame))

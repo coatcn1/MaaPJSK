@@ -7,21 +7,26 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import cv2
 import numpy as np
 
 from agent import mysekai as agent
 from project_sekai import diagnostics
 from project_sekai.game_login import GameLogin
 from project_sekai.maa_device import MaaDevice
-from project_sekai.mysekai import MODES, MySekai
-from project_sekai.mysekai_atlas import Pose
+from project_sekai.mysekai import MODES, MySekai, PageWaitTimeout
+from project_sekai.mysekai_motion import MapMemoryError
+from project_sekai.mysekai_atlas import NORMAL, Pose, TerrainAtlas, TerrainCamera
+from project_sekai.mysekai_navigation import FieldNavigator
 from project_sekai.mysekai_harvest import Harvest
-from project_sekai.mysekai_patrol import MappedPatrol
+from project_sekai.mysekai_patrol import PATROLS, MappedPatrol
 from project_sekai.mysekai_chest import RuinsRoute
 from project_sekai.mysekai_motion import Motion, PatrolPath
 from project_sekai.mysekai_vision import Target
-from project_sekai.mysekai_report import write_route
+from project_sekai.mysekai_report import _recoveries, patrol_progress, progress_text, write_route
 from project_sekai.mysekai_visitors import VisitorPatrol
+from project_sekai.navigator import Navigator
+from project_sekai.ocr import LineOcr
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,6 +70,213 @@ class TaskTests(unittest.TestCase):
         self.task.click(Mock(side_effect=[(1, 2), None, (4, 5), (6, 7), (6, 7)]), "打开地图")
         self.device.tap.assert_called_once_with(6, 7)
         self.assertEqual(self.device.screenshot.call_count, 5)
+
+    def test_stuck_stick_only_centers_once_then_requires_two_clear_frames(self):
+        frame = self.device.screenshot.return_value
+        with patch("project_sekai.mysekai.field_hud", return_value=True), \
+                patch("project_sekai.mysekai.held_joystick",
+                      side_effect=[(260, 412), (259, 412), None, None]):
+            self.task.wait(self.task.on_site, "松杆", verify_stick=True)
+        self.assertEqual(self.device.screenshot.call_count, 4)
+        self.device.joystick_down.assert_called_once()
+        self.device.joystick_up.assert_called_once()
+        self.device.joystick_move.assert_not_called()
+        self.device.tap.assert_not_called()
+        self.assertEqual(self.task.report["events"][-1]["kind"], "stick_reset")
+        self.assertIs(self.task.last_frame, frame)
+
+    def test_stick_must_be_stable_on_the_field_and_release_errors_abort(self):
+        with patch("project_sekai.mysekai.field_hud", return_value=True), \
+                patch("project_sekai.mysekai.held_joystick") as stick:
+            stick.side_effect = [(260, 412), (270, 420), None, None]
+            self.task.wait(self.task.on_site, "松杆", verify_stick=True)
+            self.device.joystick_down.assert_not_called()
+            stick.side_effect = None
+            stick.return_value = (260, 412)
+            self.task.wait(self.task.on_site, "主动行走")
+            self.device.joystick_down.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "复位后仍未消失"):
+                self.task.wait(self.task.on_site, "松杆", verify_stick=True)
+            self.device.joystick_down.assert_called_once()
+            self.device.joystick_up.assert_called_once()
+            self.device.reset_mock()
+            self.device.joystick_up.side_effect = RuntimeError("松杆失败")
+            with self.assertRaisesRegex(RuntimeError, "松杆失败"):
+                self.task.wait(self.task.on_site, "松杆", verify_stick=True)
+            self.device.joystick_down.assert_called_once()
+            self.device.joystick_up.assert_called_once()
+            self.device.tap.assert_not_called()
+
+    def test_stuck_navigation_rechecks_the_exact_source_button_once(self):
+        point = (48, 48)
+        button = Mock(return_value=point)
+        arrived = lambda _: "meadow" if self.device.tap.call_count == 2 else None
+        self.device.tap.side_effect = [RuntimeError("回执丢失"), None]
+        value, _ = self.task.navigate(button, "打开家园地图", arrived, "地图定位", timeout=7)
+        self.assertEqual(value, "meadow")
+        self.assertEqual([c.args for c in self.device.tap.call_args_list], [point, point])
+        self.assertEqual(button.call_count, 4)
+        self.assertEqual(sum(e["kind"] == "navigation_retry" for e in self.task.report["events"]), 1)
+
+    def test_lost_navigation_receipt_never_repeats_on_changed_page_or_button(self):
+        self.device.tap.side_effect = RuntimeError("回执丢失")
+        self.task.navigate(lambda _: (48, 48), "地图", lambda _: "meadow", "地图定位", timeout=5)
+        self.device.tap.assert_called_once_with(48, 48)
+        self.device.tap.reset_mock()
+        button = lambda _: (48, 48) if not self.device.tap.called else (42, 42)
+        with self.assertRaises(TimeoutError):
+            self.task.navigate(button, "地图", lambda _: None, "地图定位", timeout=4)
+        self.device.tap.assert_called_once_with(48, 48)
+        self.device.checked_back.assert_not_called()
+
+    def test_unresponsive_navigation_has_one_shared_deadline_and_two_attempts(self):
+        with self.assertRaises(TimeoutError):
+            self.task.navigate(lambda _: (1232, 48), "菜单", lambda _: None, "体力环", timeout=5)
+        self.assertLess(self.now, 6.)
+        self.assertEqual(self.device.tap.call_count, 2)
+        self.device.checked_back.assert_not_called()
+
+    def test_launch_can_resume_a_drop_banner_without_attributing_it_to_a_new_chest(self):
+        self.task.site = None
+        pages = self.task.pages
+        pages.garden.return_value = pages.home.return_value = False
+        pages.talk_page.return_value = pages.return_panel.return_value = None
+        pages.reward_banner.return_value = "レコードを獲得しました。"
+        pages.current_site.return_value = "ruins"
+        pages.map_back.return_value = (42, 42)
+        with patch("project_sekai.mysekai.field_hud", side_effect=lambda _: self.device.tap.called):
+            self.task.enter()
+        self.assertEqual(self.task.site, "ruins")
+        self.assertEqual([c.args for c in self.device.tap.call_args_list], [(243, 348), (48, 48), (42, 42)])
+        self.assertNotIn("record_obtained", self.task.report)
+        self.assertEqual([e["kind"] for e in self.task.report["events"] if "reward" in e["kind"]],
+                         ["reward_resumed"])
+
+    def test_banner_retry_does_not_duplicate_the_receipt(self):
+        self.task.pages.reward_banner.return_value = "「鏡台の設計図」を獲得しました。"
+        self.task.wait(lambda _: self.device.tap.call_count == 2, "野外", timeout=6, receipts=True)
+        self.assertEqual(self.device.tap.call_count, 2)
+        self.assertEqual([e["kind"] for e in self.task.report["events"]], ["reward", "reward_retry"])
+
+    def obscured_walk(self, *frames):
+        nav = FieldNavigator(self.task, TerrainAtlas("meadow"))
+        nav.tracker.pose = Pose(0., 0., 0.)
+        nav.tracker.source = "map"
+        nav.tracker.update = Mock(return_value=nav.pose)
+        field = self.device.screenshot.return_value
+        self.task.on_site.side_effect = lambda frame: frame is field
+        self.device.screenshot.side_effect = [field, field, *frames, field, field]
+        self.task.pages.return_panel.return_value = self.task.pages.reward_banner.return_value = None
+        return nav
+
+    def test_obscured_walk_needs_two_fresh_receipts_then_two_clear_frames(self):
+        field = self.device.screenshot.return_value
+        fade, unknown, banner, fresh = (field.copy() for _ in range(4))
+        nav = self.obscured_walk(fade, unknown, banner, fresh)
+        self.task.pages.check_safe.side_effect = lambda frame: frame is not fade
+        message = "設計図を獲得しましたが、すでに所持していたため「余った設計図」として獲得しました。"
+
+        def read(frame):
+            self.device.joystick_up.assert_called_once()
+            self.device.tap.assert_not_called()
+            return None if frame is unknown else message
+
+        self.task.pages.reward_banner.side_effect = read
+        self.assertEqual(nav.travel([(150., 0.)], picking_up=True), "receipt")
+        self.assertEqual(self.device.screenshot.call_count, 8)
+        self.assertEqual(self.task.pages.reward_banner.call_count, 3)
+        self.device.joystick_up.assert_called_once()
+        self.device.tap.assert_called_once_with(243, 348)
+        self.device.checked_back.assert_not_called()
+        self.assertIs(nav.tracker.update.call_args.args[0], field)
+        self.assertEqual([e["kind"] for e in self.task.report["events"]], ["scene_recheck", "reward", "route"])
+        self.assertNotIn("record_obtained", self.task.report)
+
+    def test_unexpected_menu_only_sends_back_after_release_and_two_new_observations(self):
+        field = self.device.screenshot.return_value
+        old, first, second = (field.copy() for _ in range(3))
+        nav = self.obscured_walk(old, first, second)
+
+        def menu(frame, site):
+            self.device.joystick_up.assert_called_once()
+            self.device.checked_back.assert_not_called()
+            self.assertIsNot(frame, old)
+            return "menu", site, (1253, 26)
+
+        self.task.pages.return_panel.side_effect = menu
+        self.assertEqual(nav.travel([(150., 0.)]), "recovered")
+        self.assertEqual(self.task.pages.return_panel.call_count, 2)
+        self.device.checked_back.assert_called_once()
+        self.device.tap.assert_not_called()
+
+    def test_in_motion_or_unconfirmed_banner_is_not_a_receipt(self):
+        field = self.device.screenshot.return_value
+        old, fleeting = field.copy(), field.copy()
+        nav = self.obscured_walk(old, fleeting, field)
+        self.task.pages.reward_banner.side_effect = lambda f: "レコードを獲得しました。" if f is not field else None
+        self.assertEqual(nav.travel([(150., 0.)]), "recovered")
+        self.device.tap.assert_not_called()
+        self.device.checked_back.assert_not_called()
+        self.assertNotIn("record_obtained", self.task.report)
+        self.assertFalse(any(e["kind"] == "reward" for e in self.task.report["events"]))
+
+    def test_foreground_change_after_release_never_closes_the_receipt(self):
+        banner = self.device.screenshot.return_value.copy()
+        nav = self.obscured_walk(banner, banner, banner)
+        self.task.pages.reward_banner.return_value = "レコードを獲得しました。"
+        focus = self.device.checked_shell.return_value
+        self.device.checked_shell.side_effect = lambda _: (
+            "mCurrentFocus=Window{b u0 other.app/.Activity}" if self.device.joystick_up.called else focus)
+        with self.assertRaisesRegex(RuntimeError, "离开前台"):
+            nav.travel([(150., 0.)])
+        self.device.joystick_up.assert_called_once()
+        self.device.tap.assert_not_called()
+        self.device.checked_back.assert_not_called()
+        self.assertNotIn("record_obtained", self.task.report)
+
+    def test_local_ruins_walk_closes_both_blueprint_banners_and_relocates(self):
+        # 这组本机采样依次为出发、移动、设计图获得、重复转换和收起后的遗迹。
+        names = ("dropwalk_0", "dropwalk_1_ready", "dropwalk_1", "drop_after_wait_before",
+                 "drop_after_wait_after", "drop_dismiss_after", "drop_dismiss2_before",
+                 "drop_dismiss2_after", "trackdown_0")
+        paths = [ROOT / ".local/mysekai-probe" / (name+".png") for name in names]
+        templates = ROOT / ".local/mfa-generic/config/maapjsk-templates.json"
+        if not all(p.is_file() for p in [templates, *paths]):
+            self.skipTest("缺少可选的遗迹拾取实机采样或模板")
+        frames = [cv2.imread(str(path)) for path in paths]
+        self.device.screenshot.side_effect = frames
+        self.login.navigator = Navigator(self.device, templates)
+        self.login.ocr = LineOcr(ROOT / "resource/models/song_title_ocr")
+        task = MySekai(self.login, self.tmp.name)
+        task.site, task.started, task.deadline = "ruins", 0., 90.
+        task.directory, task.report = Path(self.tmp.name), {"events": []}
+        atlas = TerrainAtlas.load(ROOT / "resource/mysekai/ruins.npz", "ruins")
+        nav = FieldNavigator(task, atlas, camera=TerrainCamera(NORMAL))
+        start = nav.tracker.anchor(frames[0], landing=False)
+        self.assertIsNotNone(start)
+        self.assertEqual(nav.travel([(0., 223.)], radius=33., seconds=2., picking_up=True), "receipt")
+        self.assertEqual(nav.tracker.source, "map")
+        self.assertGreater(start.distance(nav.pose), 70.)
+        self.assertEqual([c.args for c in self.device.tap.call_args_list], [(243, 348), (243, 348)])
+        self.device.joystick_up.assert_called_once()
+        self.device.checked_back.assert_not_called()
+        messages = [e["text"] for e in task.report["events"] if e["kind"] == "reward"]
+        self.assertEqual(len(messages), 2)
+        self.assertIn("草の生えた石", messages[0])
+        self.assertIn("余った設計図", messages[1])
+
+    def test_unknown_scene_after_release_has_a_bounded_wait_and_no_blind_inputs(self):
+        unknown = self.device.screenshot.return_value.copy()
+        nav = self.obscured_walk(*([unknown] * 40))
+        with self.assertRaisesRegex(PageWaitTimeout, "松开摇杆"):
+            nav.travel([(150., 0.)])
+        self.assertLess(self.now, 8.)
+        self.assertGreater(self.device.screenshot.call_count, 5)
+        self.device.joystick_up.assert_called_once()
+        self.device.joystick_move.assert_called_once()
+        self.device.tap.assert_not_called()
+        self.device.checked_back.assert_not_called()
+        self.assertEqual(nav.tracker.update.call_count, 1)
 
     def test_entry_needs_the_home_button_after_foreground_check(self):
         self.task.pages.garden.return_value = False
@@ -138,6 +350,60 @@ class TaskTests(unittest.TestCase):
         self.device.joystick_down.assert_not_called()
         self.device.tap.assert_called_once_with(1063, 540)
         self.device.checked_swipe.assert_not_called()
+
+    def test_pink_field_ring_must_disappear_before_pickup_and_still_needs_menu(self):
+        self.task.report.update(mode="gather", energy_percent=2)
+        field = self.device.screenshot.return_value
+        pink = field.copy()
+        bolt = np.array([(-1, -10), (6, -7), (1, -2), (5, 0), (-5, 8), (-2, 1), (-7, -1)])
+        cv2.circle(pink, (734, 327), 31, (102, 68, 68), 16)
+        cv2.fillPoly(pink, [bolt + (734, 327)], (135, 85, 255))
+        self.device.screenshot.side_effect = [field, field, pink, pink, pink, field, field]
+        harvest = Harvest(self.task)
+        harvest.interact(Mock(side_effect=[(1063, 540), (1063, 540), None, None]), "徒手采集")
+        self.assertEqual(self.device.screenshot.call_count, 7)
+        self.device.tap.assert_called_once_with(1063, 540)
+        self.assertEqual(harvest.pending_energy, 0)
+        self.assertNotIn("energy_depleted", self.task.report)
+        self.assertTrue(self.task.report["events"][-1]["energy_check_pending"])
+
+    def test_energy_fade_to_zero_rechecks_menu_after_pickup_before_ending_route(self):
+        self.task.report.update(mode="daily", energy_percent=93)
+        harvest = Harvest(self.task)
+        with patch("project_sekai.mysekai_harvest.energy", side_effect=[None, None, .88, 0., None, None]):
+            harvest.interact(Mock(side_effect=[(1063, 540), (1063, 540), None, None]), "徒手采集")
+        self.device.tap.assert_called_once_with(1063, 540)
+        self.assertEqual(harvest.pending_energy, 0)
+        self.task.menu_energy = Mock(return_value=87)
+        harvest.verify_energy()
+        harvest.verify_energy()
+        self.task.menu_energy.assert_called_once()
+        self.assertFalse(harvest.end_search)
+        self.assertEqual(self.task.report["events"][-1]["energy_percent"], 87)
+        self.assertEqual(harvest.actions, 1)
+        self.device.tap.assert_called_once_with(1063, 540)
+
+    def test_finished_actions_are_preserved_even_if_later_pickup_times_out(self):
+        harvest = Harvest(self.task)
+        harvest._finished("开启遗迹白箱", [.95])
+        harvest._finished("徒手采集", [.9])
+        report = json.loads((self.task.directory / "report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["field_actions"], 2)
+        self.assertEqual(report["energy_percent"], 90)
+        self.assertEqual([e["kind"] for e in report["events"]], ["action_finished", "action_finished"])
+
+    def test_menu_confirmed_zero_or_reserve_ends_search_without_another_harvest(self):
+        for mode, remaining in (("daily", 0), ("gather_reserve", 12)):
+            with self.subTest(mode=mode):
+                self.task.report.update(mode=mode, energy_percent=16)
+                harvest = Harvest(self.task)
+                harvest._finished("徒手采集", [remaining/100])
+                self.task.menu_energy = Mock(return_value=remaining)
+                harvest.verify_energy()
+                self.task.menu_energy.assert_called_once()
+                self.assertTrue(harvest.end_search)
+                self.assertEqual(harvest.empty, remaining == 0)
+        self.device.tap.assert_not_called()
 
     def test_reserving_stamina_is_optional_and_does_not_report_depletion(self):
         harvest = Harvest(self.task)
@@ -222,6 +488,7 @@ class TaskTests(unittest.TestCase):
         result = self.task.run("record")
         self.task.leave.assert_called_once()
         self.assertFalse(result["completed"])
+        self.assertFalse(result.get("skipped"))
         self.assertIn("未能确认开启", result["error"])
         self.assertIsNotNone(self.task.outcome("gather"))
         self.task.report.update(energy_depleted=True, ruins_chest_action=True)
@@ -229,6 +496,193 @@ class TaskTests(unittest.TestCase):
         self.assertIn("未能确认获得", self.task.outcome("record"))
         self.task.report["record_obtained"] = True
         self.assertIsNone(self.task.outcome("record"))
+
+    def test_only_a_confirmed_return_can_skip_an_unavailable_objective(self):
+        self.task.enter = Mock()
+        self.task.patrol = Mock()
+        self.task.menu_energy = Mock(return_value=5)
+        self.task.pages.exit_home.return_value = (1177, 621)
+        self.task.pages.home.return_value = True
+        result = self.task.run("record")
+        self.assertTrue(result["home_confirmed"])
+        self.assertTrue(result["skipped"])
+        self.assertFalse(result["completed"])
+        self.assertIn("未能确认开启", result["error"])
+        self.assertEqual(self.task.pages.home.call_count, 2)
+
+    def test_persistent_map_memory_failure_leaves_only_from_verified_field(self):
+        self.task.enter = lambda: setattr(self.task, "site", "beach")
+        self.task.patrol = Mock(side_effect=MapMemoryError("分块提取地标仍然内存不足"))
+        self.task.menu_energy = Mock(return_value=31)
+        self.task.pages.exit_home.return_value = (1177, 621)
+        self.task.pages.home.return_value = True
+        self.task.on_site = Mock(return_value=True)
+        result = self.task.run("gather")
+        self.assertTrue(result["home_confirmed"])
+        self.assertFalse(result["completed"])
+        self.assertTrue(result["skipped"])
+        self.assertIn("内存", result["error"])
+        self.assertEqual(self.task.on_site.call_count, 2)
+        self.task.patrol.assert_called_once()
+        self.device.tap.assert_called_once_with(1177, 621)
+        self.device.reset_mock()
+        self.task.on_site.return_value = False
+        self.task.pages.reward_banner.return_value = self.task.pages.return_panel.return_value = None
+        with self.assertRaises(PageWaitTimeout):
+            self.task.run("gather")
+        self.assertNotIn("skipped", self.task.report)
+        self.device.tap.assert_not_called()
+        self.device.checked_back.assert_not_called()
+
+    def test_game_returning_home_on_its_own_is_rechecked_without_any_navigation(self):
+        self.task.enter = Mock()
+        self.task.leave = Mock()
+        self.task.patrol = lambda mode: self.task.wait(lambda _: None, "传送完成", timeout=1.)
+        self.task.pages.home.return_value = True
+        result = self.task.run("daily")
+        self.assertTrue(result["home_confirmed"])
+        self.assertTrue(result["skipped"])
+        self.assertFalse(result["completed"])
+        self.assertIn("传送完成", result["error"])
+        self.assertEqual(self.task.pages.home.call_count, 3)
+        self.assertEqual(result["events"][-1]["kind"], "home")
+        self.task.leave.assert_not_called()
+        self.device.tap.assert_not_called()
+        self.device.checked_back.assert_not_called()
+
+    def test_changed_home_or_release_timeout_does_not_continue_queue(self):
+        self.task.enter = Mock()
+        self.task.leave = Mock()
+        self.task.patrol = lambda mode: self.task.wait(lambda _: None, "传送完成", timeout=1.)
+        self.task.pages.home.side_effect = [True, True, False]
+        with self.assertRaisesRegex(PageWaitTimeout, "传送完成"):
+            self.task.run("daily")
+        self.assertNotIn("skipped", self.task.report)
+        self.task.pages.home.reset_mock()
+        self.task.patrol = Mock(side_effect=TimeoutError("松杆超时"))
+        with self.assertRaisesRegex(TimeoutError, "松杆超时"):
+            self.task.run("daily")
+        self.task.pages.home.assert_not_called()
+        self.assertNotIn("skipped", self.task.report)
+        self.task.leave.assert_not_called()
+        self.device.tap.assert_not_called()
+
+    def test_unreadable_energy_can_use_the_verified_home_button_without_reopening_menu(self):
+        self.task.enter = lambda: setattr(self.task, "site", "garden")
+        self.task.patrol = Mock()
+        self.task.pages.home.side_effect = lambda _: self.device.tap.call_count == 2
+        self.task.pages.exit_home.return_value = (1177, 621)
+        self.task.on_site.side_effect = lambda _: not self.device.tap.called
+        self.task.pages.menu.return_value = True
+        with patch("project_sekai.mysekai.energy", return_value=None):
+            result = self.task.run("talk")
+        self.assertTrue(result["skipped"] and result["home_confirmed"])
+        self.assertFalse(result["completed"])
+        self.assertIn("体力环", result["error"])
+        self.assertNotIn("energy_depleted", result)
+        self.assertEqual([c.args for c in self.device.tap.call_args_list], [(1232, 48), (1177, 621)])
+        self.assertEqual(self.task.pages.exit_home.call_count, 3)
+        self.device.checked_back.assert_not_called()
+
+    def test_empty_start_or_reserve_exits_from_the_same_menu_on_fresh_frames(self):
+        self.task.enter = lambda: setattr(self.task, "site", "garden")
+        self.task.travel = Mock()
+        self.task.find_visitors = Mock()
+        self.task.on_site.side_effect = lambda _: not self.device.tap.called
+        self.task.pages.menu.side_effect = lambda _: self.device.tap.call_count == 1
+        self.task.pages.exit_home.return_value = (1177, 621)
+        self.task.pages.home.side_effect = lambda _: self.device.tap.call_count == 2
+        for mode, level in (("daily", 0), ("gather", 0), ("gather_reserve", 13)):
+            self.device.reset_mock()
+            self.task.pages.reset_mock()
+            with self.subTest(mode=mode), patch("project_sekai.mysekai.energy", side_effect=[None, level/100, level/100]):
+                result = self.task.run(mode)
+                self.assertTrue(result["completed"] and result["home_confirmed"])
+                self.assertEqual(result["energy_depleted"], level == 0)
+                self.assertEqual(result["energy_percent"], level)
+                self.assertEqual(result["field_actions"], 0)
+                self.assertEqual([c.args for c in self.device.tap.call_args_list], [(1232, 48), (1177, 621)])
+                self.assertEqual(self.task.pages.exit_home.call_count, 2)
+                self.assertEqual(self.task.pages.home.call_count, 2)
+                self.task.pages.close_menu.assert_not_called()
+                self.assertIsNone(self.task.exit_energy)
+        self.task.find_visitors.assert_called_once()
+        self.task.travel.assert_called_once_with("garden")
+
+    def test_last_gather_rechecks_empty_menu_and_exits_without_closing_it_first(self):
+        self.task.report.update(mode="gather", energy_percent=2)
+        harvest = Harvest(self.task)
+        harvest._finished("徒手采集工具箱", [0.])
+        self.task.pages.menu.return_value = True
+        self.task.pages.exit_home.return_value = (1177, 621)
+        self.task.pages.home.side_effect = lambda _: self.device.tap.call_count == 2
+        with patch("project_sekai.mysekai.energy", side_effect=[.02, 0., 0.]):
+            harvest.verify_energy()
+            self.assertTrue(harvest.end_search)
+            self.task.leave()
+        self.assertTrue(self.task.report["energy_depleted"] and self.task.report["home_confirmed"])
+        self.assertEqual(self.task.report["field_actions"], 1)
+        self.assertEqual([c.args for c in self.device.tap.call_args_list], [(1232, 48), (1177, 621)])
+        self.assertEqual([e["kind"] for e in self.task.report["events"]],
+                         ["action_finished", "tap", "energy", "energy_checked", "tap", "home"])
+        self.task.pages.close_menu.assert_not_called()
+
+    def test_zero_energy_pickup_and_record_still_close_the_menu_for_walking(self):
+        self.task.close_panel = Mock()
+        self.task.pages.menu.return_value = True
+        for mode in ("pickup", "record", "gather"):
+            self.task.report["mode"] = mode
+            self.task.close_panel.reset_mock()
+            level = 1 if mode == "gather" else 0
+            with self.subTest(mode=mode), patch("project_sekai.mysekai.energy", return_value=level/100):
+                self.assertEqual(self.task.menu_energy(), level)
+                self.task.close_panel.assert_called_once()
+                self.assertIsNone(self.task.exit_energy)
+
+    def test_wait_timing_out_on_an_idle_field_can_leave_but_never_retries_the_objective(self):
+        self.task.enter = lambda: setattr(self.task, "site", "flowers")
+        self.task.patrol = Mock(side_effect=lambda mode: self.task.wait(lambda _: None, "采集点", timeout=1.))
+        self.task.pages.home.side_effect = lambda _: self.device.tap.call_count == 2
+        self.task.pages.exit_home.side_effect = lambda _: (1177, 621) if self.device.tap.called else None
+        result = self.task.run("gather")
+        self.assertTrue(result["skipped"] and result["home_confirmed"])
+        self.assertFalse(result["completed"])
+        self.assertIn("采集点", result["error"])
+        self.task.patrol.assert_called_once()
+        self.assertEqual([c.args for c in self.device.tap.call_args_list], [(1232, 48), (1177, 621)])
+        self.device.checked_back.assert_not_called()
+
+    def test_timeout_does_not_reset_menu_or_home_button_budgets(self):
+        self.task.enter = lambda: setattr(self.task, "site", "garden")
+        self.task.patrol = Mock()
+        self.task.pages.home.return_value = False
+        self.task.pages.exit_home.return_value = None
+        self.task.pages.menu.return_value = False
+        with self.assertRaisesRegex(PageWaitTimeout, "体力环"):
+            self.task.run("talk")
+        self.assertEqual([c.args for c in self.device.tap.call_args_list], [(1232, 48)] * 2)
+        self.device.reset_mock()
+        self.task.menu_energy = Mock(return_value=29)
+        self.task.pages.exit_home.return_value = (1177, 621)
+        with self.assertRaisesRegex(PageWaitTimeout, "游戏主页"):
+            self.task.run("talk")
+        self.assertEqual([c.args for c in self.device.tap.call_args_list], [(1177, 621)] * 2)
+        self.assertNotIn("skipped", self.task.report)
+
+    def test_timeout_requires_a_stable_page_and_neutral_stick_before_opening_menu(self):
+        self.task.enter = lambda: setattr(self.task, "site", "beach")
+        self.task.patrol = lambda mode: self.task.wait(lambda _: None, "定位", timeout=1.)
+        self.task.pages.home.return_value = False
+        self.task.pages.exit_home.return_value = None
+        with patch("project_sekai.mysekai.held_joystick", return_value=(260, 395)):
+            with self.assertRaisesRegex(PageWaitTimeout, "定位"):
+                self.task.run("gather")
+        self.task.on_site.side_effect = [True, True, False]
+        with self.assertRaisesRegex(PageWaitTimeout, "定位"):
+            self.task.run("gather")
+        self.assertNotIn("skipped", self.task.report)
+        self.device.tap.assert_not_called()
+        self.device.checked_back.assert_not_called()
 
     def test_cancellation_does_not_attempt_home_recovery(self):
         self.task.enter = Mock(side_effect=InterruptedError("停止"))
@@ -268,6 +722,75 @@ class TaskTests(unittest.TestCase):
         self.assertNotIn("<script>unsafe", html)
         self.assertNotIn("https://", html)
 
+    def test_patrol_progress_keeps_unvisited_sites_and_counts_each_goal_only_once(self):
+        goals = PATROLS["meadow"]
+        events = [dict(kind="priority_order", areas=["meadow", "ruins"])]
+        self.assertFalse(patrol_progress(events, PATROLS))
+        self.assertEqual(progress_text({}), "")
+        events.append(dict(kind="survey_deferred", site="meadow", planned=len(goals)))
+        self.assertEqual(patrol_progress(events, PATROLS)["meadow"]["reached"], 0)
+        events.extend(dict(kind="waypoint", reason="arrived", site="meadow", goal=list(goal))
+                      for goal in (*goals[:-1], goals[0], (1, 2)))
+        events.append(dict(kind="waypoint", reason="blocked", site="meadow", goal=goals[-1]))
+        events.append(dict(kind="waypoint", reason="arrived", site="ruins", goal=goals[-1]))
+        progress = patrol_progress(events, PATROLS)
+        self.assertEqual(progress["meadow"], dict(planned=17, reached=16, missing=[17]))
+        self.assertEqual(progress["ruins"]["reached"], 0)
+        self.assertEqual(progress_text(progress), "野外观察点到达 16/24　原野 16/17（未到 17 号），遗迹 0/7")
+
+    def test_resumed_visit_keeps_the_original_number_and_updates_the_final_report(self):
+        goals = PATROLS["meadow"]
+
+        def partial(_):
+            self.task.site = "meadow"
+            self.task.event("priority_order", areas=["meadow"])
+            self.task.event("arrived")
+            self.task.event("itinerary", goals=goals, resuming=False)
+            for goal in goals[:-1]:
+                self.task.event("waypoint", reason="arrived", goal=goal)
+            self.task.event("waypoint", reason="blocked", goal=goals[-1])
+            self.task.event("arrived")
+            self.task.event("itinerary", goals=goals[-1:], resuming=True)
+            self.task.event("waypoint", reason="arrived", goal=goals[-1])
+
+        self.task.enter = Mock()
+        self.task.patrol = partial
+        self.task.leave = Mock()
+        self.task.log = Mock()
+        with patch.object(diagnostics, "_disabled", False):
+            result = self.task.run("pickup")
+        self.assertEqual(result["patrol_progress"]["meadow"], dict(planned=17, reached=17, missing=[]))
+        self.task.log.assert_any_call("野外观察点到达 17/17　原野 17/17")
+        html = (self.task.directory / "route.html").read_text(encoding="utf-8")
+        self.assertIn("野外观察点到达 17/17", html)
+        first, second = html.split("<article>")[1:]
+        self.assertIn("17 号观察点 · 未到达", first)
+        self.assertIn("17 号观察点 · 已到达", second)
+        self.assertNotIn("1 号观察点 · 已到达", second)
+
+    def test_recovery_timeline_links_only_actual_attempts_and_escapes_text(self):
+        events = [
+            dict(kind="reward_resumed", t=1),
+            dict(kind="navigation_retry", t=2, action="地图<script>"),
+            dict(kind="itinerary", t=3, resuming=True, goals=[[10, 20]], site="beach"),
+            dict(kind="energy_checked", t=4.25, estimate=0, energy_percent=91),
+            dict(kind="dialogue", t=5, action="确认跳过", attempt=1),
+            dict(kind="scene_recheck", t=6, released=True),
+            dict(kind="landing_recheck", t=7),
+            dict(kind="obstruction", t=8, lanes=[[93, 94], [205, 206]]),
+        ]
+        html = _recoveries(events)
+        self.assertEqual(html.count("data-seek="), 7)
+        self.assertIn("复核位置和朝向", html)
+        self.assertIn("避开 2 段重叠道路", html)
+        self.assertIn("松杆后重新检查", html)
+        self.assertIn("海滩重新定位", html)
+        self.assertIn("菜单约 91%", html)
+        self.assertIn('data-seek="4.25"', html)
+        self.assertNotIn("<script>", html)
+        self.assertNotIn("确认跳过", html)
+        self.assertEqual(_recoveries([]), "")
+
     def test_moved_visitor_does_not_trigger_stale_tap(self):
         self.task.site = "garden"
         patrol = VisitorPatrol(self.task)
@@ -304,6 +827,72 @@ class TaskTests(unittest.TestCase):
         patrol.stalled += 1
         self.assertEqual(patrol.next_leg(), (-80., 190.))
         self.assertEqual(patrol.stalled, 0)
+
+    def test_garden_visitor_behind_fountain_uses_one_detour_and_requires_fresh_sighting(self):
+        self.task.site = "garden"
+        for recalled in (False, True):
+            with self.subTest(recalled=recalled):
+                patrol = VisitorPatrol(self.task)
+                patrol.nav = Mock(pose=Pose(499., 634., 38.))
+                patrol.obstacles.remember((485., 658.), (107., 486.))
+                patrol.obstacles.remember((499., 634.), (650., 462.))
+                point = (562., 317.)
+                nearby = [(point, Target(520, 281, .82))]
+                if recalled:
+                    patrol.remember(point)
+                    nearby = []
+                side = patrol.visitor_leg(nearby)
+                self.assertGreater(side[1], 750.)
+                self.assertLess(np.linalg.norm(np.subtract(side, (499., 634.))), 411.)
+                self.assertFalse(patrol.available(point))
+                events = self.task.report["events"][-2:]
+                self.assertEqual([e["kind"] for e in events], ["visitor", "garden_detour"])
+                self.assertEqual(bool(events[0].get("recalled")), recalled)
+                self.assertIn("先绕行再找人", _recoveries(events))
+                patrol.nav.pose = Pose(*side, 38.)
+                patrol.tries += 1
+                self.assertTrue(patrol.available(point))
+                self.assertIsNone(patrol.visitor_leg([]))
+        self.device.tap.assert_not_called()
+
+    def test_garden_skips_unreachable_guest_and_uses_other_visible_guest(self):
+        self.task.site = "garden"
+        patrol = VisitorPatrol(self.task)
+        patrol.nav = Mock(pose=Pose(0., 0., 0.))
+        blocked, clear = (209., 0.), (-440., 125.)
+        patrol.obstacles.remember((0., 0.), blocked)
+        hints = [(blocked, Target(818, 390, .9)), (clear, Target(166, 450, .82))]
+        self.assertEqual(patrol.visitor_leg(hints), clear)
+        self.assertEqual(patrol.cooldown, [(clear, 2)])
+        self.assertEqual(len(self.task.report["events"]), 1)
+        self.assertEqual(self.task.report["events"][0]["point"], list(clear))
+        patrol.remember(blocked)
+        self.assertIsNone(patrol.visitor_leg([]))
+        self.assertFalse(patrol.other_visitors)
+        self.device.tap.assert_not_called()
+
+    def test_garden_visitor_detour_keeps_walk_budget_and_records_actual_obstacle(self):
+        self.task.site = "garden"
+        self.task.deadline = 300.
+        patrol = VisitorPatrol(self.task)
+        patrol.nav = Mock(pose=Pose(499., 634., 38.))
+        patrol.obstacles.remember((499., 634.), (650., 462.))
+        frame = self.device.screenshot.return_value
+        self.task.previous_frame, self.task.last_frame = frame.copy(), frame
+        point = (562., 317.)
+        with patch.object(self.task, "wait", return_value=(True, frame)), \
+                patch.object(self.task, "read_still", return_value=frame), \
+                patch.object(patrol, "start_talk", return_value=False), \
+                patch.object(patrol, "nearby", return_value=[(point, Target(520, 281, .82))]):
+            patrol.nav.travel.return_value = "blocked"
+            self.assertFalse(patrol.seek(max_steps=1))
+        patrol.nav.travel.assert_called_once()
+        actual, = patrol.nav.travel.call_args.args[0]
+        self.assertNotEqual(actual, point)
+        self.assertEqual(self.task.report["events"][-1]["goal"], actual)
+        self.assertEqual(patrol.tries, 1)
+        self.assertIn("庭院受阻", _recoveries(self.task.report["events"]))
+        self.device.tap.assert_not_called()
 
     def test_second_guest_is_remembered_in_ground_coordinates_only_once(self):
         patrol = VisitorPatrol(self.task)
@@ -354,6 +943,28 @@ class TaskTests(unittest.TestCase):
         self.assertIsNone(patrol.recall())
         self.device.tap.assert_called_once_with(1058, 535)
 
+    def test_side_by_side_guest_is_saved_without_chasing_the_current_guest_or_bypassing_cooldown(self):
+        self.task.site = "garden"
+        frame = self.device.screenshot.return_value
+        patrol = VisitorPatrol(self.task)
+        pose = Pose(1440., 114., 40.)
+        patrol.nav = Mock(pose=pose)
+        patrol.cooldown = [((1449., 108.), 2)]
+        neighbour = pose.project(722, 464)
+        targets = [Target(722, 464, .8), Target(637, 420, .9), Target(705, 348, .82)]
+        with patch("project_sekai.mysekai_visitors.active_visitor", return_value=(637, 291)), \
+                patch("project_sekai.mysekai_visitors.talk_button", return_value=(1058, 535)), \
+                patch("project_sekai.mysekai_visitors.visitors", return_value=targets):
+            self.assertFalse(list(patrol.nearby([frame, frame], (637, 291))))
+            self.assertTrue(patrol.start_talk([frame, frame]))
+        self.assertEqual([p for p, _ in patrol.other_visitors], [neighbour])
+        self.assertFalse(patrol.completed_contacts)
+        patrol.nav.pose = Pose(1193., 80., 40.)
+        self.assertIsNone(patrol.recall())
+        patrol.tries = 3
+        self.assertEqual(patrol.recall(), neighbour)
+        self.device.tap.assert_called_once_with(1058, 535)
+
     def test_turning_visitor_at_same_spot_does_not_trigger_a_second_dialogue(self):
         self.task.site = "garden"
         patrol = VisitorPatrol(self.task)
@@ -381,8 +992,20 @@ class TaskTests(unittest.TestCase):
         item = ("イエローグリーンメモリア", 1)
         self.task.pages.material.side_effect = [None, None, item, item]
         self.assertEqual(visitor.check_memoria(frame), item[0])
-        self.task.pages.material.side_effect = [None, item, None, None, None, None]
+        self.task.pages.material.side_effect = [None, item, None, None, None, None, None]
         self.assertIsNone(visitor.check_memoria(frame))
+
+    def test_memoria_uses_the_last_frame_without_extending_the_wait(self):
+        visitor = VisitorPatrol(self.task)
+        frame = self.task.sample()
+        item = ("ブルーグリーンメモリア", 1)
+        for prior, expected in ((item, item[0]), (None, None), ((item[0], 2), None)):
+            with self.subTest(prior=prior):
+                self.device.screenshot.reset_mock()
+                self.task.pages.material.side_effect = [None] * 5 + [prior, item]
+                self.assertEqual(visitor.check_memoria(frame), expected)
+                self.assertEqual(self.device.screenshot.call_count, 5)
+        self.device.tap.assert_not_called()
 
     def test_materials_must_repeat_and_are_counted_once_per_visible_banner(self):
         self.task.sample()
@@ -422,6 +1045,180 @@ class TaskTests(unittest.TestCase):
         harvest.interact.assert_not_called()
         harvest.pickup.assert_not_called()
 
+    def test_empty_record_visit_only_looks_for_a_previous_drop(self):
+        self.task.menu_energy = Mock(return_value=0)
+        self.task.travel = Mock()
+        with patch("project_sekai.mysekai.RuinsRoute") as station:
+            station.return_value.find.return_value = False
+            self.task.patrol("record")
+            station.return_value.find.assert_called_once_with(pickup_only=True)
+        self.assertFalse(self.task.report["ruins_chest_action"])
+        self.assertEqual(self.task.report["field_actions"], 0)
+        self.device.tap.assert_not_called()
+
+    def test_station_drop_needs_fresh_location_and_receipt_without_opening_the_box(self):
+        self.task.site = "ruins"
+        self.task.report.update(mode="record", energy_percent=0)
+        nav = Mock(pose=Pose(1659., 1157., 0.))
+        nav.tracker.unit = .716
+        box = Target(702, 494, .90)
+        drop = Target(831, 585, .84)
+        harvest = Mock(empty=False)
+        station = RuinsRoute(self.task, harvest)
+        station.approach = Mock(return_value=nav)
+        with patch("project_sekai.mysekai_chest.station_target", return_value=box), \
+                patch("project_sekai.mysekai_chest.hand_button", return_value=(1063, 540)), \
+                patch("project_sekai.mysekai_chest.chest_glows", return_value=[drop]):
+            self.assertFalse(station.find(pickup_only=True))
+            harvest.pickup.assert_called_once_with(None, chest=True)
+            self.assertFalse(self.task.report["record_recovered"])
+            self.assertIsNotNone(self.task.outcome("record"))
+
+            def receive(*args, **kwargs):
+                self.task.report["record_obtained"] = True
+                self.task.event("reward", text="レコードを獲得しました。")
+
+            harvest.pickup.side_effect = receive
+            self.assertFalse(station.find(pickup_only=True))
+            self.assertTrue(self.task.report["record_recovered"])
+            self.assertIsNone(self.task.outcome("record"))
+        harvest.interact.assert_not_called()
+        self.device.tap.assert_not_called()
+
+    def test_ambiguous_or_distant_station_drop_cannot_start_pickup(self):
+        self.task.site = "ruins"
+        nav = Mock(pose=Pose(1659., 1157., 0.))
+        nav.tracker.unit = .716
+        harvest = Mock(empty=False)
+        station = RuinsRoute(self.task, harvest)
+        near, far = Target(831, 585, .84), Target(391, 328, .84)
+        frame = self.device.screenshot.return_value
+        with patch("project_sekai.mysekai_chest.chest_glows", side_effect=[[near], [], [far], [far]]):
+            self.assertFalse(station.recover_drop(nav, frame, frame))
+            self.assertFalse(station.recover_drop(nav, frame, frame))
+        harvest.pickup.assert_not_called()
+        harvest.interact.assert_not_called()
+
+    def test_record_picked_up_while_approaching_the_roof_ends_the_search_without_opening(self):
+        self.task.site = "ruins"
+        self.task.report.update(mode="record", energy_percent=29)
+        nav = Mock(pose=Pose(1502.7, 1086.8, .01))
+        nav.tracker.unit = .861
+        harvest = Mock(empty=False)
+        station = RuinsRoute(self.task, harvest)
+        station.approach = Mock(return_value=nav)
+
+        def walk(*args, **kwargs):
+            self.task.event("reward", text="レコードを獲得しました。")
+            self.task.report["record_obtained"] = True
+            self.task.event("route", reason="arrived", released=True)
+            return "arrived"
+
+        nav.travel.side_effect = walk
+        with patch("project_sekai.mysekai_chest.station_target", return_value=None), \
+                patch.object(station, "recover_drop", return_value=False):
+            self.assertFalse(station.find())
+        self.assertTrue(self.task.report["record_recovered"])
+        self.assertEqual(self.task.report["ruins_receipts"], ["レコードを獲得しました。"])
+        self.assertIsNone(self.task.outcome("record"))
+        self.assertFalse(self.task.report.get("ruins_chest_action"))
+        self.assertEqual(self.device.screenshot.call_count, 2)
+        nav.travel.assert_called_once()
+        harvest.interact.assert_not_called()
+        harvest.pickup.assert_not_called()
+        self.device.tap.assert_not_called()
+
+    def test_station_receipt_scope_does_not_include_old_other_or_unverified_rewards(self):
+        self.task.site = "ruins"
+        station = RuinsRoute(self.task, Mock(empty=False))
+        self.task.report["record_obtained"] = True
+        self.task.event("reward", text="レコードを獲得しました。")
+
+        def approach():
+            self.task.event("reward_resumed", text="レコードを獲得しました。")
+            self.task.site = "flowers"
+            self.task.event("reward", text="レコードを獲得しました。")
+            self.task.site = "ruins"
+            self.task.event("reward", text="「棚の設計図」を獲得しました。")
+
+        station.approach = approach
+        self.assertFalse(station.find())
+        self.assertFalse(self.task.report["record_recovered"])
+        self.assertIsNotNone(self.task.outcome("record"))
+        self.task.report["record_obtained"] = False
+        station.approach = lambda: self.task.event("reward", text="レコードを獲得しました。")
+        self.assertFalse(station.find())
+        self.assertIsNotNone(self.task.outcome("record"))
+        self.task.report["record_obtained"] = True
+        self.assertFalse(station.find())
+        self.assertTrue(self.task.report["record_recovered"])
+        self.assertIsNone(self.task.outcome("record"))
+        self.device.tap.assert_not_called()
+
+    def test_flicker_at_station_waits_for_fresh_frames_within_original_budget(self):
+        self.task.site = "ruins"
+        nav = Mock(pose=Pose(1546., 1178., .01))
+        nav.tracker.unit = .776
+        harvest = Mock(empty=False)
+        station = RuinsRoute(self.task, harvest)
+        station.approach = Mock(return_value=nav)
+        with patch("project_sekai.mysekai_chest.station_target", return_value=None), \
+                patch.object(station, "recover_drop", return_value=False) as check:
+            self.assertFalse(station.find(pickup_only=True))
+            self.assertEqual(check.call_count, 4)
+            self.assertGreaterEqual(self.device.screenshot.call_count, 8)
+        nav.travel.assert_not_called()
+        harvest.pickup.assert_not_called()
+        harvest.interact.assert_not_called()
+        self.device.tap.assert_not_called()
+
+    def test_station_compares_steady_views_only_until_position_or_zoom_changes(self):
+        self.task.site = "ruins"
+        for drift, scale, reuse in ((0., .776, True), (13., .776, False), (0., .817, False)):
+            frames = [np.full((720, 1280, 3), 80+i, np.uint8) for i in range(4)]
+            self.device.screenshot.side_effect = frames
+            nav = Mock(pose=Pose(1546., 1178., .01))
+            nav.tracker.unit = .776
+
+            def update(frame, *args, nav=nav, drift=drift, scale=scale, frames=frames, **kwargs):
+                if frame is frames[3]:
+                    nav.pose = Pose(1546.+drift, 1178., .01)
+                    nav.tracker.unit = scale
+                return nav.pose
+
+            nav.tracker.update.side_effect = update
+            station = RuinsRoute(self.task, Mock(empty=False))
+            station.approach = Mock(return_value=nav)
+            with patch("project_sekai.mysekai_chest.station_target", return_value=None) as target, \
+                    patch.object(station, "recover_drop", side_effect=[False, True]) as check:
+                self.assertFalse(station.find(pickup_only=True))
+                self.assertIs(check.call_args.args[1], frames[1 if reuse else 2])
+                self.assertIs(check.call_args.args[2], frames[3])
+                self.assertIs(target.call_args.args[0], frames[2])
+        self.device.tap.assert_not_called()
+
+    def test_drop_behind_dash_only_authorizes_a_short_step_and_new_verification(self):
+        frame = self.device.screenshot.return_value
+        for visible in (True, False):
+            self.task.site = "ruins"
+            nav = Mock(pose=Pose(1552., 1186., .01))
+            nav.tracker.unit = .767
+            nav.travel.return_value = "arrived"
+            harvest = Mock(empty=False)
+            station = RuinsRoute(self.task, harvest)
+            hint = Target(911, 618, .84), (1717., 1399.)
+            nearby = (Target(779, 493, .84), (1715., 1399.)) if visible else None
+            with patch.object(station, "_station_item", side_effect=[None, hint, nearby, None]), \
+                    patch("project_sekai.mysekai_chest.dash_state", return_value=False):
+                self.assertTrue(station.recover_drop(nav, frame, frame))
+            nav.travel.assert_called_once()
+            x, y = nav.travel.call_args.args[0][0]
+            self.assertLess(np.hypot(x-1552., y-1186.), 175.)
+            self.assertGreater(np.hypot(x-1715., y-1270.), 90.)
+            self.assertEqual(harvest.pickup.call_count, int(visible))
+            harvest.interact.assert_not_called()
+            self.device.tap.assert_not_called()
+
     def test_chest_guided_last_step_under_roof(self):
         self.task.site = "ruins"
         self.task.path.x, self.task.path.y = 1450., 655.
@@ -455,6 +1252,18 @@ class TaskTests(unittest.TestCase):
 
 
 class InterfaceTests(unittest.TestCase):
+    def test_queue_continues_only_after_home_proof_or_completion(self):
+        context = Mock()
+        context.tasker.stopping = False
+        args = SimpleNamespace(custom_action_param='{"mode":"record"}')
+        with patch.object(agent, "load_policy"), patch.object(agent, "create_workflow") as create:
+            for returned, skipped, expected in ((True, True, True), (True, False, False), (False, True, False)):
+                create.return_value.run.return_value = dict(completed=False, home_confirmed=returned, skipped=skipped)
+                self.assertIs(agent.ProjectSekaiMySekai().run(context, args), expected)
+            create.return_value.run.return_value = dict(completed=False, home_confirmed=True, skipped=True)
+            context.tasker.stopping = True
+            self.assertFalse(agent.ProjectSekaiMySekai().run(context, args))
+
     def test_entry_is_opt_in_and_mode_passes_without_unrelated_settings(self):
         interface = json.loads((ROOT / "interface.json").read_text(encoding="utf-8"))
         entry = next(item for item in interface["task"] if item["name"] == "MySekai")

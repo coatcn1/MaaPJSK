@@ -9,6 +9,8 @@ import numpy as np
 from maa.define import MaaBool, MaaControllerHandle, MaaCtrlId, MaaStringBufferHandle
 from maa.library import Library
 
+from .device import DeviceReadError
+
 
 def _bind_shell_api() -> None:
     # MaaFramework Python Binding 5.10.2 未声明这两个函数的参数类型，64 位句柄会被截断。
@@ -30,7 +32,7 @@ class MaaDevice:
     def screenshot(self) -> np.ndarray:
         job = self.controller.post_screencap().wait()
         if self.screenshot_success_guard and not job.succeeded:
-            raise RuntimeError("MFA 截图作业失败，拒绝读取上一张缓存画面")
+            raise DeviceReadError("MFA 截图作业失败，拒绝读取上一张缓存画面")
         frame = job.get()
         if frame is None or frame.shape[:2] != (720, 1280):
             shape = getattr(frame, "shape", None)
@@ -83,7 +85,7 @@ class MaaDevice:
         job = self.controller.post_shell(command, 5000).wait()
         # 检查前台和重启游戏均须确认本次作业成功，不读取失败作业残留的旧输出。
         if not job.succeeded:
-            raise RuntimeError('MFA 控制器 shell 作业失败，停止后续操作')
+            raise DeviceReadError('MFA 控制器 shell 作业失败，未使用缓存结果')
         return str(job.get())
 
     def preflight(self) -> None:

@@ -158,6 +158,32 @@ def _spot_peaks(gray, radius, small):
                 yield x, y, float(score[yy, xx])
 
 
+def _open_blueprint_box(frame, x, y, radius):
+    # 夕照会压低整个箱子的蓝色亮度。开箱后，蓝紫色的矩形内腔上方仍有一片翻起的箱盖，
+    # 二者之间隔着高亮横边。只看中心颜色会把夜间的普通光环或还未打开的箱子一起滤掉。
+    extent = round(1.55 * radius)
+    if y < extent or x < radius or y+radius > frame.shape[0] or x+radius > frame.shape[1]:
+        return False
+    tile = frame[y-extent:y+radius, x-radius:x+radius].astype(np.int16)
+    blue, green, red = cv2.split(tile)
+    purple = ((blue > 153) & (blue-green >= 49) & (blue-red >= 27)).astype(np.uint8)
+    width = round(.45 * radius)
+    strip = slice(radius-width, radius+width)
+    if np.mean(purple[:extent-round(1.1*radius), strip]) < .55:
+        return False
+    middle = np.median(green[extent-14:extent+14, radius-14:radius+14])
+    edge = green[extent-round(.75*radius):extent-round(.26*radius), strip]
+    if np.mean(np.max(edge, axis=0)-middle > 52) < .85:
+        return False
+    for contour in cv2.findContours(purple[extent-radius:], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
+        if cv2.pointPolygonTest(contour, (radius, radius), False) < 0:
+            continue
+        low, high = sorted(cv2.minAreaRect(contour)[1])
+        return (.8*radius <= low <= 1.7*radius and 1.22*low < high <= 2.25*low
+                and cv2.contourArea(contour) > .76*low*high)
+    return False
+
+
 def overhead_spots(frame):
     # 俯拍时光柱缩成一个亮环，环内的物品可明可暗。沿圆周比较内缘、外缘与地面，
     # 使浅色沙滩和深色草地使用同一判据。排除人物和右下角的圆形控件。
@@ -192,12 +218,13 @@ def overhead_spots(frame):
             blue, green, _ = cv2.split(center)
             if np.mean((blue > 221) & (cv2.subtract(blue, green) > 98)) > .75:
                 continue
-            peaks.append(Target(2*x, 2*y, strength))
+            peaks.append((Target(2*x, 2*y, strength), 2*radius))
     found = []
-    for t in sorted(peaks, key=lambda t:-t.score):
-        if all((t.x-p.x)**2+(t.y-p.y)**2 > 71**2 for p in found):
-            found.append(t)
-    return found
+    for t, radius in sorted(peaks, key=lambda item: -item[0].score):
+        if all((t.x-p.x)**2+(t.y-p.y)**2 > 71**2 for p, _ in found):
+            found.append((t, radius))
+    # 同一物体在不同半径上会形成多个峰，只用拟合最好的一个核对形状。
+    return [t for t, radius in found if not _open_blueprint_box(frame, t.x, t.y, radius)]
 
 
 def outside_controls(x, y):
@@ -328,6 +355,14 @@ def luminous_plants(frame):
         strong = cv2.boxFilter((contrast > 12.).astype(np.float32), -1, (7, 7), normalize=False)
         ys, xs = np.nonzero(heads & (strong > 23))
         if len(xs) < 5 or len(xs) > 17 or min(np.ptp(xs), np.ptp(ys)) < 17*scale:
+            continue
+        # 苔石和铺路石的同一片平顶也会产生多个局部极大值。花瓣各自隆起，
+        # 从亮心往外看，多数方向都应变暗，不能只靠整块石头的边缘提供对比。
+        angles = np.arange(16)*math.pi/8.
+        dy = np.rint(np.sin(angles)*5*scale).astype(np.int32)
+        dx = np.rint(np.cos(angles)*5*scale).astype(np.int32)
+        lower = blue[ys[:, None], xs[:, None]]-blue[ys[:, None]+dy, xs[:, None]+dx] > 10.
+        if np.count_nonzero(lower.sum(axis=1) >= 10) < 4:
             continue
         targets.append(Target(x*2, y*2+12, .92))
     return targets

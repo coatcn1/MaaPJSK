@@ -7,10 +7,54 @@ import cv2
 import numpy as np
 
 from project_sekai.mysekai_atlas import NORMAL, OVERHEAD, Features, Fix, Pose, TerrainAtlas, TerrainCamera, register, rotation
+from project_sekai.mysekai_motion import GroundSift, MapMemoryError
 from project_sekai.mysekai_navigation import FieldNavigator, TerrainTracker, dash_lever, long_stretch
+from project_sekai.mysekai_pages import PageWaitTimeout
 
 
 class MapTests(unittest.TestCase):
+    def test_sift_allocation_failure_defers_tiling_until_after_release(self):
+        gray = np.random.default_rng(123).integers(0, 256, (416, 510), np.uint8)
+        mask = np.full_like(gray, 255)
+        mask[:, :125] = 0
+        detector = GroundSift(1900, contrastThreshold=.013)
+        original = detector.detector
+        sizes = []
+
+        def limited(image, region):
+            sizes.append(image.size)
+            if image.size > 90000:
+                error = cv2.error("allocation refused")
+                error.code = cv2.Error.StsNoMem
+                raise error
+            return original.detectAndCompute(image, region)
+
+        detector.detector = Mock()
+        detector.detector.detectAndCompute.side_effect = limited
+        with self.assertRaises(MapMemoryError):
+            detector.extract(gray, mask, moving=True)
+        self.assertEqual(sizes, [gray.size])
+        points, vectors = detector.extract(gray, mask)
+        self.assertEqual(vectors.shape, (len(points), 128))
+        self.assertGreater(len(points), 80)
+        self.assertTrue(np.all(points[:, 0] >= 124.5))
+        self.assertTrue(np.any(points[:, 0] > 300))
+        self.assertTrue(np.any(points[:, 1] > 300))
+        self.assertLess(max(sizes[1:]), gray.size/3)
+        detector.detector.detectAndCompute.side_effect = MemoryError()
+        with self.assertRaisesRegex(MapMemoryError, "分块"):
+            detector.extract(gray, mask)
+
+    def test_sift_other_opencv_errors_never_switch_modes(self):
+        feature = GroundSift(20)
+        error = cv2.error("invalid image")
+        error.code = cv2.Error.StsBadArg
+        feature.detector = Mock()
+        feature.detector.detectAndCompute.side_effect = error
+        with self.assertRaises(cv2.error):
+            feature.extract(None, None)
+        self.assertFalse(feature.tiled)
+
     @staticmethod
     def sample(seed=7):
         rng = np.random.default_rng(seed)
@@ -18,6 +62,51 @@ class MapTests(unittest.TestCase):
         vectors = rng.random((200, 128), dtype=np.float32)
         vectors /= np.linalg.norm(vectors, axis=1, keepdims=True)
         return Features(positions, vectors)
+
+    def test_overhead_landing_can_match_another_view_of_the_same_spot(self):
+        atlas = TerrainAtlas("beach")
+        for i in range(5):
+            atlas.add(Pose(float(i), 0., 0.), self.sample(10+i))
+        view = self.sample()
+        atlas.add(Pose(9., 2., 108.), view)
+        self.assertIsNone(atlas.locate(view, landing=True))
+        tracker = TerrainTracker(atlas)
+        tracker.camera.extract = Mock(return_value=view)
+        pose = tracker.anchor(object())
+        self.assertAlmostEqual(pose.yaw, 108., delta=.1)
+        self.assertAlmostEqual(pose.x, 9., delta=.2)
+        tracker.camera = TerrainCamera(NORMAL)
+        tracker.camera.extract = Mock(return_value=view)
+        self.assertIsNone(tracker.anchor(object()))
+
+    @patch("project_sekai.mysekai_atlas.register", return_value=None)
+    def test_landing_limits_extra_angles_and_rejects_distant_references(self, align):
+        view = self.sample()
+        atlas = TerrainAtlas("beach")
+        for i, (x, yaw) in enumerate(((0, 179), (6, -179), (9, 30), (11, 36), (20, 79), (25, 142),
+                                      (105, 0))):
+            atlas.add(Pose(x, 0., yaw), self.sample(i))
+        atlas.locate(view, landing=True, limit=1, extra_headings=True)
+        self.assertEqual([id(c.args[0]) for c in align.call_args_list], [id(atlas.features[i]) for i in (0, 2, 4)])
+        align.reset_mock()
+        atlas.locate(view, prior=Pose(0., 0., 0.), limit=1, extra_headings=True)
+        self.assertEqual(align.call_count, 1)
+        align.reset_mock()
+        atlas.locate(view, landing=True, limit=6, extra_headings=True)
+        self.assertEqual(align.call_count, 6)
+
+    @patch("project_sekai.mysekai_atlas.register")
+    def test_extra_view_cannot_override_a_conflicting_landing(self, align):
+        atlas = TerrainAtlas("beach")
+        view = self.sample()
+        atlas.add(Pose(0., 0., 0.), view)
+        atlas.add(Pose(5., 0., 90.), view)
+        align.side_effect = [Fix(Pose(0., 0., 0.), n, 600., 1., 1.) for n in (60, 80)]
+        self.assertIsNone(atlas.locate(view, landing=True, limit=1, extra_headings=True))
+        align.reset_mock()
+        align.side_effect = [Fix(Pose(0., 0., 0.), 80, 600., 1., 1.)]
+        self.assertEqual(atlas.locate(view, landing=True, limit=1, extra_headings=True).reference, 0)
+        align.assert_called_once()
 
     def test_rotated_camera_and_projected_ground_round_trip(self):
         for projection in (NORMAL, OVERHEAD):
@@ -132,12 +221,14 @@ class MapTests(unittest.TestCase):
 class DrivingTests(unittest.TestCase):
     def setUp(self):
         self.time = 0.
-        self.task = t = Mock(site="meadow", started=0., deadline=90.)
+        self.task = t = Mock(site="meadow", started=0., deadline=90., report={"events": []})
         t.clock.side_effect = lambda: self.time
         t.pause.side_effect = self.tick
         self.frame = np.zeros((720,1280,3), np.uint8)
         t.wait.return_value = True, self.frame
         t.sample.return_value = self.frame
+        t.pages.reward_banner.return_value = None
+        t.pages.return_panel.return_value = None
         self.nav = FieldNavigator(t, TerrainAtlas("meadow"))
         self.nav.tracker.pose = Pose(0., 0., 0.)
         self.nav.tracker.update = Mock(return_value=self.nav.pose)
@@ -147,6 +238,49 @@ class DrivingTests(unittest.TestCase):
 
     def tick(self, duration):
         self.time += duration
+
+    def test_failed_overhead_landing_gets_one_fresh_pair_without_input(self):
+        fresh = self.frame.copy()
+        self.task.wait.side_effect = [(True, self.frame), (True, fresh)]
+        anchor = self.nav.tracker.anchor = Mock(side_effect=[None, Pose(1., 2., 13.)])
+        self.assertEqual(self.nav.locate(), Pose(1., 2., 13.))
+        self.assertIs(anchor.call_args.args[0], fresh)
+        self.assertEqual(self.task.wait.call_args.kwargs, {"timeout": 5.75})
+        self.assertEqual([c.args[0] for c in self.task.event.call_args_list], ["landing_recheck", "position"])
+        self.assertFalse(self.task.device.mock_calls)
+
+    def test_failed_landing_recheck_does_not_loop_or_hide_stop(self):
+        self.nav.tracker.anchor = Mock(return_value=None)
+        for failure in [(True, self.frame.copy()), PageWaitTimeout(), InterruptedError(), TimeoutError()]:
+            with self.subTest(failure=type(failure).__name__):
+                self.task.wait.reset_mock()
+                self.task.wait.side_effect = [(True, self.frame), failure]
+                if type(failure) in (InterruptedError, TimeoutError):
+                    with self.assertRaises(type(failure)):
+                        self.nav.locate()
+                else:
+                    self.assertIsNone(self.nav.locate())
+                self.assertEqual(self.task.wait.call_count, 2)
+                self.assertFalse(self.task.device.mock_calls)
+
+    def test_no_landing_recheck_after_camera_change_or_budget_exhaustion(self):
+        self.nav.tracker.anchor = Mock(return_value=None)
+        for landing, projection, deadline in ((False, OVERHEAD, 90.), (True, NORMAL, 90.), (True, OVERHEAD, .7)):
+            self.task.deadline = deadline
+            self.nav.tracker.camera = TerrainCamera(projection)
+            self.task.wait.reset_mock()
+            self.assertIsNone(self.nav.locate(landing=landing))
+            self.task.wait.assert_called_once()
+            self.task.pause.assert_not_called()
+
+    def test_obstruction_remembers_actual_world_heading_only_until_the_next_move(self):
+        self.nav.tracker.pose = Pose(0., 0., 90.)
+        self.nav.tracker.update.return_value = self.nav.pose
+        self.nav.tracker.follow = Mock(return_value=self.nav.pose)
+        self.assertEqual(self.nav.travel([(0., -600.)]), "blocked")
+        np.testing.assert_allclose(self.nav.blocked_heading, (0., -1.), atol=.001)
+        self.assertEqual(self.nav.travel([(0., 0.)]), "arrived")
+        self.assertIsNone(self.nav.blocked_heading)
 
     def test_only_long_direct_routes_start_running(self):
         self.assertTrue(long_stretch((0, 0), [(540, 43), (1320, 0)], running=False))
@@ -235,6 +369,34 @@ class DrivingTests(unittest.TestCase):
         self.task.device.joystick_up.assert_called_once()
         self.assertTrue(self.nav.tracker.update.call_args.kwargs["settle"])
 
+    def test_memory_error_releases_before_recheck_and_preserves_location_gate(self):
+        for source, result in (("tracking", "lost"), ("map", "recovered")):
+            self.task.reset_mock()
+            tracker = self.nav.tracker
+            tracker.source = source
+
+            def check_position(frame, limit, *, settle=False, direction=None, tracker=tracker):
+                if not settle:
+                    raise MapMemoryError("整帧失败")
+                if direction is not None:
+                    self.task.device.joystick_up.assert_called_once()
+                return tracker.pose
+
+            tracker.update = Mock(side_effect=check_position)
+            self.assertEqual(self.nav.travel([(170., 0.)], radius=33., picking_up=True), result)
+            self.task.device.joystick_move.assert_called_once()
+            self.task.device.joystick_up.assert_called_once()
+            self.task.event.assert_any_call("tracking_memory", released=True)
+            self.assertEqual(tracker.update.call_count, 3)
+
+    def test_release_error_blocks_memory_recovery(self):
+        self.nav.tracker.update.side_effect = [self.nav.pose, MapMemoryError("整帧失败")]
+        self.task.device.joystick_up.side_effect = RuntimeError("未能松杆")
+        with self.assertRaisesRegex(RuntimeError, "未能松杆"):
+            self.nav.travel([(170., 0.)], radius=33., picking_up=True)
+        self.assertEqual(self.nav.tracker.update.call_count, 2)
+        self.task.event.assert_not_called()
+
     def test_only_open_field_patrol_uses_flow_and_rechecks_after_release(self):
         tracker = self.nav.tracker
         tracker.follow = Mock(return_value=tracker.pose)
@@ -304,10 +466,9 @@ class DrivingTests(unittest.TestCase):
         self.task.device.joystick_down.assert_not_called()
 
     def test_stopping_capture_and_down_failures_always_release(self):
-        for failure in ("down", "screenshot", "interrupt", "scene"):
+        for failure in ("down", "screenshot", "interrupt"):
             with self.subTest(failure=failure):
                 self.task.device.joystick_down.side_effect = RuntimeError() if failure == "down" else None
-                self.hud.return_value = failure != "scene"
                 self.task.sample.side_effect = {"screenshot":RuntimeError(), "interrupt":InterruptedError()}.get(failure)
                 self.task.device.joystick_up.reset_mock()
                 with self.assertRaises((RuntimeError, InterruptedError)):
@@ -323,23 +484,39 @@ class DrivingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             FieldNavigator(self.task, TerrainAtlas("beach"))
 
-    def test_pickup_banner_releases_before_verification_and_rejects_unknown_pages(self):
+    def test_scene_recovery_requires_a_new_position_and_never_reuses_an_old_receipt(self):
         self.hud.return_value = False
+        self.task.report["events"].append(dict(kind="reward"))
+        for source, expected in (("tracking", "lost"), ("edge", "recovered"), ("map", "recovered")):
+            with self.subTest(source=source):
+                self.nav.tracker.source = source
+                self.nav.observe = Mock()
+                self.task.device.joystick_up.reset_mock()
+                self.assertEqual(self.nav.travel([(150., 0.)], picking_up=True), expected)
+                self.assertEqual(self.nav.observe.call_count, 1 if expected == "lost" else 2)
+                self.task.device.joystick_up.assert_called_once()
+                self.assertTrue(self.task.wait.call_args.kwargs["receipts"])
+                self.assertTrue(self.task.wait.call_args.kwargs["verify_stick"])
+                self.assertTrue(self.nav.tracker.update.call_args.kwargs["settle"])
+        self.task.pages.reward_banner.assert_not_called()
+        self.task.device.tap.assert_not_called()
+        self.task.device.checked_back.assert_not_called()
 
-        def banner(frame):
-            self.task.device.joystick_up.assert_called_once()
-            return "「青い花」を獲得しました。"
+    def test_late_obscured_frame_rechecks_stick_but_cannot_resume_on_old_position(self):
+        def late():
+            self.tick(1.05)
+            return None
 
-        self.task.pages.reward_banner.side_effect = banner
-        self.assertEqual(self.nav.travel([(150., 0.)], picking_up=True), "receipt")
-        self.assertTrue(self.task.wait.call_args.kwargs["receipts"])
-        self.task.pages.reward_banner.side_effect = None
-        self.task.pages.reward_banner.return_value = None
-        self.task.device.joystick_up.reset_mock()
-        with self.assertRaisesRegex(RuntimeError, "场景改变"):
-            self.nav.travel([(150., 0.)], picking_up=True)
+        self.task.sample.side_effect = late
+        self.nav.tracker.source = "map"
+        self.assertEqual(self.nav.travel([(150., 0.)]), "lost")
+        self.assertEqual(self.nav.tracker.update.call_count, 1)
+        self.assertTrue(self.task.wait.call_args.kwargs["verify_stick"])
+        self.assertTrue(self.task.wait.call_args.kwargs["dismiss_panels"])
+        self.assertEqual(self.task.event.call_args_list[-2].args[0], "tracking_gap")
         self.task.device.joystick_up.assert_called_once()
         self.task.device.tap.assert_not_called()
+        self.task.device.checked_back.assert_not_called()
 
     def test_failed_release_stops_before_further_inputs(self):
         self.task.device.joystick_up.side_effect = RuntimeError("释放失败")

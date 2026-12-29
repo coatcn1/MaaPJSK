@@ -8,7 +8,7 @@ from .mysekai_vision import Target, beams, energy
 
 
 def stable_targets(first, second, detector=beams):
-    previous = detector(first)
+    previous = tuple(detector(first))
     return [t for t in detector(second)
             if any(math.hypot(t.x - p.x, t.y - p.y) < 26 for p in previous)]
 
@@ -27,6 +27,7 @@ class Harvest:
         self.actions = 0
         self.no_hand_at = []
         self.no_usable_energy = False
+        self.pending_energy = None
 
     @property
     def end_search(self):
@@ -52,6 +53,37 @@ class Harvest:
             task.event("low_energy_stop", energy_percent=remaining)
             task.log(f"菜单体力约 {remaining}%，两个采集点都没有徒手按钮，结束采集")
 
+    def _finished(self, action, levels):
+        task = self.run
+        self.actions += 1
+        self.no_hand_at.clear()
+        remaining = round(100 * min(levels))
+        self.empty = remaining == 0
+        previous = task.report.get("energy_percent")
+        reserve = task.report.get("mode") == "gather_reserve"
+        # 体力环淡出时闪电仍可能清晰，彩色圆环却已消失。先等掉落和横幅处理完，
+        # 再用菜单复核会结束巡路的低读数或突降，避免打断正在出现的拾取提示。
+        check = self.empty or (reserve and remaining <= 13) or (previous is not None and previous-remaining >= 20)
+        self.pending_energy = remaining if check else None
+        task.report["energy_percent"] = remaining
+        # 拾取时还可能被横幅挡住，先把已经确认完成的动作随事件一同保存。
+        task.report["field_actions"] = self.actions
+        task.event("action_finished", action=action, energy_percent=remaining, energy_check_pending=check)
+        task.log(f"{SITES[task.site].label}已完成{action}，体力环估计剩余 {remaining}%"
+                 + ("，拾取后复核菜单" if check else ""))
+
+    def verify_energy(self):
+        if self.pending_energy is None:
+            return
+        task = self.run
+        task.wait(task.on_site, "复核体力前的可移动场景", timeout=8, receipts=True, dismiss_panels=True)
+        remaining = task.menu_energy()
+        self.empty = remaining == 0
+        task.event("energy_checked", estimate=self.pending_energy, energy_percent=remaining)
+        if remaining != self.pending_energy:
+            task.log(f"家园体力已按菜单从估计的 {self.pending_energy}% 更正为 {remaining}%")
+        self.pending_energy = None
+
     def interact(self, button, action):
         task = self.run
         if task.report.get("mode") == "pickup":
@@ -68,7 +100,7 @@ class Harvest:
         levels = []
         clear = 0
         while task.clock() < end:
-            frame = task.sample()
+            frame = task.read_still()
             if frame is not None and task.on_site(frame):
                 level = energy(frame)
                 if level is not None:
@@ -76,13 +108,7 @@ class Harvest:
                 clear = clear + 1 if level is None and not button(frame) else 0
                 if clear >= 2 and levels:
                     task.foreground()
-                    self.actions += 1
-                    self.no_hand_at.clear()
-                    remaining = round(100 * min(levels))
-                    self.empty = remaining == 0
-                    task.report["energy_percent"] = remaining
-                    task.event("action_finished", action=action, energy_percent=remaining)
-                    task.log(f"{SITES[task.site].label}已完成{action}，体力环估计剩余 {remaining}%")
+                    self._finished(action, levels)
                     return frame
             else:
                 clear = 0
@@ -97,7 +123,7 @@ class Harvest:
         end = task.clock()+7.
         levels = []
         while task.clock() < end:
-            frame = task.sample()
+            frame = task.read_still()
             if frame is None or not task.on_site(frame):
                 break
             value = energy(frame)
@@ -105,12 +131,7 @@ class Harvest:
                 levels.append(value)
             elif levels:
                 task.wait(task.on_site, "音色采集结束", timeout=5)
-                self.actions += 1
-                self.no_hand_at.clear()
-                remaining = round(min(levels)*100)
-                self.empty = remaining == 0
-                task.report["energy_percent"] = remaining
-                task.event("action_finished", action="等候音色波纹", energy_percent=remaining)
+                self._finished("等候音色波纹", levels)
                 return True
             task.pause(.25)
         task.event("tone_unconfirmed")
@@ -130,6 +151,14 @@ class Harvest:
         for attempt in range(4 if chest else 2):
             detector = lambda f: drops(f, broad=chest)
             visible = stable_targets(task.previous_frame, task.last_frame, detector)
+            if chest and not visible:
+                # 只在松杆站定后为闪烁的光环再留一个观测窗口。奖励已弹出就不再靠近原位置。
+                first = task.last_frame
+                task.pause(.29)
+                _, fresh = task.wait(task.on_site, "复核箱旁掉落", timeout=4, receipts=True)
+                if any(e["kind"] == "reward" for e in task.report["events"][before:]):
+                    return
+                visible = stable_targets(first, fresh, detector)
             if visible:
                 point = visible[0]
             elif attempt == 0 and target and target.distance < (225 if chest else 190):

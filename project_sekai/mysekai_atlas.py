@@ -7,7 +7,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .mysekai_motion import PERSPECTIVE
+from .mysekai_motion import GroundSift, PERSPECTIVE
 
 
 # 地面坐标以传送点为原点，单位为角色脚边地面投影的一像素。朝向是当前画面相对底图的转角。
@@ -127,18 +127,18 @@ class TerrainCamera:
             self.mask = ((y > 49) & (y < 697) & (x > 23) & (x < 1188)
                          & ~((x < 285) & (y < 98)) & ~((x > 547) & (x < 733) & (y > 256) & (y < 441))
                          & ~((x > 860) & (y > 444)) & ~((x < 442) & (y > 337))).astype(np.uint8)*255
-        self.sift = cv2.SIFT_create(nfeatures=1900, contrastThreshold=.013, edgeThreshold=12)
+        self.sift = GroundSift(1900, contrastThreshold=.013, edgeThreshold=12)
         self.contrast = cv2.createCLAHE(clipLimit=5., tileGridSize=(18, 14))
 
     def top(self, frame):
         return cv2.remap(frame, *self.maps, cv2.INTER_LINEAR)
 
-    def extract(self, frame):
+    def extract(self, frame, *, moving=False):
         gray = self.top(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY))
-        keypoints, vectors = self.sift.detectAndCompute(self.contrast.apply(gray), self.mask)
+        points, vectors = self.sift.extract(self.contrast.apply(gray), self.mask, moving=moving)
         if vectors is None:
             return Features(np.empty((0, 2), np.float32), np.empty((0, 128), np.float32))
-        points = (np.asarray([p.pt for p in keypoints], np.float32) - CENTER)/PIXEL_SCALE
+        points = (points - CENTER)/PIXEL_SCALE
         # RootSIFT 抑制单个高亮轮廓对描述子的支配。量化仅用于本地地图存储。
         vectors = np.sqrt(vectors / (np.sum(vectors, axis=1, keepdims=True) + 1e-6))
         return Features(points, vectors)
@@ -337,10 +337,10 @@ def _edge_features(frame):
     for x, y, u, v in ((0, 0, 187, 101), (1190, 0, 1280, 400), (525, 250, 743, 435),
                        (92, 365, 378, 654), (887, 555, 1018, 694)):
         mask[int(y*scale):int(v*scale), int(x*scale):int(u*scale)] = 0
-    keypoints, vectors = cv2.SIFT_create(nfeatures=3600, contrastThreshold=.011).detectAndCompute(gray, mask)
+    points, vectors = GroundSift(3600, contrastThreshold=.011).extract(gray, mask)
     if vectors is None:
         return Features(np.empty((0, 2), np.float32), np.empty((0, 128), np.float32))
-    x, y = np.asarray([p.pt for p in keypoints], np.float32).T/scale
+    x, y = points.T/scale
     ratio = 1.+OVERHEAD.k*(y-OVERHEAD.foot)
     points = np.column_stack((OVERHEAD.sx*(x-FOOT_X)/ratio, OVERHEAD.sy*(y-OVERHEAD.foot)/ratio))
     return Features(points, np.sqrt(vectors / (vectors.sum(axis=1, keepdims=True)+1.e-6)))
@@ -382,16 +382,24 @@ class TerrainAtlas:
         self.features.append(features)
         return index
 
-    def locate(self, view, *, prior=None, landing=False, limit=5, station_zoom=False):
+    def locate(self, view, *, prior=None, landing=False, limit=5, station_zoom=False, extra_headings=False):
         if not self.poses or len(view) < 16:
             return None
         hint = Pose(0., 0., 0.) if landing else prior
         indices = range(len(self.poses))
         if hint is not None:
-            indices = sorted(indices, key=lambda i: hint.distance(self.poses[i]))
-            indices = [i for i in indices if hint.distance(self.poses[i]) <= (485 if landing else 755)][:limit]
+            nearest = sorted(indices, key=lambda i: hint.distance(self.poses[i]))
+            indices = [i for i in nearest[:limit] if hint.distance(self.poses[i]) <= (485 if landing else 755)]
+            if landing and extra_headings and indices:
+                # 海滩距原点最近的几张底图朝向相同。保留原来的近邻和强匹配快路径，
+                # 只在落点范围内补至多两个不同视角，不能拿远处的相似沙地做落点。
+                for i in nearest[limit:]:
+                    if len(indices) >= limit+2 or hint.distance(self.poses[i]) > 100.:
+                        break
+                    if all(abs(wrap(self.poses[i].yaw-self.poses[j].yaw)) > 10. for j in indices):
+                        indices.append(i)
         candidates = []
-        for i in indices:
+        for order, i in enumerate(indices):
             key = self.poses[i]
             predicted = None if prior is None or landing else wrap(prior.yaw-key.yaw)
             # 遗迹站台的屋檐会迫使普通视角拉近。只有这一小片区域允许这种单向缩放，
@@ -412,7 +420,8 @@ class TerrainAtlas:
             if predicted is not None:
                 pose = Pose(pose.x, pose.y, prior.yaw)
             candidate = Fix(pose, fix.support, fix.span, fix.error, fix.scale, i)
-            if hint is not None and fix.support >= 70 and fix.span > 580 and fix.error < 4.5:
+            # 补查的参考图仍须与此前找到的位置共同通过歧义检查。
+            if hint is not None and order < limit and fix.support >= 70 and fix.span > 580 and fix.error < 4.5:
                 return candidate
             candidates.append(candidate)
         if not candidates:

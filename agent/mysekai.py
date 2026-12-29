@@ -49,7 +49,9 @@ class ProjectSekaiMySekai(CustomAction):
             root = Path(__file__).resolve().parents[1]
             load_policy(root)
             report = create_workflow(context, root).run(options["mode"])
-            return not context.tasker.stopping and report.get("completed") is True
+            # 已回到主页时允许队列继续。单项目标是否达成仍以报告中的 completed 为准。
+            skipped = report.get("skipped") is True and report.get("home_confirmed") is True
+            return not context.tasker.stopping and (report.get("completed") is True or skipped)
         except InterruptedError:
             return False
         except Exception as error:

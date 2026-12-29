@@ -7,7 +7,7 @@ from .mysekai_atlas import OVERHEAD, Pose, TerrainAtlas, wrap
 from .mysekai_navigation import FieldNavigator
 from .mysekai_pages import SITES
 from .mysekai_resources import outside_controls, toolboxes
-from .mysekai_routes import TerrainGraph, retreat_point
+from .mysekai_routes import TerrainGraph, retreat_point, short_retreat
 from .mysekai_supplies import FieldSupplies, supply_priority
 
 
@@ -153,6 +153,7 @@ class MappedPatrol:
         self.priority = 1
         self.forbidden = set()
         self.blocked_roads = {}
+        self.obstructions = {}
         self.boxes = []
 
     def ready(self):
@@ -185,7 +186,7 @@ class MappedPatrol:
             self.supplies.sightings.new_visit()
         self.history[site] = self.supplies.sightings
         if not self.nav.locate(landing=landing):
-            task.log(f"{SITES[site].label}未能与地图对齐，跳过这一区域")
+            task.log(f"{SITES[site].label}未能与地图对齐，不从未知位置出发")
             self.nav = None
             return False
         if not self.supplies.scan(after_move=True):
@@ -214,12 +215,13 @@ class MappedPatrol:
             self.nav.walk_again()
             saved = self.position
             result = self.supplies.collect(objects[0])
+            self.harvest.verify_energy()
             if result == "lost":
                 return result
             if not self.ready():
                 return "done"
             if result == "unconfirmed":
-                self.task.log("已走近掉落位置，未能确认拾取提示")
+                self.task.log("未能确认拾取提示，跳过这处掉落并继续巡路")
             # 偏离巡查道路时回到刚才的观测点，避免沿采集物连续追到未知区域。
             near = self.graph.nearest_lane(self.position)
             if result == "blocked" or not near or near[0] > 180.:
@@ -274,16 +276,22 @@ class MappedPatrol:
             if result == "blocked":
                 nav.walk_again()
                 nav.allow_dash = False
-                # 只封闭本次碰撞附近的边，走回已确认的位置后重新算路。没有第二条路就退出。
+                # 同一障碍可能挡住几次测绘留下的重叠边。按碰撞次数计预算，换区再回来也不重置。
                 edge = self.graph.blocked_edge(self.position, goal, forbidden=self.forbidden)
-                if not edge or len(self.forbidden) >= 2 or edge in self.forbidden:
+                count = self.obstructions.get(self.task.site, 0)
+                if not edge or count >= 2 or edge in self.forbidden:
                     return "blocked"
-                self.forbidden.add(edge)
+                self.obstructions[self.task.site] = count+1
+                lanes = self.graph.blocked_lanes(self.position, edge, nav.blocked_heading)
+                self.forbidden.update(lanes)
                 back = retreat_point(nav.last_path)
-                self.task.event("obstruction", pose=nav.pose.data(), goal=list(goal), edge=list(edge), retreat=back)
-                self.task.evidence(f"{self.task.site}-blocked-{len(self.forbidden)}")
                 start = back or self.position
                 detour = self.graph.path(start, goal, forbidden=self.forbidden)
+                if back is None:
+                    back = short_retreat(nav.last_path, detour)
+                self.task.event("obstruction", pose=nav.pose.data(), goal=list(goal), edge=list(edge),
+                                lanes=sorted(lanes), retreat=back)
+                self.task.evidence(f"{self.task.site}-blocked-{count+1}")
                 if not detour:
                     return "blocked"
                 extra = sum(math.dist(a, b) for a, b in zip([start]+detour, detour))
@@ -294,28 +302,41 @@ class MappedPatrol:
                     continue
                 if back is None:
                     return "blocked"
-                if nav.travel([back], radius=110., seconds=2.5) not in ("arrived", "overshoot"):
+                radius = 45. if math.dist(back, self.position) < 160. else 110.
+                if nav.travel([back], radius=radius, seconds=2.5) not in ("arrived", "overshoot"):
                     return "blocked"
             if result != "target" and not self.supplies.scan(after_move=True):
                 return "lost"
         return "limit"
 
     def survey(self, site, *, goals=None, resuming=False):
-        if not self.ready() or not self.enter(site):
+        if not self.ready():
+            return
+        itinerary = PATROLS[site] if goals is None else tuple(goals)
+        if not self.enter(site):
+            # 接续任务时可能站在浅海等无法和底图匹配的地方。先去下一区域，
+            # 再从已知传送点重试一次，沿用巡路中途丢定位的次数与时间限制。
+            if not resuming and itinerary:
+                self.unfinished[site] = itinerary
+                self.task.event("survey_deferred", planned=len(itinerary))
+                self.task.log(f"{SITES[site].label}起点未定位，稍后从传送点重新确认")
             return
         # 雨中先把体力留给发光植株、海桶和音色。其余天气的地面光环本身就有天气限定素材。
         self.priority = 0 if self.task.report.get("weather") in ("雨", "雨の夜") else 1
         start = self.harvest.actions
         reached = 0
+        offset = 0
+        if resuming and itinerary and itinerary == PATROLS[site][-len(itinerary):]:
+            offset = len(PATROLS[site])-len(itinerary)
         nav = self.nav
         nav.allow_dash = not resuming and not self.forbidden
-        itinerary = PATROLS[site] if goals is None else tuple(goals)
         self.task.event("itinerary", goals=itinerary, resuming=resuming)
         for index, goal in enumerate(itinerary):
             if not self.ready():
                 break
             # 到达耗时较长时也能从任务面板看出要去哪里。这里不把出发计成到达。
-            self.task.log(f"{SITES[site].label}巡路 {index+1}/{len(itinerary)}　前往 ({goal[0]:.0f}, {goal[1]:.0f})")
+            self.task.log(f"{SITES[site].label}巡路 {offset+index+1}/{offset+len(itinerary)}　"
+                          f"前往 ({goal[0]:.0f}, {goal[1]:.0f})")
             result = self.navigate(goal)
             self.task.event("waypoint", goal=goal, reason=result, pose=self.nav.pose.data())
             if result == "arrived":

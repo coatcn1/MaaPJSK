@@ -13,6 +13,65 @@ PERSPECTIVE = .00130
 PATCH_RADIUS = 16
 
 
+class MapMemoryError(RuntimeError):
+    """仅代表地标提取内存不足。设备或松杆错误不能归入这个恢复分支。"""
+
+
+class GroundSift:
+    """正常使用整帧地标，内存分配失败后只为当前跟踪器切换到分块提取。"""
+
+    def __init__(self, limit, **options):
+        self.limit = limit
+        self.detector = cv2.SIFT_create(nfeatures=limit, **options)
+        self.tiled = False
+
+    def extract(self, gray, mask, *, moving=False):
+        if not self.tiled:
+            try:
+                keys, vectors = self.detector.detectAndCompute(gray, mask)
+                return np.asarray([k.pt for k in keys], np.float32).reshape(-1, 2), vectors
+            except (cv2.error, MemoryError) as error:
+                if isinstance(error, cv2.error) and error.code != cv2.Error.StsNoMem:
+                    raise
+                self.tiled = True
+                # 行走中的第一反应必须是松杆。重算旧帧既会延长移动，还会把过时的位置当作当前坐标。
+                if moving:
+                    raise MapMemoryError("整帧地标提取内存不足") from error
+        try:
+            return self._tiles(gray, mask)
+        except (cv2.error, MemoryError) as error:
+            if isinstance(error, cv2.error) and error.code != cv2.Error.StsNoMem:
+                raise
+            raise MapMemoryError("分块提取地标仍然内存不足") from error
+
+    def _tiles(self, gray, mask):
+        # 保持原像素比例与描述子。边界向外扩展以保留邻域，重叠区域的点只能归属一个内块。
+        height, width = gray.shape
+        points, parts, scores = [], [], []
+        for y in range(0, height, 208):
+            for x in range(0, width, 256):
+                if not np.any(mask[y:y+208, x:x+256]):
+                    continue
+                left, top = max(0, x-24), max(0, y-24)
+                roi = np.s_[top:y+208+24, left:x+256+24]
+                keys, vectors = self.detector.detectAndCompute(gray[roi], mask[roi])
+                if vectors is None:
+                    continue
+                keep = []
+                for index, key in enumerate(keys):
+                    u, v = key.pt[0]+left, key.pt[1]+top
+                    if x <= u < x+256 and y <= v < y+208:
+                        points.append((u, v))
+                        scores.append(key.response)
+                        keep.append(index)
+                if keep:
+                    parts.append(vectors[keep])
+        if not parts:
+            return np.empty((0, 2), np.float32), None
+        order = np.argsort(-np.asarray(scores), kind="stable")[:self.limit]
+        return np.asarray(points, np.float32)[order], np.concatenate(parts)[order]
+
+
 @dataclass(frozen=True)
 class Motion:
     dx: float
@@ -42,7 +101,7 @@ class GroundTracker:
     """从两次站定的画面估算人物走过的距离，方向与背景的运动相反。"""
 
     def __init__(self):
-        self.sift = cv2.SIFT_create(nfeatures=1100, contrastThreshold=.018)
+        self.sift = GroundSift(1100, contrastThreshold=.018)
         self.mask = np.zeros((720, 1280), np.uint8)
         self.mask[95:655, 66:1145] = 255
         self.mask[238:469, 518:761] = 0
@@ -125,8 +184,7 @@ class GroundTracker:
 
     def features(self, frame):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        keypoints, descriptors = self.sift.detectAndCompute(gray, self.mask)
-        return np.array([k.pt for k in keypoints], np.float32), descriptors
+        return self.sift.extract(gray, self.mask)
 
     @staticmethod
     def estimate(a, b):

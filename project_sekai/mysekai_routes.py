@@ -59,6 +59,27 @@ def retreat_point(history):
     return min(choices, key=lambda p: abs(math.dist(p, end)-275.), default=None)
 
 
+def short_retreat(history, detour):
+    # 刚离开路口就被挡住时，不够常规退距。只有新路的第一段确实沿来路退出，
+    # 且刚走过的整段都在这条短直路上，才允许退至本段起点，不沿推测方向延长。
+    if len(history) < 3 or not 80. <= math.dist(history[0], history[-1]) < 160.:
+        return None
+    end = history[-1]
+    first = next((p for p in detour if math.dist(end, p) >= 112.), None)
+    if first is None or math.dist(end, first) > 365.:
+        return None
+    if any(math.dist(a, b) > 100. for a, b in zip(history, history[1:])):
+        return None
+    previous = 0.
+    for point in reversed(history):
+        nearest, t = foot(point, end, first)
+        distance = math.dist(nearest, end)
+        if t >= 1. or math.dist(nearest, point) > 40. or distance < previous-20.:
+            return None
+        previous = max(previous, distance)
+    return history[0]
+
+
 class GardenObstacles:
     """庭院家具可移动，只保留本次连续定位期间确实挡过路的位置。"""
 
@@ -125,6 +146,8 @@ class TerrainGraph:
         self.points = [(p.x, p.y) for p in atlas.poses]
         self.roads = sorted(atlas.edges)
         self.adjacency = [{} for _ in self.points]
+        self.bends = set()
+        self.congested = set()
         for a, b in self.roads:
             self.connect(a, b)
         # 不同实测行程可以在相同落脚点接合，禁止跨越未走过的河道或高差。
@@ -132,6 +155,31 @@ class TerrainGraph:
             for j in range(i):
                 if math.dist(pt, self.points[j]) < 86.:
                     self.connect(i, j)
+        if atlas.site == "meadow":
+            self._meadow_bend()
+
+    def _meadow_bend(self):
+        # 原野南侧两条测绘线都会擦过树根。只在路口和原来的两条边均吻合时，
+        # 加入多次连续走通的内弯。弯道点只供寻路，不充当地标或新的观察点。
+        anchors = [(-996, 1943), (-1515, 1582), (-1150, 1840), (-1332, 1717), (-1213, 1823), (-1419, 1675)]
+        start, end, a, b, c, d = (self.nearest_node(p, tolerance=5.) for p in anchors)
+        if None in (start, end, a, b, c, d):
+            return
+        if any(tuple(sorted(edge)) not in self.roads for edge in ((start, a), (a, b), (b, end), (c, d))):
+            return
+        # 仅连接实走顺序上的相邻点，不能按距离把弯道中段重新接到树下。
+        previous = start
+        for point in ((-1131., 1776.), (-1208., 1690.), (-1348., 1620.)):
+            node = len(self.points)
+            self.bends.add(node)
+            self.points.append(point)
+            self.adjacency.append({})
+            self.connect(previous, node)
+            self.roads.append((previous, node))
+            previous = node
+        self.connect(previous, end)
+        self.roads.append((end, previous))
+        self.congested.update(((a, b), (b, a), (c, d), (d, c)))
 
     def connect(self, a, b):
         cost = math.dist(self.points[a], self.points[b])
@@ -184,7 +232,8 @@ class TerrainGraph:
             for j, distance in self.adjacency[node].items():
                 if (node, j) in forbidden or (j, node) in forbidden:
                     continue
-                alternative = cost + distance
+                # 树根附近增加约一个短路段的寻路代价。内弯确实受阻时仍保留原路，实际路程不加价。
+                alternative = cost + distance + (160. if (node, j) in self.congested else 0.)
                 if alternative < distances.get(j, math.inf):
                     parents[j] = node
                     distances[j] = alternative
@@ -208,7 +257,8 @@ class TerrainGraph:
             return []
         near, chain = result
         # 障碍旁的两条实测小径可能仅隔一个身位，不能把绕行的拐点再次合并到封闭路上。
-        return simplify([position, near[1]] + [self.points[i] for i in chain], radius=20. if forbidden else 72.)[1:]
+        tight = forbidden or not self.bends.isdisjoint(chain)
+        return simplify([position, near[1]] + [self.points[i] for i in chain], radius=20. if tight else 72.)[1:]
 
     def avoid_boxes(self, position, goal, path, boxes, *, forbidden=()):
         """对已确认挡路的工具箱，寻找一条同样实测通过、绕行代价有限的道路。"""
@@ -247,3 +297,27 @@ class TerrainGraph:
             if math.dist(position, self.points[b]) > 85.:
                 return tuple(sorted((a, b)))
         return None
+
+    def blocked_lanes(self, position, edge, heading):
+        # 不同次测绘可能沿同一路径留下多条边。只合并同方向且穿过碰撞前方
+        # 同一小段的实测道路，保留交叉路、身后回路和相邻但不同的通道。
+        if heading is None:
+            return {edge}
+        dx, dy = heading
+        ahead = [(position[0]+d*dx, position[1]+d*dy) for d in (75., 145.)]
+
+        def overlaps(pair):
+            a, b = (self.points[i] for i in pair)
+            length = math.dist(a, b)
+            along = abs((b[0]-a[0])*dx + (b[1]-a[1])*dy)
+            if length < 86. or along < .94*length:
+                return False
+            for point in ahead:
+                nearest, t = foot(point, a, b)
+                if not 0. < t < 1. or math.dist(point, nearest) > 40.:
+                    return False
+            return True
+
+        if not overlaps(edge):
+            return {edge}
+        return {edge} | {tuple(sorted(pair)) for pair in self.roads if overlaps(pair)}

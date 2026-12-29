@@ -46,6 +46,35 @@ def dash_state(frame):
     return None
 
 
+@lru_cache(maxsize=1)
+def _stick_masks():
+    angles = np.linspace(0., 2*np.pi, 256, endpoint=False)
+    radii = np.arange(74., 85.)[:, None]
+    x = np.rint(260.+radii*np.cos(angles)).astype(np.int32)
+    y = np.rint(500.+radii*np.sin(angles)).astype(np.int32)
+    v, u = np.ogrid[-44:45, -44:45]
+    radius = np.hypot(v, u)
+    return y, x, ((37. <= radius) & (radius < 39.)).astype(np.float32)
+
+
+def held_joystick(frame):
+    # 控制器报告 UP 成功后，游戏仍可能保留上次推杆。外圈必须在任务固定按下处，
+    # 再在它的活动半径内找独立的白色内圈，避免把天气光斑、按键或场景圆纹当成摇杆。
+    if frame is None or frame.shape[:2] != (720, 1280):
+        return None
+    y, x, inner = _stick_masks()
+    lines = frame[y, x].min(axis=2).astype(np.int16)
+    edge = lines[3:8].max(axis=0)
+    background = np.maximum(lines[:2].mean(axis=0), lines[-2:].mean(axis=0))
+    if np.mean((edge >= 226) & (edge-background >= 9)) < .86:
+        return None
+    white = cv2.inRange(frame[364:637, 124:397], (220, 220, 220), (255, 255, 255))
+    _, score, _, (u, v) = cv2.minMaxLoc(cv2.matchTemplate(white.astype(np.float32), inner, cv2.TM_CCORR_NORMED))
+    if score >= .57 and math.hypot(u-92, v-92) <= 94.:
+        return 168+u, 408+v
+    return None
+
+
 @lru_cache(maxsize=24)
 def _beam_template(x, y):
     # 光束从堆顶向上变细，地面有一小片光晕。远处缩小，画面两侧向外倾斜。
@@ -125,11 +154,24 @@ def hand_button(frame):
     return None
 
 
-def energy(frame, center=(734, 327)):
+MENU_ENERGY_CENTER = (1112, 109)
+FIELD_ENERGY_CENTER = (734, 327)
+
+
+def _empty_bolt(frame, x, y):
+    # 体力用尽时白色闪电变成粉红色。限定图标的位置和轮廓，排除菜单上方的恢复时间提示。
+    pink = cv2.inRange(frame[y-17:y+18, x-14:x+14], (110, 60, 230), (160, 110, 255))
+    parts = cv2.connectedComponentsWithStats(pink)[2][1:]
+    return any(6 <= u <= 8 and 6 <= v <= 8 and 12 <= w <= 15 and 18 <= h <= 21
+               and 107 <= area <= 145 for u, v, w, h, area in parts)
+
+
+def energy(frame, center=FIELD_ENERGY_CENTER):
     # 天气只影响场景。闪电图标和三条同心取样线共同确认体力环，未出现时不推测剩余值。
     x, y = center
     bolt = _white_parts(frame, (x-14, y-17, x+14, y+18))
-    if not any(11 <= w <= 17 and 17 <= h <= 23 and 100 <= area <= 160 for _, _, w, h, area in bolt):
+    white = any(11 <= w <= 17 and 17 <= h <= 23 and 100 <= area <= 160 for _, _, w, h, area in bolt)
+    if not white and (center not in (MENU_ENERGY_CENTER, FIELD_ENERGY_CENTER) or not _empty_bolt(frame, x, y)):
         return None
     angles = np.deg2rad(np.arange(2, 360, 3))
     radius = np.array([26, 31, 36])[:, None]
@@ -137,4 +179,12 @@ def energy(frame, center=(734, 327)):
                    np.rint(x + radius * np.sin(angles)).astype(int)].astype(np.int16)
     bright = np.max(np.abs(pixels - (255, 237, 102)), axis=2) < 28
     valid = np.minimum(angles % (np.pi/5), np.pi/5 - angles % (np.pi/5)) > .055
-    return float(np.mean(bright[:, valid]))
+    if not white:
+        # 采集动画末尾也会变粉，必须等它消失后才能走动。动画仅供估计，拾取后仍由菜单复核。
+        dark = np.max(np.abs(pixels[:, valid] - (102, 68, 68)), axis=2) < 16
+        return 0. if not bright.any() and np.all(dark.mean(axis=1) >= .96) else None
+    level = float(np.mean(bright[:, valid]))
+    # 菜单中白闪电和零读数互相矛盾。采集时的淡出动画仍交给原流程在拾取后复核。
+    if center == MENU_ENERGY_CENTER and round(level * 100) == 0:
+        return None
+    return level
