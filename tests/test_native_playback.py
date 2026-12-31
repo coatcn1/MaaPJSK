@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from project_sekai import native_engine
 from project_sekai.chart_player import Touch, compile_touches
@@ -107,6 +107,108 @@ class NativeTests(unittest.TestCase):
             downs = [line.split()[2] for line in device.commands if line.startswith("d ")]
             self.assertEqual(downs, ["789"])
             self.assertTrue(player.report["release_confirmed"])
+
+    def test_wait_recovery_only_spends_real_positive_residual_and_preserves_short_gaps(self):
+        def compile_gap(debt, gap, enabled):
+            compiler = native_engine.module().ScriptCompiler()
+            compiler.add_residual_ms(debt)
+            if enabled:
+                compiler.confirm_wait_overrun(120.)
+            return compiler.compile(dict(start=0., end=gap / 1000, events=[], final=False), 1280, 720, 0)
+
+        for debt, gap in ((-80., 25), (0., 25), (20., 25), (120., 12), (120., 5)):
+            self.assertEqual(compile_gap(debt, gap, True), compile_gap(debt, gap, False))
+        self.assertEqual(compile_gap(120., 25, True)["extra_recovered_ms"], 3.)
+        self.assertIn("w 21", compile_gap(120., 25, True)["lines"])
+        self.assertIn("w 12", compile_gap(120., 14, True)["lines"])
+        self.assertIn("w 24", compile_gap(120., 25, False)["lines"])
+
+    def test_real_wait_stall_recovers_future_chunks_without_advancing_game_phase(self):
+        class Stall(ScriptDevice):
+            stalled = False
+
+            def publish(self, text):
+                for line in text.splitlines():
+                    super().publish(line)
+                    if line.startswith("w ") and line != "w 0" and not self.stalled:
+                        self.stalled = True
+                        end, raw, cmd = self.pending.pop()
+                        event = json.loads(raw[5:])
+                        event["et"] += 120
+                        event["c"] += 120
+                        self.tail += .120
+                        self.pending.append((end + .120, "jlog " + json.dumps(event), cmd))
+
+        events = tuple(Touch(i * .100 + delay, order, 0, kind, 640, 570)
+                       for i in range(60) for delay, order, kind in ((.06, 2, 'down'), (.09, 0, 'up')))
+        def simulate(enabled):
+            clock = Clock()
+            device = Stall(clock)
+            with patch.object(native_engine, 'WAIT_RECOVERY', enabled), tempfile.TemporaryDirectory() as tmp:
+                player = NativePlayer(None, events, Path(tmp), lambda: False, clock=clock,
+                                      sleeper=clock.sleep, device=device)
+                player.prepare()
+                try:
+                    result = player.play(clock(), 0)
+                finally:
+                    player.close()
+            self.assertEqual(result['executed_actions'], len(events))
+            self.assertTrue(result['release_confirmed'])
+            self.assertEqual(result['game_phase_correction_ms'], 0.)
+            self.assertEqual(result['queue_underflows'], 0)
+            return player.drift, result['wait_recovery'], [c for c in device.commands if not c.startswith('w ')]
+
+        old, _, commands = simulate(False)
+        new, stats, recovered_commands = simulate(True)
+        self.assertEqual(commands, recovered_commands)
+        self.assertEqual(stats['bursts'], 1)
+        self.assertGreater(stats['extra_recovered_ms'], 40)
+        self.assertLess(sum(d > 50 for d in new), sum(d > 50 for d in old))
+        self.assertGreater(min(new), -3)
+
+    def test_untrustworthy_clock_freezes_cost_but_still_accounts_for_input_and_reset(self):
+        class BadClock(ScriptDevice):
+            def log_records_since(self, cursor):
+                end, records = super().log_records_since(cursor)
+                result = []
+                for raw, received in records:
+                    event = json.loads(raw[5:])
+                    if event["cmd"].startswith("d "):
+                        event["st"] -= 1500
+                        event["c"] += 1500
+                    result.append(("jlog " + json.dumps(event), received))
+                return end, result
+
+        clock = Clock()
+        device = BadClock(clock)
+        events = (Touch(.1, 2, 0, 'down', 640, 570), Touch(.15, 0, 0, 'up'))
+        with patch.object(native_engine, 'WAIT_RECOVERY', True), tempfile.TemporaryDirectory() as tmp:
+            player = NativePlayer(None, events, Path(tmp), lambda: False, clock=clock,
+                                  sleeper=clock.sleep, device=device)
+            player.prepare()
+            try:
+                report = player.play(clock(), 0)
+            finally:
+                player.close()
+        self.assertIn('clock_rejection', report['wait_recovery'])
+        self.assertEqual(report['calibration_chunks'], 0)
+        self.assertEqual(report['executed_actions'], 2)
+        self.assertTrue(report['release_confirmed'])
+
+    def test_burst_mixed_wait_estimate_keeps_previous_stable_cost(self):
+        clock = Clock()
+        events = (Touch(.1, 2, 0, 'down', 640, 570), Touch(.15, 0, 0, 'up'))
+        with patch.object(native_engine, 'WAIT_RECOVERY', True), tempfile.TemporaryDirectory() as tmp:
+            player = NativePlayer(None, events, Path(tmp), lambda: False, device=ScriptDevice(clock))
+            player.offsets.wait_ms = .4
+            player.wait_costs.extend([.4] * 24 + [10.] * 40)
+            measured = native_engine.module().TouchLatencyOffsets()
+            player._estimate_wait(measured)
+            self.assertEqual(measured.wait_ms, .4)
+            self.assertEqual(player.report['wait_recovery']['held_estimates'], 1)
+            player.wait_costs.extend([.6] * 64)
+            player._estimate_wait(measured)
+            self.assertAlmostEqual(measured.wait_ms, .6)
 
     def test_async_fresh_life_zero_reaches_release_before_deferred_png(self):
         clock = Clock(); device = ScriptDevice(clock); guard = LifeGuard(); requests = []

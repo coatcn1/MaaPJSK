@@ -50,6 +50,10 @@ class PerformanceTrace:
                                   "requested_correction_ms": feedback.get("correction_ms"),
                                   "published_correction_ms": playback.get("game_phase_correction_ms", 0.),
                                   "last_rejection": feedback.get("last_rejection")}
+        if "visual_clock" in playback:
+            visual = playback["visual_clock"]
+            row["visual_clock"] = {key: visual.get(key) for key in
+                                   ("effective", "status", "baseline_ms", "correction_ms", "last_rejection")}
         self.samples.append(row)
 
     @staticmethod
@@ -91,6 +95,9 @@ class PerformanceTrace:
                    "judgements": report.get("judgements"), "end_detection": report.get("end_detection"),
                    "tap_feedback": report.get("playback", {}).get("tap_feedback"),
                    "background_exit": report.get("background_exit")}
+        if "visual_clock" in outcome["playback"]:
+            header["visual_clock"] = {key: outcome["playback"]["visual_clock"].get(key)
+                                      for key in ("version", "enabled", "effective", "trajectory_rate")}
         self._write_lines(directory / "touch-plan.jsonl", self._plan_rows(report))
         self._write_lines(directory / "trace.jsonl", self._rows(header, outcome))
         root = Path(report["report_path"]).parent if report.get("report_path") else directory

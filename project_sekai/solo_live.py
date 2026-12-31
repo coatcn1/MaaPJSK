@@ -210,6 +210,8 @@ class SoloLive:
         # 只接收本局正式输入期间的保护帧；开场、结算和下一次重试不共享回执或方向票。
         feedback = player.report.get("tap_feedback")
         self.tap_feedback_player = player if feedback and feedback.get("effective", True) else None
+        if report is not None and player.report.get("visual_clock", {}).get("enabled"):
+            player.visual_anchor = report.get("start_anchor")
         try:
             return player.play(epoch, offset_ms)
         finally:
@@ -224,7 +226,10 @@ class SoloLive:
                 player.invalidate_tap_feedback()
                 return
             evidence = self.game_timing_templates.observe(frame)
-            player.observe_tap_feedback(evidence, requested_at, completed_at)
+            if player.report.get("visual_clock", {}).get("effective"):
+                player.observe_tap_feedback(evidence, requested_at, completed_at, frame=frame)
+            else:
+                player.observe_tap_feedback(evidence, requested_at, completed_at)
         except Exception as error:
             # 可选识别器的故障只冻结本局反馈，真实死亡、停止及触点释放沿用原流程。
             self.tap_feedback_player = None
