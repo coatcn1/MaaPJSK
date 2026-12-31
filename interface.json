@@ -143,7 +143,6 @@
       "label": "📺 广告奖励",
       "entry": "AdRewards",
       "default_check": false,
-      "description": "从手机 CM 请求观看广告，等待播放器出现可确认的关闭或跳过按钮。若跳转到 Google Play，尝试返回游戏。无法识别或单条超过 150 秒时停止。本次最多请求七次，不推算领取数量。",
       "option": []
     },
     {

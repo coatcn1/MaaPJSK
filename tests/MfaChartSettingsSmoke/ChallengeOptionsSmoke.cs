@@ -1,4 +1,5 @@
 using MFAAvalonia.Extensions.MaaFW;
+using MFAAvalonia.Helper.ValueType;
 using Newtonsoft.Json.Linq;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -23,6 +24,26 @@ internal static partial class Program
         try
         {
             field.SetValue(null, definition);
+            // 旧队列即使选过任一模式，重新合并接口后也应保留任务勾选状态并清除旧下拉项。
+            var ads = definition.Task!.Single(t => t.Entry == "AdRewards");
+            Require(ads.Check == false && ads.Option is not { Count: > 0 }
+                && !definition.Option!.ContainsKey("AdPlaybackRecovery"), "广告奖励不再提供处理模式");
+            Require(!new DragItemViewModel(ads).IsVisible, "新添加的广告任务不显示设置齿轮");
+            var refresh = typeof(TaskLoader).GetMethod("UpdateExistingItem",
+                BindingFlags.NonPublic | BindingFlags.Instance)!;
+            var loader = new TaskLoader(definition, processor.ViewModel!);
+            foreach (int index in new[] { 0, 1 })
+            {
+                var saved = ads.Clone();
+                saved.Check = true;
+                saved.Description = "旧版广告处理选项";
+                saved.Option = [new MaaInterface.MaaInterfaceSelectOption { Name = "AdPlaybackRecovery", Index = index }];
+                var queued = new DragItemViewModel(saved);
+                Require(queued.IsVisible, "旧队列样本原先显示设置齿轮");
+                refresh.Invoke(loader, [queued, ads, false]);
+                Require(queued.IsChecked && !queued.IsVisible && queued.InterfaceItem?.Entry == "AdRewards"
+                    && queued.InterfaceItem.Option is not { Count: > 0 }, "旧广告任务自动去除全部模式选项");
+            }
             var concert = definition.Task!.Single(t => t.Entry == "VirtualLive");
             var start = concert.Option!.Single();
             TaskLoader.SetDefaultOptionValue(definition, start);

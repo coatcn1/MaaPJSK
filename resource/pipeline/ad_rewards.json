@@ -5,8 +5,8 @@
     "custom_action": "ProjectSekaiAdRewards",
     "custom_action_param": {},
     "focus": {
-      "Node.Action.Starting": {"content": "广告奖励开始：从主页地图前往スクランブル交差点", "display": ["log"]},
-      "Node.Action.Succeeded": {"content": "本次已请求开始 7 次，广告点击循环结束，领取数量未确认", "display": ["log", "toast"]},
+      "Node.Action.Starting": {"content": "开始自动观看手机 CM，逐层跳过和关闭，最多请求七条。长时间卡住时会尝试切回游戏，当条奖励可能无法领取。", "display": ["log"]},
+      "Node.Action.Succeeded": {"content": "广告流程已结束，观看请求次数和结束原因见任务日志", "display": ["log", "toast"]},
       "Node.Action.Failed": {"content": "广告奖励未完成或已停止，请查看任务内错误说明", "display": ["log", "toast"]}
     }
   },
