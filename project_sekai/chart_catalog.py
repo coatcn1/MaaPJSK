@@ -369,7 +369,7 @@ def _sync_asset(root: Path, relative_directory: Path, stem: str, extension: str,
                 _save_receipt(receipt, cached)
             return entry, None
     try:
-        missing_sources = []
+        source_errors = []
         for source_url in urls:
             _check_stop(stop_requested)
             source_cache = cached if cached and cached["source_url"] == source_url else None
@@ -378,10 +378,10 @@ def _sync_asset(root: Path, relative_directory: Path, stem: str, extension: str,
                                       etag=source_cache.get("etag", "") if source_cache and not force else "",
                                       last_modified=source_cache.get("last_modified", "") if source_cache and not force else "")
             except HTTPError as error:
-                # 仅明确缺失才换源；权限、限流、网络及格式异常仍沿原失败策略。
-                if error.code not in {404, 410} or source_url == urls[-1]:
+                # 主镜像可能对公开资源统一返回 403。仅切换已配置的镜像，仍按原规则校验内容。
+                if error.code not in {403, 404, 410} or source_url == urls[-1]:
                     raise
-                missing_sources.append(f"主源 {source_url}：HTTP {error.code}")
+                source_errors.append(f"主源 {source_url}：HTTP {error.code}")
                 continue
             break
         if response.status == 304:
@@ -415,8 +415,8 @@ def _sync_asset(root: Path, relative_directory: Path, stem: str, extension: str,
     except InterruptedError:
         raise
     except (OSError, ValueError) as error:
-        message = (f"{'；'.join(missing_sources)}；备用源 {source_url}：{error}"
-                   if missing_sources else str(error))
+        message = (f"{'；'.join(source_errors)}；备用源 {source_url}：{error}"
+                   if source_errors else str(error))
         if cached is not None:
             # 失败时保留可用旧版，但明确标记为未确认最新，不能把它算作本次更新成功。
             entry = dict(cached, status="stale", update_error=message, downloaded_bytes=0,
