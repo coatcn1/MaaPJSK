@@ -7,6 +7,8 @@ import numpy as np
 
 from .live_end import LIFE_HUD_AREA, blank_transition
 from .challenge_rewards import ChallengeRewards, REWARD_MODES
+from .device import navigation_read
+from .navigator import ENTRY_RESTART_AFTER, request_live_entry
 from .solo_live import DIFFICULTY_POINTS, SoloLive, is_light_mode
 from .song_identity import normalize_title
 
@@ -49,6 +51,10 @@ def daily_marker(frame):
     return None
 
 
+class _UnconfirmedChallengeMenu(RuntimeError):
+    """尚未取得没有演奏或其他页面冲突的 LIVE 菜单。"""
+
+
 class ChallengeLive(SoloLive):
     task_label = "挑战演出"
 
@@ -60,6 +66,7 @@ class ChallengeLive(SoloLive):
         super().__init__(*args, **kwargs)
         self.team, self.character = team, character
         self.stage = None
+        self._daily_ready = False
 
     def _text(self, frame, box, expected):
         reading = self.ocr.read(frame, box)
@@ -72,23 +79,75 @@ class ChallengeLive(SoloLive):
 
     def _menu_status(self, frame):
         if (not self._safe(frame) or self.navigator.match(frame, "live_menu")[0] < self.navigator.threshold
-                or not self._text(frame, (704, 361, 897, 405), "チャレンジライブ")):
-            raise RuntimeError("未确认 LIVE 菜单的挑战演出入口")
+                or any(self.navigator.match(frame, key)[0] >= self.navigator.threshold
+                       for key in ("home", "song_select", "prepare"))):
+            raise _UnconfirmedChallengeMenu("未确认 LIVE 菜单的挑战演出入口")
+        if not self._text(frame, (704, 361, 897, 405), "チャレンジライブ"):
+            return None
         return daily_marker(frame)
 
-    def enter_challenge(self):
+    def _entry_read(self, read):
+        return navigation_read(read, check_stop=self.navigator._check_stop, retry_log=self.log, pause=self.pause)
+
+    def _read_daily(self, frame):
+        previous = None
+        menu_confirmations = 0
+        for attempt in range(6):
+            if attempt:
+                self.pause(.4)
+                frame = self._entry_read(self.screenshot)
+            # 入口闪动和转场只等新帧。末尾仍不能连续确认菜单时不能继续操作。
+            try:
+                current = self._menu_status(frame)
+            except _UnconfirmedChallengeMenu:
+                menu_confirmations = 0
+                current = None
+            else:
+                menu_confirmations += 1
+            if current is not None and current == previous:
+                if current:
+                    return True
+                reason = "未见今日挑战提示，今日可能已完成"
+                break
+            if attempt == 1:
+                self.log("今日挑战提示暂不稳定，重新读取 LIVE 菜单")
+            previous = current
+        else:
+            if menu_confirmations < 2:
+                raise RuntimeError("多次复查仍未确认 LIVE 菜单的挑战演出入口，未执行点击")
+            reason = "多次复查仍无法确定今日挑战是否可用"
+        # 缺标与读数不确定都不点挑战入口，更不能把跳过计作已经演出。
         self.navigator.return_to_home()
-        self.navigator.tap(1194, 649, "主页 Live")
-        first = self._menu_status(self.navigator.wait_stable_live_menu())
-        self.pause(.4)
-        second = self._menu_status(self.screenshot())
-        if first is None or second != first:
-            raise RuntimeError("今日挑战提示不稳定，未进入挑战演出")
-        if not first:
-            self.log("未见今日挑战提示，可能已完成，本次跳过，未开演")
-            self.navigator.return_to_home()
+        self.log(f"{reason}，本次跳过，未开演，继续后续任务")
+        return False
+
+    def check_daily(self):
+        self._daily_ready = False
+        self.performed_rounds = self.completed_rounds = 0
+        self._entry_read(self.device.preflight)
+        self.navigator.return_to_home()
+        request_live_entry(self.navigator, 1194, 649, "主页 Live")
+        try:
+            frame = self.navigator.wait_stable_live_menu()
+        except TimeoutError:
+            # 菜单入口已在原期限内重试。只读确认仍在主页才可跳过，未知页面不代按返回。
+            self._entry_read(self.device.preflight)
+            self.navigator.return_to_home(max_backs=0)
+            self.log("多次尝试仍未打开 LIVE 菜单，已确认在主页，跳过本次挑战并继续后续任务")
             return False
-        self.navigator.tap(756, 390, "挑战演出")
+        self._daily_ready = self._read_daily(frame)
+        return self._daily_ready
+
+    def enter_challenge(self):
+        if getattr(self, "_daily_ready", False):
+            # MFA 查询校准与指定歌曲期间可能跨日或切页，不能凭旧的可用标记进场。
+            self._daily_ready = False
+            if not self._read_daily(self._entry_read(self.screenshot)):
+                return False
+        elif not self.check_daily():
+            return False
+        self._daily_ready = False
+        request_live_entry(self.navigator, 756, 390, "挑战演出")
         return True
 
     def _character_page(self, frame):
@@ -122,18 +181,40 @@ class ChallengeLive(SoloLive):
 
     def _wait_team(self, wanted=None):
         deadline = time.monotonic() + 12
+        previous, requests, restarted = None, 1, False
+        retry_at = time.monotonic() + 1.
         while time.monotonic() < deadline:
-            frame = self.screenshot()
+            frame = self._entry_read(self.screenshot)
             team = self._character_page(frame)
             if team and (wanted is None or team == wanted):
                 return team, frame
+            source = team if wanted is not None else None
+            if wanted is None and not team:
+                try:
+                    source = "menu" if self._menu_status(frame) is True else None
+                except _UnconfirmedChallengeMenu:
+                    pass
+            if source and source == previous and retry_at <= time.monotonic() < deadline:
+                if wanted is not None:
+                    request_live_entry(self.navigator, 80, TEAM_Y[tuple(TEAMS).index(wanted)], "切换挑战队伍")
+                elif requests >= ENTRY_RESTART_AFTER and not restarted:
+                    restarted = True
+                    if self.navigator.restart_stalled_entry("live_menu"):
+                        request_live_entry(self.navigator, 1194, 649, "主页 Live")
+                        self.navigator.wait_stable_live_menu(allow_restart=False)
+                        deadline = time.monotonic() + 12
+                else:
+                    requests += 1
+                    request_live_entry(self.navigator, 756, 390, "挑战演出")
+                source, retry_at = None, time.monotonic() + 1.
+            previous = source
             self.pause(.3)
         raise TimeoutError("未确认挑战演出选人页或指定队伍，请检查是否已解锁、今天是否已完成")
 
     def open_song_select(self):
         current, frame = self._wait_team()
         if current != self.team:
-            self.navigator.tap(80, TEAM_Y[tuple(TEAMS).index(self.team)], "切换挑战队伍")
+            request_live_entry(self.navigator, 80, TEAM_Y[tuple(TEAMS).index(self.team)], "切换挑战队伍")
             self.pause(.5)
             _, frame = self._wait_team(self.team)
         x, stage = self._card(frame)
@@ -215,7 +296,6 @@ class ChallengeLive(SoloLive):
             raise ValueError("挑战演出选曲或难度无效")
         if song_mode == "specified":
             self.resolve_specified_song(song_name, difficulty)
-        self.device.preflight()
         self.performed_rounds = self.completed_rounds = 0
         if not self.enter_challenge():
             return []

@@ -286,7 +286,7 @@ class FailureRetryRunTests(unittest.TestCase):
         from project_sekai.maa_device import MaaDevice
         device = MaaDevice.__new__(MaaDevice)
         device.controller = Mock()
-        job = device.controller.post_shell.return_value.wait.return_value
+        job = device.controller.post_shell.return_value
         job.succeeded = False
         with patch('project_sekai.maa_device._bind_shell_api'), self.assertRaises(RuntimeError):
             device.checked_shell('am force-stop com.sega.pjsekai')

@@ -128,7 +128,7 @@ internal static partial class Program
     private static void CheckFailedPerformanceTask()
     {
         // 本局日志已确认框架返回 Failed；检验这一状态穿过实际队列包装后不会被吞掉。
-        string[] entries = ["UuGameStart", "AutoLive", "SoloChartLive", "ChallengeChartLive", "CooperativeChartLive", "OneShotChartLive", "SoloChartCalibration", "VirtualLive", "MySekai", "AdRewards"];
+        string[] entries = ["UuGameStart", "ReturnHome", "AutoLive", "SoloChartLive", "ChallengeChartLive", "CooperativeChartLive", "OneShotChartLive", "SoloChartCalibration", "VirtualLive", "MySekai", "AdRewards"];
         foreach (var entry in entries)
         {
             var queued = new MFATask { Name = entry, Type = MFATask.MFATaskType.MAAFW,
@@ -348,6 +348,20 @@ sys.exit(2 if mode == 'partial' else 0)
         var buttons = control.GetVisualDescendants().OfType<Button>().ToArray();
         Require(buttons.Length == 4 && buttons.All(button => button.Command is not null), "增量更新、近期检查、取消和刷新按钮必须真实绑定命令");
         Require(!buttons.Single(button => Equals(button.Content, "取消同步")).IsEnabled, "空闲时取消按钮应禁用");
+        void CaptureDialog(string filename)
+        {
+            // 固定 Suki 主题有入场动画，待最终透明度再保存可读的视觉证据。
+            var renderDeadline = DateTime.UtcNow.AddMilliseconds(650);
+            while (DateTime.UtcNow < renderDeadline)
+            {
+                Dispatcher.UIThread.RunJobs();
+                AvaloniaHeadlessPlatform.ForceRenderTimerTick();
+                Thread.Sleep(10);
+            }
+            using var frame = window.CaptureRenderedFrame()!;
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(args[1]))!);
+            frame.Save(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(args[1]))!, filename));
+        }
         void CheckCompletion(string title, NotificationType type, string expected, bool capture = false)
         {
             Require(dialogs.Count == 1, "每次已启动同步只能显示一次完成弹窗");
@@ -363,20 +377,7 @@ sys.exit(2 if mode == 'partial' else 0)
             var closeButton = dialog.ActionButtons.OfType<Button>().Single(button => Equals(button.Content, "确定"));
             Require(window.GetVisualDescendants().Contains(closeButton), "确认关闭按钮必须在真实弹窗里渲染");
             Require(closeButton.IsEnabled && closeButton.IsVisible, "确定按钮必须可见且可操作");
-            if (capture)
-            {
-                // 固定 Suki 主题有入场动画，待最终透明度再保存可读的视觉证据。
-                var renderDeadline = DateTime.UtcNow.AddMilliseconds(650);
-                while (DateTime.UtcNow < renderDeadline)
-                {
-                    Dispatcher.UIThread.RunJobs();
-                    AvaloniaHeadlessPlatform.ForceRenderTimerTick();
-                    Thread.Sleep(10);
-                }
-                using var frame = window.CaptureRenderedFrame()!;
-                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(args[1]))!);
-                frame.Save(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(args[1]))!, "chart-sync-completion.png"));
-            }
+            if (capture) CaptureDialog("chart-sync-completion.png");
             var dismissed = false;
             dialog.OnDismissed += _ => dismissed = true;
             closeButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -470,7 +471,7 @@ sys.exit(2 if mode == 'partial' else 0)
                 && !buttons.Single(button => Equals(button.Content, "取消同步")).IsEnabled,
             "取消后必须重新启用同步及刷新按钮");
 
-        CheckFirstLiveSync(args[0], fixture, modePath, dialogs, manager);
+        CheckFirstLiveSync(args[0], fixture, modePath, dialogs, manager, () => CaptureDialog("chart-skip.png"));
         AvaloniaHeadlessPlatform.ForceRenderTimerTick();
         Dispatcher.UIThread.RunJobs();
         AvaloniaHeadlessPlatform.ForceRenderTimerTick();

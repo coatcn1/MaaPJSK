@@ -118,6 +118,22 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(button.call_count, 4)
         self.assertEqual(sum(e["kind"] == "navigation_retry" for e in self.task.report["events"]), 1)
 
+    def test_two_missed_map_taps_can_recover_within_the_original_deadline(self):
+        target = lambda _: "meadow" if self.device.tap.call_count >= 3 else None
+        value, _ = self.task.navigate(lambda _: (48, 48), "家园地图", target, "地图", timeout=10)
+        self.assertEqual(value, "meadow")
+        self.assertEqual(self.device.tap.call_count, 3)
+
+    def test_home_story_notices_cannot_exhaust_garden_entry(self):
+        self.task.pages.return_panel.return_value = None
+        point = (990, 649)
+        arrived = lambda _: "garden" if self.device.tap.call_count == 4 else None
+        value, _ = self.task.navigate(lambda _: point, "进入 MySEKAI", arrived, "庭院",
+                                      timeout=60, confirmed=point, destination="garden", from_home=True)
+        self.assertEqual(value, "garden")
+        self.assertEqual([c.args for c in self.device.tap.call_args_list], [point] * 4)
+        self.login.navigator.restart_stalled_entry.assert_not_called()
+
     def test_lost_navigation_receipt_never_repeats_on_changed_page_or_button(self):
         self.device.tap.side_effect = RuntimeError("回执丢失")
         self.task.navigate(lambda _: (48, 48), "地图", lambda _: "meadow", "地图定位", timeout=5)
@@ -129,11 +145,11 @@ class TaskTests(unittest.TestCase):
         self.device.tap.assert_called_once_with(48, 48)
         self.device.checked_back.assert_not_called()
 
-    def test_unresponsive_navigation_has_one_shared_deadline_and_two_attempts(self):
+    def test_unresponsive_navigation_retries_only_within_one_shared_deadline(self):
         with self.assertRaises(TimeoutError):
             self.task.navigate(lambda _: (1232, 48), "菜单", lambda _: None, "体力环", timeout=5)
         self.assertLess(self.now, 6.)
-        self.assertEqual(self.device.tap.call_count, 2)
+        self.assertEqual(self.device.tap.call_count, 3)
         self.device.checked_back.assert_not_called()
 
     def test_launch_can_resume_a_drop_banner_without_attributing_it_to_a_new_chest(self):
@@ -307,7 +323,7 @@ class TaskTests(unittest.TestCase):
                 self.task.move(*args)
         self.device.checked_swipe.assert_not_called()
         controller = Mock()
-        controller.post_swipe.return_value.wait.return_value.succeeded = False
+        controller.post_swipe.return_value.succeeded = False
         with self.assertRaisesRegex(RuntimeError, "移动失败"):
             MaaDevice(controller).checked_swipe(260, 500, 400, 520, 680)
 
@@ -660,13 +676,18 @@ class TaskTests(unittest.TestCase):
         self.task.pages.menu.return_value = False
         with self.assertRaisesRegex(PageWaitTimeout, "体力环"):
             self.task.run("talk")
-        self.assertEqual([c.args for c in self.device.tap.call_args_list], [(1232, 48)] * 2)
+        self.assertLess(self.now, 9)
+        self.assertEqual([c.args for c in self.device.tap.call_args_list], [(1232, 48)] * 4)
         self.device.reset_mock()
+        started = self.now
         self.task.menu_energy = Mock(return_value=29)
         self.task.pages.exit_home.return_value = (1177, 621)
         with self.assertRaisesRegex(PageWaitTimeout, "游戏主页"):
             self.task.run("talk")
-        self.assertEqual([c.args for c in self.device.tap.call_args_list], [(1177, 621)] * 2)
+        self.assertLess(self.now - started, 62)
+        self.assertGreater(self.device.tap.call_count, 2)
+        self.assertLessEqual(self.device.tap.call_count, 30)
+        self.assertEqual({c.args for c in self.device.tap.call_args_list}, {(1177, 621)})
         self.assertNotIn("skipped", self.task.report)
 
     def test_timeout_requires_a_stable_page_and_neutral_stick_before_opening_menu(self):

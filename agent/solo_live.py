@@ -184,6 +184,10 @@ class ProjectSekaiSoloLive(CustomAction):
                 retry_limit = 0
                 workflow = create_workflow(context, root, challenge={
                     "team": settings["team"], "character": settings["character"], "reward": settings["reward"]})
+                # 当天没有挑战机会时无需校准配置或指定曲目，不应让这些检查阻断后面的任务。
+                if not workflow.check_daily():
+                    outcome = 'stopped' if context.tasker.stopping else 'succeeded'
+                    return outcome == 'succeeded'
             else:
                 retry_limit = getattr(performance, 'play_failure_retry_count', 0)
                 summary = attach_failure_summary(root, getattr(argv, 'custom_action_param', ''), 'solo', retry_limit)

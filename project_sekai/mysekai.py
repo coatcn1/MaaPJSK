@@ -18,6 +18,7 @@ from .mysekai_report import MATERIAL_NAMES, confirmed_items, patrol_progress, pr
 from .mysekai_resources import field_order
 from .mysekai_vision import MENU_ENERGY_CENTER, energy, held_joystick
 from .mysekai_visitors import VisitorPatrol
+from .navigator import ENTRY_RESTART_AFTER
 from .song_identity import write_image
 from .uu_game_start import GAME, focused_app
 
@@ -234,9 +235,9 @@ class MySekai:
         self.event("tap", action=label, point=point)
         self.pause(.4)
 
-    def navigate(self, button, action, target, label, *, timeout, confirmed=None, destination=None):
+    def navigate(self, button, action, target, label, *, timeout, confirmed=None, destination=None, from_home=False):
         # 地图、菜单、传送及进出家园有明确的前后页面。只重试原页上经两张新帧重新确认的同一
-        # 按钮，绝不把采集、开箱或任意未知页面送入这里。两个请求共用原有等待预算。
+        # 按钮。每次重试沿用原期限，不重放采集、开箱等操作。
         point = confirmed or self.wait(button, action, timeout=8)[0]
         self.navigation_input(point, action)
         self.event("tap", action=action, point=point)
@@ -254,15 +255,24 @@ class MySekai:
                 return "retry", point
             return None
 
-        (state, value), frame = self.wait(observe, label, timeout=deadline-self.clock(),
-                                         dismiss_panels=bool(destination))
-        if state == "arrived":
-            return value, frame
-        self.navigation_input(value, action)
-        self.event("navigation_retry", action=action, point=value)
-        self.log(f"家园{action}没有切页，已复核原按钮并重试一次")
-        self.pause(.6)
-        return self.wait(target, label, timeout=deadline-self.clock(), dismiss_panels=bool(destination))
+        requests, restart_checked = 1, False
+        while True:
+            (state, value), frame = self.wait(observe, label, timeout=deadline-self.clock(),
+                                             dismiss_panels=bool(destination))
+            if state == "arrived":
+                return value, frame
+            if from_home and requests >= ENTRY_RESTART_AFTER and not restart_checked:
+                restart_checked = True
+                if self.login.navigator.restart_stalled_entry("home", deadline=self.deadline):
+                    self.event("entry_restarted")
+                    deadline = min(self.deadline, self.clock() + timeout)
+                continue
+            requests += 1
+            self.navigation_input(value, action)
+            self.event("navigation_retry", action=action, point=value)
+            self.log(f"家园{action}没有切页，复核原按钮后第 {requests} 次尝试")
+            self.pause(.6)
+            retry_after = self.clock() + 1.6
 
     def close_panel(self, button, label):
         point, _ = self.wait(button, label, timeout=8)
@@ -300,7 +310,7 @@ class MySekai:
             self.foreground()
             self.navigate(lambda f: (990, 649) if self.pages.home(f) else None, "进入 MySEKAI",
                           self.on_site, SITES["garden"].label, timeout=60, confirmed=(990, 649),
-                          destination="garden")
+                          destination="garden", from_home=True)
             self.evidence("entry", fresh[605:690, 900:1100])
         elif start != "field":
             self.site = "garden"

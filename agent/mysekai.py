@@ -31,7 +31,7 @@ def create_workflow(context, root):
         return bool(context.tasker.stopping)
 
     nav = Navigator(device, config, stop_requested=stopped)
-    login = GameLogin(device, nav, root / "debug/game-login-runs", stop_requested=stopped,
+    login = GameLogin(device, nav, root / "debug/game-login-runs", stop_requested=stopped, startup=True,
                       log_message=lambda text: visible_log(context, text),
                       ocr=LineOcr(root / "resource/models/song_title_ocr"))
     return MySekai(login, root / "debug/mysekai-runs")

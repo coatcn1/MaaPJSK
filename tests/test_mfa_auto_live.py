@@ -29,7 +29,13 @@ class AutoLiveConfigurationTests(unittest.TestCase):
         interface_path = Path(__file__).resolve().parents[1] / "interface.json"
         interface = json.loads(interface_path.read_text(encoding="utf-8"))
         self.assertEqual([task["name"] for task in interface["task"]],
-                         ["UuGameStart", "AutoLive", "SoloChartLive", "ChallengeChartLive", "CooperativeChartLive", "OneShotChartLive", "SoloChartCalibration", "VirtualLive", "MySekai", "AdRewards"])
+                         ["UuGameStart", "ReturnHome", "AutoLive", "SoloChartLive", "ChallengeChartLive", "CooperativeChartLive", "OneShotChartLive", "SoloChartCalibration", "VirtualLive", "MySekai", "AdRewards", "MuMuShutdown"])
+        shutdown = interface["task"][-1]
+        self.assertEqual(shutdown["entry"], "MuMuShutdown")
+        # 单色电源符号会让同一列表的其他任务也回退到单色字体。
+        self.assertTrue(shutdown["label"].startswith("🔌 "))
+        self.assertIs(shutdown["default_check"], False)
+        self.assertEqual(shutdown["option"], [])
         self.assertEqual(
             next(task for task in interface["task"] if task["name"] == "AutoLive")["option"],
             ["AutoLiveSongMode", "AutoLiveCount", "AutoLiveRecoveryMode"],
@@ -84,7 +90,7 @@ class SongSelectionTests(unittest.TestCase):
         self.navigator.tap = lambda x, y, _reason: self.taps.append((x, y))
 
     def test_current_song_does_not_click_shuffle_or_search_cover(self) -> None:
-        self.navigator.wait = lambda _name: self.before
+        self.navigator.wait = lambda _name, **kwargs: self.before
         self.navigator.match = lambda _frame, name, _area=None: (1.0 if name == "master_selected" else 0.0, (0, 0))
         self.navigator.navigate_to_prepare("current")
         self.navigator.wait_stable_live_menu.assert_called_once()
@@ -92,7 +98,7 @@ class SongSelectionTests(unittest.TestCase):
 
     def test_random_button_runs_before_master_and_confirm(self) -> None:
         song_select_reads = iter((self.before, self.after, self.after))
-        self.navigator.wait = lambda name: next(song_select_reads) if name == "song_select" else self.after
+        self.navigator.wait = lambda name, **kwargs: next(song_select_reads) if name == "song_select" else self.after
         self.navigator.match = lambda _frame, name, _area=None: (1.0 if name == "master_selected" else 0.0, (0, 0))
         with patch("project_sekai.navigator.time.sleep"):
             self.navigator.navigate_to_prepare("random")
@@ -111,6 +117,30 @@ class SongSelectionTests(unittest.TestCase):
 
 
 class StableLiveMenuTests(unittest.TestCase):
+    def test_lost_menu_ack_is_followed_by_a_fresh_screenshot(self):
+        navigator, clock, frames = self.navigator(())
+        navigator.match = lambda f, n, area=None: (float(n == ("live_menu" if f is frames["menu"] else "home")), (0, 0))
+        navigator.device.screenshot.side_effect = [frames["unknown"]] * 2 + [frames["menu"]] * 2
+        navigator.device.tap.side_effect = RuntimeError("点击回执丢失")
+        with patch('time.monotonic', side_effect=lambda: clock.now), \
+                patch('time.sleep', side_effect=lambda t: setattr(clock, 'now', clock.now+t)):
+            self.assertIs(navigator.wait_stable_live_menu(), frames["menu"])
+        navigator.device.tap.assert_called_once_with(1194, 649)
+
+    def test_solo_button_retries_only_on_two_confirmed_menu_frames(self):
+        navigator, clock, frames = self.navigator(())
+        target = object()
+        navigator._check_title_screen = Mock()
+        navigator.device.screenshot.side_effect = [frames['menu'], frames['hud'], frames['menu'],
+                                                   frames['menu'], target]
+        match = navigator.match
+        navigator.match = lambda f, n, *a: ((float(n == 'song_select'), (0, 0))
+                                             if f is target else match(f, n, *a))
+        with patch('time.monotonic', side_effect=lambda: clock.now), \
+                patch('time.sleep', side_effect=lambda t: setattr(clock, 'now', clock.now+t)):
+            self.assertIs(navigator.wait('song_select', retry_solo=True), target)
+        navigator.device.tap.assert_called_once_with(722, 235)
+
     def test_confirmed_home_retries_ignored_live_entry_within_original_deadline(self):
         navigator, clock, frames = self.navigator(())
         home = np.full((720, 1280, 3), 110, np.uint8)
@@ -154,18 +184,33 @@ class StableLiveMenuTests(unittest.TestCase):
         self.assertEqual(navigator.device.screenshot.call_count, 2)
         navigator.device.tap.assert_not_called()
 
-    def test_ignored_home_entry_has_only_two_retries_without_extending_deadline(self):
+    def test_stuck_home_rechecks_and_continues_without_renewing_deadline_on_unconfirmed_restart(self):
         navigator, clock, _ = self.navigator(())
         home = np.full((720, 1280, 3), 110, np.uint8)
         navigator.device.screenshot.return_value = home
         navigator.device.screenshot.side_effect = None
         navigator.match = lambda frame, name, area=None: (float(name == 'home'), (0, 0))
+        navigator.restart_stalled_entry = Mock(return_value=False)
         with patch('project_sekai.navigator.time.monotonic', side_effect=lambda: clock.now), \
                 patch('project_sekai.navigator.time.sleep', side_effect=lambda seconds: setattr(clock, 'now', clock.now + seconds)), \
                 self.assertRaises(TimeoutError):
             navigator.wait_stable_live_menu(timeout=20.)
-        self.assertEqual(navigator.device.tap.call_count, 2)
+        navigator.restart_stalled_entry.assert_called_once_with("home")
+        self.assertGreater(navigator.device.tap.call_count, 3)
         self.assertLessEqual(clock.now, 20.)
+
+    def test_three_popups_then_live_menu_on_fourth_tap(self):
+        navigator, clock, frames = self.navigator(())
+        home = frames["unknown"]
+        navigator.match = lambda frame, name, area=None: (
+            float((frame is home and name == "home") or (frame is frames["menu"] and name == "live_menu")), (0, 0))
+        navigator.device.screenshot.side_effect = lambda: frames["menu"] if navigator.device.tap.call_count >= 4 else home
+        navigator.tap(1194, 649, "主页 Live")
+        with patch("project_sekai.navigator.time.monotonic", side_effect=lambda: clock.now), \
+                patch("project_sekai.navigator.time.sleep", side_effect=lambda t: setattr(clock, "now", clock.now + t)):
+            self.assertIs(navigator.wait_stable_live_menu(), frames["menu"])
+        self.assertEqual(navigator.device.tap.call_count, 4)
+        navigator.device.checked_shell.assert_not_called()
 
     def test_unknown_frame_resets_stability_and_stop_interrupts_before_input(self):
         navigator, clock, _ = self.navigator(('menu', 'unknown', 'menu', 'menu'))

@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from project_sekai.maa_device import MaaDevice
+from project_sekai.device import DeviceReadError
 
 
 class MaaDeviceScreenshotTests(unittest.TestCase):
@@ -57,6 +58,72 @@ class MaaDeviceScreenshotTests(unittest.TestCase):
                 job.get.return_value = np.zeros((360, 640, 3), np.uint8)
                 with self.assertRaisesRegex(RuntimeError, '1280×720'):
                     device.screenshot()
+
+    @patch("project_sekai.maa_device._bind_shell_api")
+    def test_ad_hierarchy_uses_private_temporary_file_and_checked_result(self, _bind):
+        device, job = self.device("0")
+        device.controller.post_shell.return_value = job
+        job.get.return_value = "<hierarchy/>"
+        self.assertEqual(device.ad_hierarchy(), "<hierarchy/>")
+        job.get.reset_mock()
+        job.succeeded = False
+        with self.assertRaises(DeviceReadError):
+            device.ad_hierarchy()
+        job.get.assert_not_called()
+        commands = device.controller.post_shell.call_args_list
+        self.assertEqual(len(commands), 2)
+        self.assertNotEqual(commands[0], commands[1])
+        for call in commands:
+            command, timeout = call.args
+            self.assertEqual(timeout, 5000)
+            self.assertRegex(command, r"umask 077; d=/data/local/tmp/maapjsk_ad_[a-f0-9]{32};")
+            self.assertIn('timeout 4 uiautomator dump "$d/view.xml"', command)
+            self.assertIn('rm -f "$d/view.xml"; rmdir "$d"', command)
+            self.assertIn("head -c 262145", command)
+        device.controller.post_screencap.assert_not_called()
+
+    @patch("project_sekai.maa_device._bind_shell_api")
+    def test_ad_hierarchy_wait_keeps_room_for_controller_and_cleanup(self, _bind):
+        device, job = self.device("1")
+        device.controller.post_shell.return_value = job
+        job.get.return_value = "MAAPJSK_UI_PENDING"
+        for read, flags in ((device.ad_hierarchy, ""), (device.ad_compact_hierarchy, " --compressed")):
+            with self.subTest(flags=flags):
+                self.assertIsNone(read())
+                command, timeout = device.controller.post_shell.call_args.args
+                self.assertEqual(timeout, 5000)
+                self.assertIn(f'timeout 4 uiautomator dump{flags} "$d/view.xml"', command)
+                self.assertIn('rm -f "$d/view.xml"; rmdir "$d"', command)
+                device.controller.post_screencap.assert_not_called()
+
+    def test_ad_system_reads_are_bounded_and_do_not_control_the_game(self):
+        device, _ = self.device("1")
+        device.checked_shell = Mock(side_effect=["stack", "views", "present\n", "absent\r\n", "", "permission denied"])
+        self.assertEqual(device.ad_activity_stack(), "stack")
+        self.assertEqual(device.ad_activity_views(), "views")
+        for expected in (True, False, None, None):
+            self.assertIs(device.ad_webview_debug_available(), expected)
+        commands = [call.args[0] for call in device.checked_shell.call_args_list]
+        self.assertIn("dumpsys activity activities", commands[0])
+        self.assertIn("topResumedActivity", commands[0])
+        self.assertIn("head -c 262145", commands[0])
+        self.assertIn("dumpsys activity top", commands[1])
+        self.assertIn("View Hierarchy:", commands[1])
+        self.assertIn("head -c 524289", commands[1])
+        self.assertIn("pidof com.sega.pjsekai", commands[2])
+        self.assertIn("webview_devtools_remote_", commands[2])
+        self.assertNotRegex(" ".join(commands), r"force-stop|am start|input |adb |forward |setprop|screencap")
+        device.controller.post_screencap.assert_not_called()
+
+    def test_ad_hierarchy_busy_sentinel_is_distinct_from_a_failed_shell_job(self):
+        device, _ = self.device("1")
+        device.checked_shell = Mock(return_value="MAAPJSK_UI_PENDING\r\n")
+        self.assertIsNone(device.ad_hierarchy())
+        command = device.checked_shell.call_args.args[0]
+        self.assertIn("else echo MAAPJSK_UI_PENDING; fi", command)
+        device.checked_shell.return_value = '<hierarchy text="MAAPJSK_UI_PENDING"/>'
+        self.assertEqual(device.ad_hierarchy(), device.checked_shell.return_value)
+        device.controller.post_screencap.assert_not_called()
 
 
 if __name__ == '__main__':

@@ -15,6 +15,8 @@ using System.Threading.Tasks;
 
 namespace MFAAvalonia.ViewModels.UsersControls.Settings;
 
+internal enum ChartSyncOutcome { Failed, Updated, UseLocalOnce }
+
 public static class ChartCatalogMaintenance
 {
     // 所有实例共用一个本地谱面库；维护时阻止新任务进入，停止任务仍可照常使用。
@@ -121,20 +123,20 @@ public sealed partial class ChartCatalogSettingsUserControlModel : ViewModelBase
     [RelayCommand]
     private Task CheckRecentAsync() => RunSyncAsync(checkRecent: true);
 
-    internal Task<bool> RunAutomaticSyncAsync(CancellationToken token, MFAAvalonia.Extensions.MaaFW.MaaProcessor? owner) => RunSyncAsync(false, true, token, owner);
+    internal Task<ChartSyncOutcome> RunAutomaticSyncAsync(CancellationToken token, MFAAvalonia.Extensions.MaaFW.MaaProcessor? owner) => RunSyncAsync(false, true, token, owner);
 
-    private async Task<bool> RunSyncAsync(bool checkRecent, bool automatic = false, CancellationToken token = default,
+    private async Task<ChartSyncOutcome> RunSyncAsync(bool checkRecent, bool automatic = false, CancellationToken token = default,
         MFAAvalonia.Extensions.MaaFW.MaaProcessor? owner = null)
     {
         if (!automatic && Instances.InstanceTabBarViewModel.Tabs.Any(tab => tab.IsRunning))
         {
             StatusText = "请先停止所有演出任务，再同步谱面。";
-            return false;
+            return ChartSyncOutcome.Failed;
         }
         if (!(automatic ? MaaPjskMaintenance.TryBeginPreparation(owner) : ChartCatalogMaintenance.TryBegin()))
         {
             StatusText = "另一个谱面同步操作正在进行。";
-            return false;
+            return ChartSyncOutcome.Failed;
         }
         IsSyncing = true;
         _automaticProgress = automatic && owner is not null
@@ -183,7 +185,8 @@ public sealed partial class ChartCatalogSettingsUserControlModel : ViewModelBase
                 0 => checkRecent ? "近期资源检查完成。" : "增量更新完成。",
                 2 => "同步已结束；部分资源更新失败，可再次同步重试，错误详情见下方。",
                 130 => "已取消；下次同步会复用已校验的下载。",
-                _ => $"同步失败（退出码 {_process.ExitCode}），原有谱面库可继续使用；详情见下方。"
+                _ => _progressLines.LastOrDefault(line => line.StartsWith("谱面同步失败：", StringComparison.Ordinal))
+                    ?? $"同步失败（退出码 {exitCode}）。{_progressLines.LastOrDefault()}"
             };
             if (exitCode is 0 or 2 && _runResult?.Value<int?>("exit_code") == exitCode
                 && _runResult["summary"] is JObject summary)
@@ -207,7 +210,7 @@ public sealed partial class ChartCatalogSettingsUserControlModel : ViewModelBase
             }
             if (automatic && !accepted && exitCode is 0 or 2)
             {
-                StatusText = "同步结果未能确认完整索引，演出未启动；下次启动将重试。";
+                StatusText = "无法确认本次更新的完整索引。";
                 completionType = NotificationType.Error;
                 completionTitle = "谱面同步失败";
             }
@@ -243,16 +246,55 @@ public sealed partial class ChartCatalogSettingsUserControlModel : ViewModelBase
             _automaticProgress = null;
             await RefreshAsync();
         }
+        // 只有本轮自动更新失败时等待选择。此时同步进程已退出，外层启动租约仍保护本轮任务。
+        if (automatic && completionType == NotificationType.Error && !_cancelRequested)
+        {
+            using var pending = CancellationTokenSource.CreateLinkedTokenSource(token, MaaPjskFirstLiveSync.ShutdownToken);
+            pending.Token.ThrowIfCancellationRequested();
+            owner?.AddLog(completionStatus);
+            var local = await ReadLocalCatalogAsync();
+            if (local is not null)
+            {
+                owner?.ViewModel?.SetCurrentTaskName("谱面更新失败，等待选择是否使用本地谱面");
+                await ConfirmLocalOnceAsync(completionStatus, local, pending.Token);
+                pending.Token.ThrowIfCancellationRequested();
+                return ChartSyncOutcome.UseLocalOnce;
+            }
+            completionStatus += Environment.NewLine + "没有可用的完整本地谱面索引，无法跳过更新。";
+        }
         // 完成通知属于本次进程结果；先清理进程、解锁并刷新，不用旧索引冒充本次成功。
         var notification = ShowCompletionAsync(completionType, completionTitle, completionStatus, completionStatistics);
         // 自动前置更新保留完成弹窗，但后续演出不依赖用户关闭它或已有弹窗。
         if (!automatic) await notification;
-        return accepted && !_cancelRequested && !token.IsCancellationRequested;
+        return accepted && !_cancelRequested && !token.IsCancellationRequested
+            ? ChartSyncOutcome.Updated : ChartSyncOutcome.Failed;
     }
 
     private static async Task<bool> VerifyCompleteManifestAsync(JObject config, JObject summary)
     {
         var manifest = JObject.Parse(await File.ReadAllTextAsync(Required(config, "manifest_path")));
+        return manifest["sync"]?.Value<string>("mode") == "incremental" && VerifyManifest(manifest, summary);
+    }
+
+    private static async Task<string?> ReadLocalCatalogAsync()
+    {
+        try
+        {
+            var config = await LoadConfigAsync();
+            var manifest = JObject.Parse(await File.ReadAllTextAsync(Required(config, "manifest_path")));
+            if (manifest["summary"] is not JObject summary || !VerifyManifest(manifest, summary)
+                || summary.Value<long>("charts") == 0) return null;
+            return $"本地有 {summary.Value<long>("songs_with_charts")} 首歌、{summary.Value<long>("charts")} 张谱面。";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
+            or Newtonsoft.Json.JsonException or InvalidOperationException or ArgumentException or OverflowException or FormatException)
+        {
+            return null;
+        }
+    }
+
+    private static bool VerifyManifest(JObject manifest, JObject summary)
+    {
         string[] difficulties = ["easy", "normal", "hard", "expert", "master", "append"];
         string[] counts = ["indexed_songs", "stored_songs", "songs_with_charts", "charts", "jackets", "skipped_unpublished",
             "added", "updated", "reused", "unchanged", "downloaded", "downloaded_bytes", "stale", "recoverable_errors", "fatal_errors"];
@@ -260,7 +302,7 @@ public sealed partial class ChartCatalogSettingsUserControlModel : ViewModelBase
             || manifest.Value<string>("server") != "jp" || manifest["scope"]?["song_ids"]?.Type != JTokenType.Null
             || manifest["scope"]?["difficulties"] is not JArray requested || requested.Count != 6
             || !requested.Values<string>().Order().SequenceEqual(difficulties.Order())
-            || manifest["sync"]?.Value<string>("mode") != "incremental"
+            || manifest["sync"]?.Value<string>("mode") is not ("incremental" or "check_recent" or "force")
             || manifest["songs"] is not JArray songs || manifest["summary"] is not JObject persisted
             || !JToken.DeepEquals(summary, persisted) || counts.Any(name => summary[name]?.Type != JTokenType.Integer
                 || summary.Value<long>(name) < 0) || summary.Value<long>("fatal_errors") != 0) return false;
@@ -273,6 +315,28 @@ public sealed partial class ChartCatalogSettingsUserControlModel : ViewModelBase
             && summary.Value<long>("recoverable_errors") == songs.Sum(song => ((JArray)song["errors"]!).Count);
     }
 
+    private static async Task ConfirmLocalOnceAsync(string error, string local, CancellationToken token)
+    {
+        var manager = Instances.DialogManager;
+        var choice = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var prompt = manager.CreateDialog().OfType(NotificationType.Warning).WithTitle("演出前谱面更新失败")
+            .WithContent(error + Environment.NewLine + Environment.NewLine + local
+                + "跳过后仅本次任务队列使用本地谱面，下次启动任务时会重新更新。缺失或校验失败的谱面无法演奏。")
+            .WithActionButton("停止任务", _ => choice.TrySetResult(false), true, "Basic")
+            .WithActionButton("跳过本次更新，继续启动", _ => choice.TrySetResult(true), true);
+        prompt.SetOnDismissed(_ => choice.TrySetResult(false));
+        try
+        {
+            await ShowWhenAvailableAsync(manager, prompt, token);
+            if (!await choice.Task.WaitAsync(token)) throw new OperationCanceledException("已停止本次启动。");
+        }
+        finally
+        {
+            // 停止或退出时只撤回自己的提示，不影响先前的其他弹窗。
+            manager.TryDismissDialog(prompt.Dialog);
+        }
+    }
+
     private static async Task ShowCompletionAsync(NotificationType completionType, string completionTitle,
         string completionStatus, string? completionStatistics)
     {
@@ -281,9 +345,16 @@ public sealed partial class ChartCatalogSettingsUserControlModel : ViewModelBase
             .WithContent(completionStatus + Environment.NewLine
                 + (completionStatistics ?? "本次新增、更新、复用及失败数量未取得；上次完整索引统计见页面。"))
             .WithActionButton("确定", _ => { }, true, "Basic");
+        try { await ShowWhenAvailableAsync(manager, completion, MaaPjskFirstLiveSync.ShutdownToken); }
+        catch (OperationCanceledException) { }
+    }
+
+    private static async Task ShowWhenAvailableAsync(ISukiDialogManager manager, SukiDialogBuilder completion, CancellationToken token)
+    {
         // 已有弹窗不能吞掉完成结果；等其关闭后显示同一个完成弹窗，不重复创建或打断现有提示。
         while (true)
         {
+            token.ThrowIfCancellationRequested();
             var dismissed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             SukiDialogManagerEventHandler onDismissed = (_, _) => dismissed.TrySetResult();
             manager.OnDialogDismissed += onDismissed;
@@ -291,8 +362,7 @@ public sealed partial class ChartCatalogSettingsUserControlModel : ViewModelBase
             {
                 if (completion.TryShow())
                     break;
-                try { await dismissed.Task.WaitAsync(MaaPjskFirstLiveSync.ShutdownToken); }
-                catch (OperationCanceledException) { return; }
+                await dismissed.Task.WaitAsync(token);
             }
             finally
             {

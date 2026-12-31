@@ -54,12 +54,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<项目完整路径>\script
 
 仅部署时使用 `-StageOnly`，不会打开窗口；本项目 MFA 必须先关闭，其他项目的 MFA 可以继续运行。普通启动仍检查 MFA 互斥。`-VerifyAdbEndpoint` 仅供诊断保存的连接端点，正常启动不需要；不修改 PATH、PowerShell Profile 或创建额外命令入口。
 
+开发版启动从本机进程表核对同名 MFA 的路径，无法确认归属时中止部署。Windows 上 Agent 首次导入 `platform` 时采用 Python 的无 WMI 兼容路径，避免系统查询阻塞 MaaFramework 注册。这个选择只影响当前 Agent 进程，不修改系统服务或 Python 安装。
+
 ## 验证
 
 Python 逻辑先跑受影响测试。涉及任务入口、恢复、持久化、Native 或核心生命周期时执行完整回归；Native 改动先构建，MFA 页面另跑离屏检查。
 
 ```powershell
 & $pjskPython -X utf8 -m unittest discover -s tests -v
+dotnet run --project tests/MuMuShutdownSmoke -c Release
 dotnet run --project tests/MfaChartSettingsSmoke/MfaChartSettingsSmoke.csproj -c Release -r win-x64 -- $pjskPython '.local/chart-settings/settings-offscreen.png'
 git diff --check
 ```

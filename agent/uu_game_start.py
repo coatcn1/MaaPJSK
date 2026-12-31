@@ -28,7 +28,7 @@ def create_workflow(context, root):
     device = MaaDevice(context.tasker.controller)
     config = Path(os.environ.get("MAAPJSK_TEMPLATE_CONFIG", root / "config/maapjsk-templates.json"))
     navigator = Navigator(device, config, stop_requested=stopping)
-    login = GameLogin(device, navigator, root / "debug/game-login-runs",
+    login = GameLogin(device, navigator, root / "debug/game-login-runs", startup=True,
                       stop_requested=stopping, log_message=lambda text: visible_log(context, text),
                       ocr=LineOcr(root / "resource/models/song_title_ocr"))
     return UuGameStart(login)

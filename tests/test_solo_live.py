@@ -412,7 +412,7 @@ class SoloTests(unittest.TestCase):
 
     def test_date_update_notice_requires_modal_two_exact_lines_and_no_hud(self):
         workflow = SoloLive.__new__(SoloLive)
-        workflow.navigator = SimpleNamespace(templates={'life_hud': None}, threshold=.83,
+        workflow.navigator = SimpleNamespace(templates={'life_hud': None, 'playing': None}, threshold=.83,
                                             match=Mock(return_value=(0., (0, 0))))
         workflow.ocr = Mock()
         workflow.ocr.read.side_effect = [Reading('日付が更新されました。', .99), Reading('タイトルに戻ります。', .99)]
@@ -493,7 +493,7 @@ class SoloTests(unittest.TestCase):
         self.install_search_ocr(workflow, [Reading('确定', .99),
                                        Reading('Ready Steady', .99), Reading('确定', .99),
                                        Reading('Ready Steady', .99), Reading('确定', .99)])
-        workflow.device.controller.post_input_text.return_value.wait.return_value.succeeded = True
+        workflow.device.controller.post_input_text.return_value.succeeded = True
         workflow.submit_song_search('Ready Steady')
         workflow.device.controller.post_input_text.assert_called_once_with('ReadySteady')
         self.assertEqual(workflow.last_report['search_query'], 'ReadySteady')
@@ -769,7 +769,7 @@ class SoloTests(unittest.TestCase):
         self.assertFalse(task['default_check'])
         cases = interface['option']['SoloChartLiveDifficulty']['cases']
         self.assertEqual([case['name'] for case in cases], ['EASY', 'NORMAL', 'HARD', 'EXPERT', 'MASTER', 'APPEND'])
-        self.assertEqual([t['name'] for t in interface['task'][:2]], ['UuGameStart', 'AutoLive'])
+        self.assertEqual([t['name'] for t in interface['task'][:3]], ['UuGameStart', 'ReturnHome', 'AutoLive'])
 
     def test_option_nodes_store_one_task_and_do_not_overwrite_other_options(self):
         context = SimpleNamespace(tasker=SimpleNamespace(stopping=False))
@@ -1740,13 +1740,30 @@ class SoloTests(unittest.TestCase):
         workflow.navigator._recover_and_verify.assert_not_called()
         self.assertEqual(report['bonus']['availability'],'sufficient')
 
-    def test_insufficient_bonus_with_recovery_disabled_does_not_lower_consumption(self):
-        workflow,report = self._availability_workflow([4])
-        with self.assertRaisesRegex(RuntimeError,'自动用药已关闭'):
-            workflow.ensure_bonus_available('off',1,report,Path('unused'))
+    def test_insufficient_bonus_without_drinks_continues_with_requested_consumption(self):
+        workflow, report = self._availability_workflow([2, 0, 5])
+        for available in (2, 0, 5):
+            with self.subTest(available=available):
+                workflow.ensure_bonus_available('off', 1, report, Path('unused'))
+                bonus = report['bonus']
+                self.assertEqual((bonus['consumption'], bonus['available_before']), (5, available))
+                self.assertEqual(bonus['availability'], 'sufficient' if available == 5 else 'insufficient_continue')
+                self.assertNotIn('recovery', report)
         workflow.navigator.tap.assert_not_called()
+        workflow.navigator._recover_and_verify.assert_not_called()
         workflow.adjust_bonus_count.assert_not_called()
-        self.assertEqual(report['bonus']['consumption'],5)
+
+    def test_no_drinks_does_not_bypass_unconfirmed_batch_or_unknown_bonus(self):
+        workflow, report = self._availability_workflow([2])
+        workflow.navigator.recovery_evidence = {'status': 'started', 'ok_requested': True}
+        with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(RuntimeError, '未确认'):
+            workflow.ensure_bonus_available('off', 1, report, Path(directory))
+        self.assertTrue(report['recovery']['inherited_pending_batch'])
+        workflow.navigator.recovery_evidence = None
+        workflow.wait_available_bonus.side_effect = RuntimeError('当前体力未稳定确认')
+        with self.assertRaisesRegex(RuntimeError, '未稳定确认'):
+            workflow.ensure_bonus_available('off', 1, report, Path('unused'))
+        workflow.navigator.tap.assert_not_called()
 
     def test_recovery_automatically_covers_next_round_and_ignores_legacy_bottles(self):
         for mode, bottles, after in [('small',3,5),('large',1,12)]:

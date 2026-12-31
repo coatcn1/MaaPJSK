@@ -8,6 +8,8 @@ from uuid import uuid4
 import cv2
 
 from .diagnostics import make_directory, write_json
+from .device import navigation_read, navigation_request
+from .navigator import ENTRY_RESTART_AFTER
 from .uu_game_start import GAME, focused_app
 from .virtual_live_pages import VirtualPages
 
@@ -56,7 +58,8 @@ class VirtualLive:
 
     def sample(self):
         self.check()
-        frame = self.device.screenshot()
+        frame = navigation_read(self.device.screenshot, check_stop=self.check,
+                                retry_log=self.log, pause=self.pause)
         self.check()
         if frame.shape[:2] != (720, 1280):
             raise RuntimeError("虚拟演出要求横屏 1280×720")
@@ -85,13 +88,20 @@ class VirtualLive:
         if not guard(self.sample()):
             raise RuntimeError(f"{kind}前界面已变化，停止操作")
         self.foreground()
-        self.device.tap(*point)
+        if kind in {"open_live", "open_virtual"}:
+            navigation_request(lambda: self.device.tap(*point), self.log)
+        else:
+            self.device.tap(*point)
         self.event(kind)
         self.pause(.55)
 
     def until(self, advance):
+        notice_at = self.clock() + 300
         while (delay := self.remaining() - advance) > 0:
             self.check()
+            if self.clock() >= notice_at:
+                self.log(f"预约仍在等待，约 {int(delay)} 秒后开始入场准备")
+                notice_at = self.clock() + 300
             self.pause(min(30., delay))
         self.check()
 
@@ -151,13 +161,29 @@ class VirtualLive:
         if page == "receipt":
             self.tap((636, 501), p.reward, "previous_receipt")
             frame, page = self.wait(lambda f: "home" if p.location(f) == "home" else None, "游戏主页")
-        if page == "home":
-            self.tap((1194, 649), lambda f: p.location(f) == "home", "open_live")
-            self.wait(lambda f: p.live_menu(f) or None, "演出菜单")
-            page = "menu"
-        if page == "menu":
-            self.tap((748, 587), p.live_menu, "open_virtual")
-            page = "list"
+        # 主页与菜单都可能吞掉点击。只有实际切页才换操作，重登不能推迟预约或重复入场确认。
+        if page in {"home", "menu"}:
+            end = min(self.open_at, self.clock() + 18)
+            requests = {"home": 0, "menu": 0}
+            restarted = False
+            while page in requests:
+                if self.clock() >= end:
+                    raise TimeoutError("虚拟演出入口持续无响应")
+                if requests[page] >= ENTRY_RESTART_AFTER and not restarted and self.remaining() > 60:
+                    restarted = True
+                    entry = "home" if page == "home" else "live_menu"
+                    if self.login.navigator.restart_stalled_entry(entry, deadline=self.open_at):
+                        self.event("entry_restarted")
+                        end = min(self.open_at, self.clock() + 18)
+                else:
+                    requests[page] += 1
+                    if page == "home":
+                        self.tap((1194, 649), lambda f: p.location(f) == "home", "open_live")
+                    else:
+                        self.tap((748, 587), p.live_menu, "open_virtual")
+                _, page = self.wait(p.location, "演出菜单或虚拟演出列表", end - self.clock())
+            if page not in {"list", "lobby", "stage"}:
+                raise RuntimeError("虚拟演出入口页面已变化，未继续入场")
         if page == "list":
             self.select_show()
             self.room()

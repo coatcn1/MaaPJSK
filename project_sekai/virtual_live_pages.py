@@ -6,6 +6,8 @@ import unicodedata
 import cv2
 import numpy as np
 
+from .login_popup import additional_data_size
+
 
 def normalized(text):
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
@@ -85,11 +87,7 @@ class VirtualPages:
         return False
 
     def download(self, frame):
-        return (self.read(frame, (683, 521, 835, 558)) == "ダウンロード"
-                and self.read(frame, (457, 522, 590, 559)) == "キャンセル"
-                and re.fullmatch(r"追加データ[\d.]+[KMG]Bをダウンロードします。?",
-                                 self.read(frame, (413, 254, 874, 293))) is not None
-                and self.read(frame, (523, 282, 757, 319)) == "よろしいですか?")
+        return additional_data_size(frame, self.read) is not None
 
     def enter_prompt(self, frame):
         return (self.read(frame, (502, 304, 775, 342)) == "ライブ会場に入場します。"

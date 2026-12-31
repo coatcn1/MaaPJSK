@@ -28,16 +28,24 @@ foreach ($path in @($sourceExe, $Python, $templateConfig)) {
 
 $agentBinarySource = Join-Path $RuntimeSource 'libs\MaaAgentBinary'
 if (-not (Test-Path -LiteralPath $agentBinarySource -PathType Container)) {
-    $agentBinarySource = & $Python -c 'from pathlib import Path; from maa.controller import AdbController; print(Path(AdbController.AGENT_BINARY_PATH).resolve())'
+    $agentBinarySource = & $Python -c 'import sys; sys.modules[''_wmi''] = None; from pathlib import Path; from maa.controller import AdbController; print(Path(AdbController.AGENT_BINARY_PATH).resolve())'
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $agentBinarySource -PathType Container)) {
         throw '缺少 MaaFramework 输入运行文件，请先安装项目 Python 依赖。'
     }
 }
 
+# WMI 无响应时也必须核实进程归属。直接读取本机进程表；同名实例路径不可读时拒绝部署。
+$mfaProcesses = @(Get-Process -ErrorAction Stop | Where-Object {
+    $_.ProcessName -in @('MaaBanGDream', 'MFAAvalonia')
+} | ForEach-Object {
+    $executable = $_.Path
+    if (-not $executable) { throw "无法核实 MFA 实例路径（PID $($_.Id)），已停止部署。" }
+    [PSCustomObject]@{ ProcessId = $_.Id; ExecutablePath = $executable }
+})
 if (-not $StageOnly) {
     # 纯部署不启动控制器；其他项目的运行实例不妨碍更新本项目文件。
-    $otherProcesses = @(Get-CimInstance Win32_Process -Filter "Name = 'MaaBanGDream.exe' OR Name = 'MFAAvalonia.exe'" | Where-Object {
-        $_.ExecutablePath -and (Split-Path -Parent $_.ExecutablePath) -ine $targetRoot
+    $otherProcesses = @($mfaProcesses | Where-Object {
+        (Split-Path -Parent $_.ExecutablePath) -ine $targetRoot
     })
     if ($otherProcesses.Count -gt 0) {
         $details = ($otherProcesses | ForEach-Object { "PID $($_.ProcessId): $($_.ExecutablePath)" }) -join '; '
@@ -45,8 +53,8 @@ if (-not $StageOnly) {
     }
 }
 
-$current = @(Get-CimInstance Win32_Process -Filter "Name = 'MaaBanGDream.exe' OR Name = 'MFAAvalonia.exe'" | Where-Object {
-    $_.ExecutablePath -and (Split-Path -Parent $_.ExecutablePath) -ieq $targetRoot
+$current = @($mfaProcesses | Where-Object {
+    (Split-Path -Parent $_.ExecutablePath) -ieq $targetRoot
 })
 if ($current.Count -gt 0) {
     if ($StageOnly) { throw 'MaaPJSK 的 MFA 已运行；请先停止任务并关闭程序后重新部署。' }
@@ -97,6 +105,7 @@ $settings.NoAutoStart = 'True'
 $settings | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $settingsPath -Encoding UTF8
 Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\server.py') -Destination $agentTarget -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\uu_game_start.py') -Destination $agentTarget -Force
+Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\return_home.py') -Destination $agentTarget -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\auto_live.py') -Destination $agentTarget -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\solo_live.py') -Destination $agentTarget -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\cooperative_live.py') -Destination $agentTarget -Force

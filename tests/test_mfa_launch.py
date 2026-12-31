@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -12,6 +13,32 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @unittest.skipUnless(shutil.which("powershell"), "需要 PowerShell 检查部署进程门禁")
 class MfaLaunchTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "需要 Windows Agent 入口")
+    def test_agent_registers_mysekai_without_wmi_and_restores_imports(self):
+        probe = """import runpy, sys
+from pathlib import Path
+server = Path(sys.argv[1])
+sys.path.insert(0, str(server.parent))
+sys.modules.pop('platform', None)
+sys.modules.pop('_wmi', None)
+class BlockWmi:
+    def find_spec(self, name, *args):
+        if name == '_wmi':
+            raise AssertionError('尝试访问 WMI')
+sys.meta_path.insert(0, BlockWmi())
+loaded = runpy.run_path(str(server), run_name='agent_probe')
+import platform
+assert platform.system() == 'Windows'
+assert platform.machine()
+assert '_wmi' not in sys.modules
+assert 'mysekai' in loaded
+"""
+        with tempfile.TemporaryDirectory() as cwd:
+            result = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", probe,
+                                     str(ROOT / "agent/server.py")], cwd=cwd,
+                                    capture_output=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def probe_launch_environment(self, easing=None, hidden_chain=None, trace_contacts=None, *, title_gray=None,
                                  gold_pair=None, single_follower=None, blue_context=None, standalone_flick=None,
                                  shared_cover=None, tap_fit=None, portable=False):
@@ -139,10 +166,10 @@ $ErrorActionPreference = 'Stop'
 $targetRoot = 'D:\TestWorkspace\MaaPJSK\.local\mfa-generic'
 $StageOnly = PJSK_STAGE_ONLY
 $pjskFakeProcesses = ConvertFrom-Json -InputObject 'PJSK_FAKE_PROCESSES'
-function Get-CimInstance { return $pjskFakeProcesses }
+function Get-Process { return $pjskFakeProcesses }
 $pjskAst = [System.Management.Automation.Language.Parser]::ParseFile('PJSK_SCRIPT_PATH', [ref]$null, [ref]$null)
 $pjskGuards = @($pjskAst.EndBlock.Statements | Where-Object {
-    $_.Extent.Text -match 'Get-CimInstance|otherProcesses.Count|current.Count'
+    $_.Extent.Text -match 'Get-Process|\$mfaProcesses|otherProcesses.Count|current.Count'
 })
 if ($pjskGuards.Count -lt 3) { throw '没有找到实际启动脚本的进程门禁' }
 $pjskCode = ($pjskGuards | ForEach-Object { $_.Extent.Text }) -join "`n"
@@ -162,10 +189,18 @@ try {
         return json.loads(result.stdout.splitlines()[-1])
 
     def foreign_process(self):
-        return {"ProcessId": 321, "ExecutablePath": r"D:\OtherWorkspace\MFA\MaaBanGDream.exe"}
+        return {"Id": 321, "ProcessName": "MaaBanGDream", "Path": r"D:\OtherWorkspace\MFA\MaaBanGDream.exe"}
 
     def own_process(self):
-        return {"ProcessId": 123, "ExecutablePath": r"D:\TestWorkspace\MaaPJSK\.local\mfa-generic\MFAAvalonia.exe"}
+        return {"Id": 123, "ProcessName": "MFAAvalonia",
+                "Path": r"D:\TestWorkspace\MaaPJSK\.local\mfa-generic\MFAAvalonia.exe"}
+
+    def test_unreadable_mfa_path_stops_staging_but_other_processes_are_ignored(self):
+        other = {"Id": 321, "ProcessName": "unrelated", "Path": None}
+        self.assertTrue(self.check_guard(False, [other])["allowed"])
+        result = self.check_guard(True, [dict(self.own_process(), Path=None)])
+        self.assertFalse(result["allowed"])
+        self.assertIn("无法核实 MFA 实例路径", result["error"])
 
     def test_stage_only_allows_other_project_mfa(self):
         self.assertTrue(self.check_guard(True, [self.foreign_process()])["allowed"])

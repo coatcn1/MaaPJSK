@@ -9,6 +9,7 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
+from project_sekai.device import DeviceReadError
 from project_sekai.navigator import Navigator
 
 
@@ -39,7 +40,7 @@ class ResultNavigationTests(unittest.TestCase):
         self.assertTrue(cv2.imwrite(str(root / "home.png"), pattern))
         (root / "config.json").write_text(json.dumps({"threshold": 0.95, "templates": {"home": "home.png"}}), encoding="utf-8")
         self.config = root / "config.json"
-        self.unknown = np.zeros((80, 120, 3), dtype=np.uint8)
+        self.unknown = np.full((80, 120, 3), 110, dtype=np.uint8)
         self.home = self.unknown.copy()
         self.home[30:50, 40:60] = pattern
 
@@ -77,6 +78,45 @@ class ResultNavigationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "ESC 返回次数=2"):
                 navigator.return_to_home(max_backs=2)
         self.assertEqual(device.backs, 2)
+
+    def test_home_read_retry_never_replays_a_back(self) -> None:
+        device = FakeDevice([])
+        navigator = Navigator(device, self.config)
+        with patch.object(device, "screenshot", side_effect=[
+                DeviceReadError(), self.unknown, DeviceReadError(), self.home, self.home]), \
+                patch("project_sekai.navigator.time.sleep"):
+            navigator.return_to_home()
+        self.assertEqual(device.backs, 1)
+
+    def test_transition_never_uses_the_back_budget(self) -> None:
+        device = FakeDevice([np.zeros_like(self.home), np.full_like(self.home, 255), self.home, self.home])
+        navigator = Navigator(device, self.config)
+        with patch("project_sekai.navigator.time.sleep"):
+            navigator.return_to_home(max_backs=0)
+        self.assertEqual(device.backs, 0)
+
+    def test_home_retry_stops_after_three_failures_or_user_stop(self) -> None:
+        for stop in (False, True):
+            with self.subTest(stop=stop):
+                device = FakeDevice([])
+                navigator = Navigator(device, self.config)
+                with patch.object(device, "screenshot", side_effect=DeviceReadError()) as capture, \
+                        patch("project_sekai.navigator.time.sleep"):
+                    navigator.stop_requested = lambda stop=stop, capture=capture: stop and capture.called
+                    with self.assertRaises(InterruptedError if stop else DeviceReadError):
+                        navigator.return_to_home()
+                    self.assertEqual(capture.call_count, 1 if stop else 3)
+                self.assertEqual(device.backs, 0)
+
+    def test_hud_on_home_recheck_is_not_dismissed_with_back(self) -> None:
+        device = FakeDevice([self.home, self.unknown])
+        navigator = Navigator(device, self.config)
+        navigator.templates["life_hud"] = self.unknown[:20, :20]
+        navigator.match = lambda frame, name, *area: (float(
+            (name == "home" and frame is self.home) or (name == "life_hud" and frame is self.unknown)), (0, 0))
+        with patch("project_sekai.navigator.time.sleep"), self.assertRaisesRegex(RuntimeError, "演奏"):
+            navigator.return_to_home()
+        self.assertEqual(device.backs, 0)
 
     def test_home_fallback_does_not_interrupt_live(self) -> None:
         device = FakeDevice([self.unknown])

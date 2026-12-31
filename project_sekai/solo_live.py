@@ -21,10 +21,12 @@ from .chart_player import ChartPlayer, StartAnchor, compile_touches, first_note_
 from .calibration import verify_profile_anchor
 from .life_monitor import LifeDepleted, LifeGuard, ZeroLifeTemplate
 from .failure_retry import FailureRetryBudget
+from .device import controller_job
 from .live_end import LIFE_HUD_AREA, LiveEndGuard, blank_transition, input_finished, release_finished
 from .game_login import GameLogin
+from .login_popup import date_update_notice, date_update_ok
 from .game_timing import GameTimingTemplates
-from .navigator import Navigator, read_available_bonus, recovery_bottles
+from .navigator import Navigator, read_available_bonus, recovery_bottles, request_live_entry
 from .ocr import LineOcr, Reading
 from .performance_trace import PerformanceTrace
 from .song_identity import SongMatcher, normalize_title, write_image
@@ -328,7 +330,7 @@ class SoloLive:
         if self.native_search_text_present(frame):
             raise RuntimeError("原生搜索编辑框并非空白，拒绝重复输入")
         self.navigator._check_stop()
-        if not self.device.controller.post_input_text(query).wait().succeeded:
+        if not controller_job(self.device, "post_input_text", query).succeeded:
             raise RuntimeError("歌曲搜索文本输入失败")
         self.wait_search_submission(title)
         self.navigator._check_stop()
@@ -456,10 +458,10 @@ class SoloLive:
 
     def open_song_select(self):
         self.navigator.return_to_home()
-        self.navigator.tap(1194, 649, "主页 Live")
+        request_live_entry(self.navigator, 1194, 649, "主页 Live")
         self.navigator.wait_stable_live_menu()
-        self.navigator.tap(722, 235, "单人 Live")
-        return self.navigator.wait("song_select")
+        request_live_entry(self.navigator, 722, 235, "单人 Live")
+        return self.navigator.wait("song_select", retry_solo=True)
 
     def wait_preparation(self):
         return self.navigator.wait("prepare")
@@ -698,9 +700,12 @@ class SoloLive:
             if pending_batch:
                 _write_json(directory / "report.json", report)
             return
+        if mode == "off" and not pending_batch:
+            # 保留游戏消耗设置，实际扣除由游戏决定。协力恢复只对需要处理的缺口等待。
+            report["bonus"]["availability"] = "insufficient_continue"
+            self.log(f"当前体力 {available}，每局设置 {consumption}，自动用药已关闭，继续演出")
+            return
         report["bonus"]["availability"] = "insufficient"
-        if mode == "off":
-            raise RuntimeError(f"当前体力 {available}，每局需要 {consumption}；自动用药已关闭，请补充体力或修改任务设置")
         if pending_batch:
             _write_json(directory / "report.json", report)
             raise RuntimeError("本任务先前已请求批量用药但到账未确认，请用户处理；不追加或重复整批")
@@ -1583,29 +1588,10 @@ class SoloLive:
                                       "lateness_ms_max": max(player.lateness, default=0) * 1000}
 
     def date_update_notice(self, frame):
-        if blank_transition(frame) or 'life_hud' not in self.navigator.templates:
-            return None
-        hsv = cv2.cvtColor(frame[220:500, 220:1100], cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, (0, 0, 225), (179, 25, 245))
-        _, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        modal = next((row for row in stats[1:]
-                      if abs(row[0] - 31) <= 8 and abs(row[1] - 28) <= 8
-                      and abs(row[2] - 778) <= 16 and abs(row[3] - 224) <= 16
-                      and row[4] >= row[2] * row[3] * .86), None)
-        if modal is None:
-            return None
-        if (self.navigator.match(frame, 'playing')[0] >= self.navigator.threshold
-                or self.navigator.match(frame, 'life_hud', LIFE_HUD_AREA)[0] >= self.navigator.threshold):
-            return None
-        # 只在结算的已知中部弹窗几何成立后读固定两行；普通结算与开场不追加 OCR。
-        updated = self.ocr.read(frame, (510, 306, 778, 337))
-        title = self.ocr.read(frame, (520, 335, 774, 365))
-        if (updated.confidence < .85 or title.confidence < .85
-                or normalize_title(updated.text) != normalize_title('日付が更新されました。')
-                or normalize_title(title.text) != normalize_title('タイトルに戻ります。')):
-            return None
-        return {'updated': asdict(updated), 'return_to_title': asdict(title),
-                'modal_box': [int(modal[0] + 220), int(modal[1] + 220), int(modal[2]), int(modal[3])]}
+        return date_update_notice(frame, self.navigator, getattr(self, "ocr", None))
+
+    def date_update_ok(self, frame):
+        return date_update_ok(frame, self.ocr)
 
     @staticmethod
     def can_recover_settlement(report):
@@ -1622,6 +1608,52 @@ class SoloLive:
                 stop_requested=self.stop_requested, log_message=self.log, ocr=self.ocr)
             self._settlement_login_report = report
         return self.settlement_login
+
+    def recover_date_update(self, report, directory, deadline):
+        notice = report['date_update_notice']
+        if (not self.can_recover_settlement(report)
+                or report['end_detection'].get('life_seen_during_playback') is not True):
+            raise RuntimeError('游戏日期已更新，需要重新登录，缺少本局安全结束证明')
+        login = self.settlement_login_service(report)
+        login.safe_log('结算时游戏日期已更新，复核弹窗后等待标题页重新登录')
+        if not login.foreground():
+            raise RuntimeError('日更弹窗确认前游戏不在前台，停止结算输入')
+        # 保存证据和前台检查都可能跨越页面切换。只在新帧仍是原提示时点一次，之后不再补点或 BACK。
+        frame = self.device.screenshot()
+        self.navigator._check_stop()
+        if self.date_update_notice(frame) is not None:
+            if not self.date_update_ok(frame) or title_screen_visible(frame, self.navigator):
+                raise RuntimeError('日更弹窗的 OK 按钮未确认，停止结算输入')
+            if not login.foreground():
+                raise RuntimeError('日更弹窗点击前游戏已离开前台，停止结算输入')
+            login.check_stop()
+            if time.monotonic() >= deadline:
+                raise TimeoutError('日更弹窗复核超过结算期限')
+            notice['ok_requests'] = 1
+            self.device.tap(640, 424)
+            frame = None
+        # 标题可能淡入或短暂消失。只允许双帧标题进入共用登录，转场和未知页不得落回普通结算。
+        logged_in = False
+        while time.monotonic() < deadline:
+            self.navigator._check_stop()
+            if not logged_in and frame is not None and title_screen_visible(frame, self.navigator):
+                frame = self.recover_settlement_title(report, directory, TitleScreenDetected(frame), deadline)
+                logged_in = report.get('settlement_login', {}).get('status') == 'home_confirmed'
+            if frame is not None and (login.matches(frame, 'playing')
+                                      or self.navigator.match(frame, 'life_hud', LIFE_HUD_AREA)[0] >= self.navigator.threshold):
+                raise RuntimeError('日更恢复期间重新出现演奏画面，停止结算输入')
+            if (logged_in and login.matches(frame, 'home') and not login.known_notice(frame)
+                    and self.date_update_notice(frame) is None and login.foreground()):
+                login.check_stop()
+                if time.monotonic() >= deadline:
+                    break
+                report['requires_relogin'] = False
+                return frame
+            self.pause(min(.3, max(0., deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                break
+            frame = self.device.screenshot()
+        raise TimeoutError('日更后未在结算期限内确认标题登录和实际主页')
 
     def recover_settlement_title(self, report, directory, error, deadline):
         if not self.can_recover_settlement(report):
@@ -1673,32 +1705,31 @@ class SoloLive:
 
         def settlement_screenshot():
             try:
-                return self.screenshot()
+                frame = self.screenshot()
             except TitleScreenDetected as error:
-                return self.recover_settlement_title(report, directory, error, deadline)
+                frame = self.recover_settlement_title(report, directory, error, deadline)
 
-        def inspect_date_update(frame):
             if not release_finished({**report, 'playback': report.get('playback') or {}}):
                 date_frames.clear()
-                return False
+                return frame
             notice = self.date_update_notice(frame)
             if notice is None:
                 date_frames.clear()
-                return False
+                return frame
             date_frames.append(frame)
             if len(date_frames) < 2:
                 self.pause(.3)
-                return True
+                return None
             report.update(requires_relogin=True, requires_relogin_reason='game_date_updated_return_to_title',
                           requires_relogin_at=datetime.now().astimezone().isoformat(),
                           date_update_frame='date-update-confirmed.png')
-            report['date_update_notice'] = {**notice, 'confirmation_frames': 2,
+            report['date_update_notice'] = {**notice, 'confirmation_frames': 2, 'ok_requests': 0,
                                             'frames': ['date-update-first.png', 'date-update-confirmed.png']}
             report['result_status'] = 'recorded' if report.get('judgements') else 'unreadable'
-            # 当前释放已成立才写证据；日更必须人工重登，不能用结算安全像素或 BACK 关闭。
             write_image(directory / 'date-update-first.png', date_frames[0])
             write_image(directory / 'date-update-confirmed.png', date_frames[1])
-            raise RuntimeError('游戏日期已更新，需要重新登录；停止结算页面输入')
+            date_frames.clear()
+            return self.recover_date_update(report, directory, deadline)
 
         def require_current_release():
             if not release_finished({**report, 'playback': report.get('playback') or {}}):
@@ -1794,7 +1825,7 @@ class SoloLive:
 
         while time.monotonic() < deadline:
             frame = settlement_screenshot()
-            if inspect_date_update(frame):
+            if frame is None:
                 continue
             if wait_for_transition(frame):
                 continue
@@ -1843,7 +1874,7 @@ class SoloLive:
                 break
             confirmation = settlement_screenshot()
             step["rechecked_at_s"] = time.monotonic()
-            if inspect_date_update(confirmation):
+            if confirmation is None:
                 continue
             if wait_for_transition(confirmation):
                 continue

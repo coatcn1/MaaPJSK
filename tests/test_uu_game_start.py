@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -7,15 +8,20 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from agent import uu_game_start as agent
+from project_sekai.device import DeviceReadError
 from project_sekai.game_login import GameLogin
 from project_sekai.ocr import Reading
-from project_sekai.uu_game_start import GAME, UU, UuGameStart, UuPages, focused_app
+from project_sekai.uu_game_start import GAME, UU, UuGameStart, UuPages, focused_app, uu_acceleration_running
 
 
 ROOT = Path(__file__).resolve().parents[1]
 MAIN = "MainActivity"
 DETAIL = "BoostDetailActivity2"
 TITLE = "世界计划 彩色舞台! feat. 初音未来"
+SERVICE = """* ServiceRecord{abc u0 com.netease.uu/.vpn.UUVpnService3}
+    isForeground=true foregroundId=11 foregroundNoti=Notification(channel=accelerate flags=0x62)
+    startRequested=true delayedStop=false
+"""
 
 
 def local_games():
@@ -32,6 +38,19 @@ def active_game():
 
 
 class UuPageTests(unittest.TestCase):
+    def test_active_vpn_service_must_own_the_acceleration_notification(self):
+        self.assertTrue(uu_acceleration_running(SERVICE))
+        self.assertTrue(uu_acceleration_running(SERVICE.replace("/.vpn", "/com.netease.uu.vpn")))
+        for invalid in ("", SERVICE.replace("true", "false"), SERVICE.replace("accelerate", "other"),
+                        SERVICE.replace("accelerate", "accelerate-other"),
+                        SERVICE.replace("isForeground=true", "isForeground=false"),
+                        SERVICE.replace("startRequested=true", "startRequested=false"),
+                        SERVICE.replace("com.netease.uu/", "com.netease.uu.copy/"),
+                        SERVICE.replace("UUVpnService3", "OtherService"),
+                        SERVICE.replace("isForeground", "* ServiceRecord{x u0 other/.Service}\n isForeground")):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(uu_acceleration_running(invalid))
+
     def setUp(self):
         self.labels = {
             (32, 65): "本地游戏", (339, 183): "其他游戏", (339, 333): TITLE, (339, 483): TITLE,
@@ -109,6 +128,7 @@ class UuPageTests(unittest.TestCase):
 
 class StartTests(unittest.TestCase):
     def setUp(self):
+        self.service = ""
         self.clock = 0.
         self.package, self.activity = "app.lawnchair", "Launcher"
         self.device = device = Mock()
@@ -125,6 +145,8 @@ class StartTests(unittest.TestCase):
         self.clock += seconds
 
     def shell(self, command):
+        if command == "dumpsys activity services com.netease.uu":
+            return self.service
         if command == "dumpsys window":
             return f"mCurrentFocus=Window{{e3 u0 {self.package}/.{self.activity}}}"
         if command.startswith("pm path "):
@@ -154,6 +176,128 @@ class StartTests(unittest.TestCase):
         self.package, self.activity = UU, DETAIL
         self.workflow.run()
         self.device.tap.assert_called_once_with(951, 659)
+
+    def test_game_with_active_acceleration_only_checks_login_and_home(self):
+        self.package, self.activity, self.service = GAME, "UnityPlayerActivity", SERVICE
+        self.login.matches = Mock(side_effect=lambda frame, name: name == "home")
+        self.login.popup = Mock(return_value=None)
+        self.assertEqual(self.workflow.run()["phase"], "home_confirmed")
+        self.login.run.assert_called_once_with(wait_for_home=True)
+        self.assertFalse(any(c.args[0].startswith("monkey") for c in self.device.checked_shell.call_args_list))
+        self.device.tap.assert_not_called()
+        self.device.checked_back.assert_not_called()
+
+    def test_active_uu_never_takes_over_live_or_obscures_login_failure(self):
+        self.package, self.activity, self.service = GAME, "UnityPlayerActivity", SERVICE
+        self.login.matches = Mock(side_effect=lambda frame, name: name == "life_hud")
+        self.login.popup = Mock(return_value=None)
+        with self.assertRaisesRegex(RuntimeError, "演奏"):
+            self.workflow.run()
+        self.login.run.assert_not_called()
+        self.login.matches.side_effect = lambda frame, name: name == "home"
+        self.login.run.side_effect = TimeoutError("没有回到主页")
+        with self.assertRaises(TimeoutError):
+            self.workflow.run()
+        self.device.tap.assert_not_called()
+
+    def test_active_service_stalled_live_menu_uses_home_recovery_without_repeating_boost(self):
+        self.package, self.activity, self.service = GAME, "UnityPlayerActivity", SERVICE
+        self.workflow._live_menu = Mock(return_value=True)
+        self.login.playing = Mock(return_value=False)
+        self.login.popup = Mock(return_value=None)
+        self.login.matches = Mock(return_value=False)
+        self.login.navigator.templates = {}
+        self.device.screenshot.return_value = np.full((720, 1280, 3), 100, np.uint8)
+        self.assertTrue(self.workflow.run()["completed"])
+        self.login.run.assert_called_once_with(return_home=True)
+        self.assertEqual(self.device.checked_back.call_count, 2)
+        self.device.tap.assert_not_called()
+
+    def test_live_menu_requires_a_fresh_confirmation_before_return(self):
+        self.package, self.activity, self.service = GAME, "UnityPlayerActivity", SERVICE
+        menu = np.full((720, 1280, 3), 70, np.uint8)
+        home = menu.copy()
+        self.login.navigator.templates = {}
+        self.login.popup = Mock(return_value=None)
+        self.login.matches = Mock(side_effect=lambda frame, name:
+                                  (frame is menu and name == "live_menu") or (frame is home and name == "home"))
+        self.device.screenshot.side_effect = [menu, home, home]
+        self.assertTrue(self.workflow.run()["completed"])
+        self.device.checked_back.assert_not_called()
+        self.device.screenshot.side_effect = [np.zeros_like(menu), menu, menu, home]
+        self.assertTrue(self.workflow.run()["completed"])
+        self.device.checked_back.assert_called_once()
+        self.device.tap.assert_not_called()
+
+    def test_initial_focus_and_boost_can_become_ready_during_game_transition(self):
+        self.package, self.activity = GAME, "UnityPlayerActivity"
+        self.login.navigator.templates = {}
+        unknown = np.zeros((720, 1280, 3), np.uint8)
+        home = unknown.copy()
+        self.device.screenshot.side_effect = [unknown, home]
+        self.login.matches = Mock(side_effect=lambda frame, name: frame is home and name == "home")
+        self.login.known_notice = Mock(return_value=False)
+        self.workflow.acceleration_active = Mock(side_effect=[False, True])
+        focus = self.package, self.activity
+        self.workflow.focus = Mock(side_effect=[("", ""), focus, focus, focus, focus])
+        self.assertTrue(self.workflow.run()["completed"])
+        self.assertGreaterEqual(self.clock, .8)
+        self.device.tap.assert_not_called()
+        self.device.checked_back.assert_not_called()
+        self.assertFalse(any(c.args[0].startswith("monkey") for c in self.device.checked_shell.call_args_list))
+
+    def test_transient_unidentified_game_frame_waits_before_opening_uu(self):
+        self.package, self.activity = GAME, "UnityPlayerActivity"
+        unknown = np.full((720, 1280, 3), 70, np.uint8)
+        home = unknown.copy()
+        self.login.navigator.templates = {}
+        self.login.matches = Mock(side_effect=lambda frame, name: frame is home and name == "home")
+        self.login.known_notice = Mock(return_value=False)
+        self.device.screenshot.side_effect = [unknown, unknown, home] + ["uu"] * 4
+        self.assertTrue(self.workflow.run()["completed"])
+        self.assertGreaterEqual(self.clock, .8)
+        self.device.checked_back.assert_not_called()
+        self.assertEqual([c.args for c in self.device.tap.call_args_list], [(988, 221), (951, 659)])
+
+    def test_persistent_unknown_game_page_does_not_switch_or_send_back(self):
+        self.package, self.activity = GAME, "UnityPlayerActivity"
+        self.login.navigator.templates = {}
+        self.login.known_notice = Mock(return_value=False)
+        self.device.screenshot.return_value = np.zeros((720, 1280, 3), np.uint8)
+        with tempfile.TemporaryDirectory() as directory:
+            self.login.report_root = Path(directory) / "game-login-runs"
+            with self.assertRaisesRegex(TimeoutError, "多次复查"):
+                self.workflow.run()
+            self.assertEqual(len(list(Path(directory).glob("uu-game-start-runs/*/last-frame.png"))), 1)
+        self.assertGreaterEqual(self.clock, 12.)
+        self.login.run.assert_not_called()
+        self.device.tap.assert_not_called()
+        self.device.checked_back.assert_not_called()
+        self.assertFalse(any(c.args[0].startswith("monkey") for c in self.device.checked_shell.call_args_list))
+
+    def test_reward_left_on_screen_is_cleared_before_rechecking_uu(self):
+        self.package, self.activity = GAME, "UnityPlayerActivity"
+        self.login.matches = Mock(side_effect=lambda frame, name: frame == "home" and name == "home")
+        self.login.popup = Mock(return_value=object())
+        self.device.screenshot.side_effect = ["reward", "home"] + ["uu"] * 4
+        self.assertTrue(self.workflow.run()["completed"])
+        self.assertEqual(self.login.run.call_count, 2)
+        self.assertEqual([c.args for c in self.device.tap.call_args_list], [(988, 221), (951, 659)])
+
+    def test_login_recovery_cannot_switch_away_from_live(self):
+        self.package, self.activity = GAME, "UnityPlayerActivity"
+        self.login.matches = Mock(side_effect=lambda frame, name: frame == "hud" and name == "playing")
+        self.login.popup = Mock(return_value=object())
+        self.device.screenshot.side_effect = ["reward", "hud"]
+        with self.assertRaisesRegex(RuntimeError, "游戏主页"):
+            self.workflow.run()
+        self.device.tap.assert_not_called()
+        self.assertFalse(any(c.args[0].startswith("monkey") for c in self.device.checked_shell.call_args_list))
+
+    def test_uu_temporary_read_failure_does_not_reissue_boost_or_open(self):
+        self.device.screenshot.side_effect = [DeviceReadError(), "uu", "uu", DeviceReadError(), "uu", "uu"]
+        self.assertTrue(self.workflow.run()["completed"])
+        self.assertEqual([c.args for c in self.device.tap.call_args_list], [(988, 221), (951, 659)])
 
     def test_changed_target_on_second_observation_discards_stale_click(self):
         self.workflow.pages.inspect.side_effect = [("boost", 988, 221), None, ("open", 951, 659), ("open", 951, 659)]
@@ -192,7 +336,7 @@ class StartTests(unittest.TestCase):
             self.workflow.run()
         self.login.stop_requested = lambda: False
         self.package = "com.android.vpndialogs"
-        with patch.object(self.workflow, "check_start"), self.assertRaises(TimeoutError):
+        with patch.object(self.workflow, "check_start", return_value=None), self.assertRaises(TimeoutError):
             self.workflow.run()
         self.device.tap.assert_not_called()
         self.login.run.assert_not_called()

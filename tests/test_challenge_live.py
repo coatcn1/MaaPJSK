@@ -96,6 +96,28 @@ class ChallengeConfigTests(unittest.TestCase):
         self.assertEqual(kwargs["song_name"], "Tell Your World")
         self.assertNotIn(43, agent._CHALLENGE_SETTINGS)
 
+    def test_daily_skip_continues_queue_before_calibration_and_song_lookup(self):
+        self.configure({})
+        agent._CHALLENGE_SETTINGS[43].update(song_mode="specified", song_name="已下架的歌曲")
+        perf = SimpleNamespace(engine="native", use_calibration_profile=True)
+        with patch.object(agent, "load_performance", return_value=perf), \
+                patch.object(agent, "create_workflow") as create, patch.object(agent, "environment_signature") as env:
+            create.return_value.check_daily.return_value = False
+            self.assertTrue(self.action.run(self.context, argument({})))
+        env.assert_not_called()
+        create.return_value.run.assert_not_called()
+        self.assertNotIn(43, agent._CHALLENGE_SETTINGS)
+
+    def test_stop_during_daily_skip_never_continues_the_queue(self):
+        self.configure({})
+        def cancel():
+            self.context.tasker.stopping = True
+            return False
+        with patch.object(agent, "load_performance"), patch.object(agent, "create_workflow") as create:
+            create.return_value.check_daily.side_effect = cancel
+            self.assertFalse(self.action.run(self.context, argument({})))
+        create.return_value.run.assert_not_called()
+
     def test_invalid_stale_or_cancelled_selection_cannot_start(self):
         for invalid in ({"character": "初音ミク"}, {"count": 2}, {"team": "unknown"}, {"recovery_mode": "large"},
                         {"reward": "unknown"}):
@@ -113,6 +135,18 @@ class ChallengeConfigTests(unittest.TestCase):
 
 
 class ChallengeNavigationTests(unittest.TestCase):
+    def test_ignored_challenge_button_rechecks_daily_and_retries_before_team_page(self):
+        live = self.live
+        live._character_page = Mock(side_effect=lambda _: live.team if live.navigator.tap.called else None)
+        live._menu_status = Mock(return_value=True)
+        live.screenshot.return_value = self.frame
+        now = [0.]
+        live.pause.side_effect = lambda t: now.__setitem__(0, now[0]+t)
+        with patch("time.monotonic", side_effect=lambda: now[0]):
+            self.assertEqual(live._wait_team()[0], live.team)
+        self.assertGreaterEqual(live._menu_status.call_count, 2)
+        live.navigator.tap.assert_called_once_with(756, 390, "挑战演出")
+
     def setUp(self):
         live = self.live = ChallengeLive.__new__(ChallengeLive)
         live.team, live.character, live.stage = "Nightcord", "宵崎奏", 21
@@ -141,12 +175,65 @@ class ChallengeNavigationTests(unittest.TestCase):
         live.navigator.wait_stable_live_menu.return_value = marker
         live.screenshot.return_value = self.frame
         live.ocr.read.return_value = Reading("チャレンジライブ", .99)
-        with self.assertRaisesRegex(RuntimeError, "不稳定"):
-            live.enter_challenge()
+        self.assertFalse(live.enter_challenge())
+        self.assertEqual(live.screenshot.call_count, 2)
         live.navigator.tap.assert_called_once()
         live.navigator.match.side_effect = lambda *args: (1., (0, 0))
         with self.assertRaisesRegex(RuntimeError, "入口"):
             live._menu_status(marker)
+
+    def test_unstable_badge_waits_for_consistent_positive_frames_and_rechecks_before_tap(self):
+        live = self.live
+        marker = self.frame.copy()
+        marker[343:368, 886:911] = (143, 90, 250)
+        live.navigator.wait_stable_live_menu.return_value = self.frame
+        live.screenshot.side_effect = [marker, marker, marker, self.frame, self.frame]
+        live.ocr.read.return_value = Reading("チャレンジライブ", .99)
+        self.assertTrue(live.check_daily())
+        self.assertFalse(live.enter_challenge())
+        self.assertEqual(live.screenshot.call_count, 5)
+        live.navigator.tap.assert_called_once_with(1194, 649, "主页 Live")
+
+    def test_brief_ocr_loss_and_menu_transition_do_not_open_challenge_twice(self):
+        live = self.live
+        marker = self.frame.copy()
+        marker[343:368, 886:911] = (143, 90, 250)
+        live.navigator.wait_stable_live_menu.return_value = marker
+        live.screenshot.side_effect = [np.zeros_like(marker), marker, marker, marker, marker]
+        live.ocr.read.side_effect = [Reading("", .1)] + [Reading("チャレンジライブ", .99)] * 4
+        self.assertTrue(live.check_daily())
+        self.assertTrue(live.enter_challenge())
+        self.assertEqual([c.args[:2] for c in live.navigator.tap.call_args_list], [(1194, 649), (756, 390)])
+
+    def test_unreadable_badge_on_confirmed_menu_skips_after_bounded_retries(self):
+        live = self.live
+        self.frame[343:351, 886:911] = (143, 90, 250)
+        live.navigator.wait_stable_live_menu.return_value = live.screenshot.return_value = self.frame
+        live.ocr.read.return_value = Reading("チャレンジライブ", .99)
+        self.assertFalse(live.check_daily())
+        self.assertEqual(live.screenshot.call_count, 5)
+        self.assertIn("无法确定", live.log.call_args.args[0])
+        live.navigator.tap.assert_called_once_with(1194, 649, "主页 Live")
+
+    def test_unsafe_last_frame_does_not_tap_or_send_back_to_a_live(self):
+        live = self.live
+        live.navigator.wait_stable_live_menu.return_value = self.frame
+        live.screenshot.return_value = np.zeros_like(self.frame)
+        live.ocr.read.return_value = Reading("チャレンジライブ", .99)
+        with self.assertRaisesRegex(RuntimeError, "未确认 LIVE"):
+            live.enter_challenge()
+        live.navigator.return_to_home.assert_called_once()
+        live.navigator.tap.assert_called_once_with(1194, 649, "主页 Live")
+
+    def test_exhausted_entry_retries_skip_only_if_still_on_confirmed_home(self):
+        live = self.live
+        live.navigator.wait_stable_live_menu.side_effect = TimeoutError()
+        self.assertFalse(live.check_daily())
+        live.navigator.return_to_home.assert_called_with(max_backs=0)
+        live.navigator.return_to_home.side_effect = [None, RuntimeError("未知页面")]
+        with self.assertRaisesRegex(RuntimeError, "未知页面"):
+            live.check_daily()
+        live.navigator.return_to_home.assert_called_with(max_backs=0)
 
     def test_refuse_extra_rounds_consumption_retry_and_bad_song_before_input(self):
         live = self.live

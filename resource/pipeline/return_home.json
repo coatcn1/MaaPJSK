@@ -1,0 +1,14 @@
+{
+  "ReturnHome": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "ProjectSekaiReturnHome",
+    "custom_action_param": {},
+    "focus": {
+      "Node.Action.Starting": {"content": "正在确认日服游戏主页", "display": ["log"]},
+      "Node.Action.Succeeded": {"content": "已返回游戏主页", "display": ["log", "toast"]},
+      "Node.Action.Failed": {"content": "未确认游戏主页或已停止，请查看任务日志", "display": ["log", "toast"]}
+    }
+  },
+  "ReturnHomeLog": {"recognition": "DirectHit", "action": "DoNothing", "post_delay": 0}
+}

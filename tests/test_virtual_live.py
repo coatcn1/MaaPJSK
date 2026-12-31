@@ -114,6 +114,18 @@ class Workflow(unittest.TestCase):
             ("returned", (42, 42)): "leave", ("leave", (760, 425)): "receipt",
         }[self.page, (x, y)]
 
+    def test_swallowed_live_menu_taps_are_retried_without_repeating_confirmation(self):
+        missed = []
+        def send(x, y):
+            if self.page == "menu" and len(missed) < 3:
+                missed.append((x, y))
+                return
+            self.click(x, y)
+        self.device.tap.side_effect = send
+        self.assertTrue(self.task.run("20:30")["completed"])
+        self.assertEqual(missed, [(748, 587)] * 3)
+        self.assertEqual(len(self.history), 14)
+
     def test_full_visit_waits_for_actors_and_never_counts_previous_reward(self):
         report = self.task.run("20:30")
         self.assertTrue(report["completed"] and report["left_stage"])
@@ -123,6 +135,17 @@ class Workflow(unittest.TestCase):
         self.assertLess(self.history[10][2], -7)
         self.assertEqual(len(self.history), 14)
         self.assertEqual([e["match"] for e in report["events"] if e["kind"] == "schedule"], [False, True])
+
+    def test_story_popups_do_not_end_scheduled_home_navigation(self):
+        def click(x, y):
+            if self.page == "home" and self.device.tap.call_count <= 3:
+                return
+            self.click(x, y)
+        self.device.tap.side_effect = click
+        report = self.task.run("20:30")
+        self.assertTrue(report["completed"])
+        self.assertEqual(sum(event["kind"] == "open_live" for event in report["events"]), 4)
+        self.login.navigator.restart_stalled_entry.assert_not_called()
 
     def test_wait_cancel_has_no_device_activity(self):
         self.cancel = .35

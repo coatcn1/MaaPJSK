@@ -2002,11 +2002,22 @@ class ChartPlayer:
         self.last_observation = -math.inf
         self.sent_actions = 0
 
+    def _touch_ack(self, job, *, releasing=False):
+        # 演奏回执超时只能停止本轮并清理，绝不重发原动作。停止请求不能跳过松指。
+        deadline = self.clock() + 2.
+        while not job.done:
+            if not releasing and self.stop_requested():
+                raise InterruptedError("用户已停止谱面演出")
+            if self.clock() >= deadline:
+                raise RuntimeError("MFA 多点触控回执超时，停止派发并尝试释放")
+            self.sleeper(.0005)
+        return job.succeeded
+
     def release(self) -> None:
         failures = []
         for contact in sorted(self.active):
             try:
-                if not self.controller.post_touch_up(contact).wait().succeeded:
+                if not self._touch_ack(self.controller.post_touch_up(contact), releasing=True):
                     failures.append(contact)
             except Exception:
                 failures.append(contact)
@@ -2045,7 +2056,7 @@ class ChartPlayer:
                     job = self.controller.post_touch_move(event.x, event.y, event.contact, 1)
                 else:
                     job = self.controller.post_touch_up(event.contact)
-                if not job.wait().succeeded:
+                if not self._touch_ack(job):
                     raise RuntimeError(f"MFA 多点触控失败：{event.kind}，触点 {event.contact}")
                 if event.kind == "up":
                     self.active.discard(event.contact)

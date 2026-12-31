@@ -43,6 +43,14 @@
       "option": []
     },
     {
+      "name": "ReturnHome",
+      "label": "🏠 返回主页",
+      "entry": "ReturnHome",
+      "default_check": false,
+      "description": "启动或切回日服游戏，处理登录、奖励和公告，从常用演出菜单返回游戏主页。登录加载持续卡住时最多重启一次游戏。不会进入演出。",
+      "option": []
+    },
+    {
       "name": "AutoLive",
       "label": "🎶 自动演出",
       "description": "通过游戏内 AUTO LIVE 按指定次数循环。按实际单局消耗与当前体力的差额，使用选定饮料补足下一局后开启 AUTO。",
@@ -136,6 +144,14 @@
       "entry": "AdRewards",
       "default_check": false,
       "description": "从手机 CM 请求观看广告，等待播放器出现可确认的关闭或跳过按钮。若跳转到 Google Play，尝试返回游戏。无法识别或单条超过 150 秒时停止。本次最多请求七次，不推算领取数量。",
+      "option": []
+    },
+    {
+      "name": "MuMuShutdown",
+      "label": "🔌 关闭 MuMu 模拟器",
+      "entry": "MuMuShutdown",
+      "default_check": false,
+      "description": "关闭当前连接的 MuMu 实例，确认后台虚拟机退出。可单独运行，和其他游戏任务一起勾选时自动在最后执行。不强制断电。",
       "option": []
     }
   ],
