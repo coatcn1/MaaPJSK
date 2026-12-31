@@ -21,6 +21,7 @@ MODEL_HASHES = {
     "inference.onnx": "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092",
     "inference.yml": "5dfeb2777f6d0db8177d8128a8acfcf6e6276dc4ac73ea3bf0dc06d6a5e85d8e",
 }
+MYSEKAI_MAPS = tuple(f"resource/mysekai/{site}.npz" for site in ("beach", "meadow", "flowers", "ruins"))
 
 
 def copy(source: Path, target: Path) -> None:
@@ -143,6 +144,8 @@ def build(source: Path, mfa: Path, python_archive: Path, output: Path, version: 
             copy(file, target / "project_sekai/native/vendor/minitouch" / file.relative_to(native / "vendor/minitouch"))
     for file in (source / "resource/pipeline").rglob("*.json"):
         copy(file, target / "resource/pipeline" / file.relative_to(source / "resource/pipeline"))
+    for name in MYSEKAI_MAPS:
+        copy(source / name, target / name)
     for file in (source / "resource").glob("*.json"):
         copy(file, target / "resource" / file.name)
     models = source / "resource/models/song_title_ocr"
@@ -163,7 +166,7 @@ def build(source: Path, mfa: Path, python_archive: Path, output: Path, version: 
     interface["agent"]["child_exec"] = "{PROJECT_DIR}/runtime/python/python.exe"
     write_json(target / "interface.json", interface)
     for script in ("start-release.ps1", "live-launch-defaults.ps1", "apply-release-update.ps1",
-                   "update-release.py", "sync_sekai_catalog.py"):
+                   "update-release.py", "sync_sekai_catalog.py", "task_wake.py"):
         copy(source / "scripts" / script, target / "scripts" / script)
     copy(source / "packaging/MaaPJSK.cmd", target / "MaaPJSK.cmd")
     for name in ["runtime-compatibility.json", "README.md", "THIRD-PARTY-NOTICES.md"]:
@@ -200,10 +203,10 @@ def check_package(root: Path) -> dict:
         if digest(root / name) != checksum:
             raise ValueError(f"发行文件与清单不符：{name}")
     required = {"MaaPJSK.exe", "MaaPJSK.cmd", "scripts/start-release.ps1", "scripts/update-release.py",
-                "scripts/apply-release-update.ps1", "libs/MFAAvalonia.Core.dll", "project_sekai/native/maapjsk_native.pyd",
+                "scripts/apply-release-update.ps1", "scripts/task_wake.py", "libs/MFAAvalonia.Core.dll", "project_sekai/native/maapjsk_native.pyd",
                 "resource/models/song_title_ocr/inference.onnx", "resource/models/song_title_ocr/inference.yml",
                 "coreclr.dll", "System.Private.CoreLib.dll"}
-    if not required <= set(value["managed_files"]):
+    if not required.union(MYSEKAI_MAPS) <= set(value["managed_files"]):
         raise ValueError("发行包缺少必需文件")
     for name in value["managed_files"]:
         if name.endswith(".pdb") or "__pycache__" in name:

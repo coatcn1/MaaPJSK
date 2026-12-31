@@ -20,18 +20,22 @@ public static class MaaPjskFirstLiveSync
         lock (MaaPjskMaintenance.Sync)
             return !_completed && System.Linq.Enumerable.Any(entries, IsLiveEntry);
     }
-    public static bool IsLiveEntry(string? entry) => entry is "AutoLive" or "SoloChartLive"
-        or "CooperativeChartLive" or "OneShotChartLive" or "SoloChartCalibration";
+    public static bool IsLiveEntry(string? entry) => entry is "AutoLive" or "SoloChartLive" or "ChallengeChartLive"
+        or "CooperativeChartLive" or "FiveVsFiveChartLive" or "OneShotChartLive" or "SoloChartCalibration";
     public static async Task PrepareAsync(CancellationToken token, MaaProcessor? owner = null)
     {
         // 子进程两条输出与绑定属性沿同一 UI 上下文推进，避免并发改写进度队列。
         var synchronization = await Dispatcher.UIThread.InvokeAsync(() => Model.RunAutomaticSyncAsync(token, owner));
-        if (!synchronization)
-        {
-            token.ThrowIfCancellationRequested();
-            throw new InvalidOperationException("首次演出前谱面同步未完成，未启动演出；请再次启动重试。");
-        }
         token.ThrowIfCancellationRequested();
+        ShutdownToken.ThrowIfCancellationRequested();
+        if (synchronization == ChartSyncOutcome.UseLocalOnce)
+        {
+            // 仅让已经排队的本轮任务继续，不缓存为进程内同步成功。
+            owner?.AddLog("已跳过本次谱面更新，继续使用本地谱面。下次启动任务时会重新更新。");
+            return;
+        }
+        if (synchronization != ChartSyncOutcome.Updated)
+            throw new InvalidOperationException($"演出未启动。{Model.StatusText}");
         lock (MaaPjskMaintenance.Sync) _completed = true;
     }
     public static void Shutdown()

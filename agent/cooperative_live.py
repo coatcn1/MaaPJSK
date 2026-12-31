@@ -27,6 +27,8 @@ def task_id(argv):
 
 
 def validate_option(key, value):
+    if key == "five_vs_five_room":
+        key = "room"
     choices = {"room": {"free", "veteran"}, "song_mode": {"current", "random"},
                "difficulty": set(COOPERATIVE_DIFFICULTIES), "recovery_mode": {"off", "small", "large"}}
     if key in choices and isinstance(value, str) and value in choices[key]:
@@ -56,7 +58,7 @@ def create_workflow(context, root):
                            root / "resource/models/song_title_ocr", root / "debug/cooperative-chart-runs",
                            stop_requested=lambda: bool(context.tasker.stopping),
                            log_message=lambda content: visible_log(context, content))
-    login = GameLogin(workflow.device, workflow.navigator, root / "debug/game-login-runs",
+    login = GameLogin(workflow.device, workflow.navigator, root / "debug/game-login-runs", startup=True,
                       stop_requested=lambda: bool(context.tasker.stopping),
                       log_message=lambda message: visible_log(context, message),
                       ocr_root=root / "resource/models/song_title_ocr")
@@ -84,9 +86,14 @@ class ProjectSekaiCooperativeLiveConfig(CustomAction):
                 raise ValueError("每个协力配置节点只能提供一项选项")
             key, value = next(iter(options.items()))
             validated = validate_option(key, value)
-            if key == "room":
+            if key == "five_vs_five_room":
+                # 5V5 从公房直接进入难度配置，系统选曲不能被普通协力的提名设置覆盖。
+                _SETTINGS[identifier] = {"room": validated, "song_mode": "system"}
+            elif key == "room":
                 # 公房节点是入口；同任务重新开始时清空旧配置，各任务 ID 之间相互隔离。
                 _SETTINGS[identifier] = {"room": validated}
+            elif key == "song_mode" and _SETTINGS[identifier].get("song_mode") == "system":
+                raise ValueError("5V5 由系统选曲，不接受提名设置")
             else:
                 _SETTINGS[identifier][key] = validated
             return True

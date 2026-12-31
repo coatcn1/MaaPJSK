@@ -109,7 +109,7 @@ class SettlementTitleRecoveryTests(unittest.TestCase):
         self.assertTrue(report['performance_completed'])
         self.assertTrue(report['completed'])
         self.assertEqual(report['error'], '原结算失败')
-        self.assertNotIn('rematch_budget_consumed', report)
+        self.assertNotIn('rematch_number', report)
 
     def test_completion_candidate_requires_current_execution_settlement_and_no_stop_or_death(self):
         workflow, _, report, _ = self.setup_workflow(['home'])
@@ -308,15 +308,16 @@ class SettlementTitleRecoveryTests(unittest.TestCase):
                         workflow.wait_runtime_destination(report, Path(root), RuntimeError('原失败'))
                 workflow.settlement_login_factory.assert_not_called()
 
-    def test_original_entry_budget_is_not_reset_by_login(self):
+    def test_login_preserves_click_counts_and_resumes_from_confirmed_home(self):
         workflow, clock, report, service = self.setup_workflow(['title_screen', 'title_screen', 'home'])
         workflow.entry_request_count = 3
         with tempfile.TemporaryDirectory() as root, patch('project_sekai.cooperative_live.time.monotonic', side_effect=lambda: clock[0]):
-            with self.assertRaises(InterruptedError):
-                workflow.wait_runtime_destination(report, Path(root), RuntimeError('原失败'))
+            workflow.wait_runtime_destination(report, Path(root), RuntimeError('原失败'))
         service.run.assert_called_once()
         self.assertEqual(workflow.entry_request_count, 3)
-        workflow.device.preflight.assert_not_called()
+        workflow.device.preflight.assert_called_once()
+        workflow.navigator.restart_stalled_entry.assert_not_called()
+        self.assertEqual(workflow.round_rematches, 1)
 
     def test_logged_in_home_still_waits_for_existing_resource_gate(self):
         workflow, clock, report, service = self.setup_workflow(['title_screen', 'title_screen', 'home'])
@@ -328,7 +329,7 @@ class SettlementTitleRecoveryTests(unittest.TestCase):
         service.run.assert_called_once()
         workflow.read_available_bonus.assert_called()
         workflow.device.preflight.assert_not_called()
-        self.assertFalse(report.get('rematch_budget_consumed', False))
+        self.assertNotIn('rematch_number', report)
 
 
 class NoLogSettlementTitleRecoveryTests(SettlementTitleRecoveryTests):

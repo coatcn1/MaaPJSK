@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import traceback
@@ -29,7 +30,8 @@ def create_workflow(context, root):
     standard = Path(os.environ.get("MAAPJSK_TEMPLATE_CONFIG", root / "config/maapjsk-templates.json"))
     navigator = Navigator(device, standard, stop_requested=lambda: bool(context.tasker.stopping))
     pages = AdRewardPages(config, root / "resource/models/song_title_ocr", navigator=navigator)
-    login = GameLogin(device, navigator, root / "debug/game-login-runs",
+    login = GameLogin(device, navigator, root / "debug/game-login-runs", startup=True,
+                      log_message=lambda content: visible_log(context, content),
                       stop_requested=lambda: bool(context.tasker.stopping), ocr_root=root / "resource/models/song_title_ocr")
     return AdRewards(device, pages, root / "debug/ad-rewards-runs", game_login=login,
                      stop_requested=lambda: bool(context.tasker.stopping),
@@ -44,11 +46,21 @@ class ProjectSekaiAdRewards(CustomAction):
                 return False
             from project_sekai.diagnostics import load_policy
             load_policy(Path(__file__).resolve().parents[1])
+            # 兼容旧任务队列中的布尔配置，旧值不再降低自动处理能力。
+            legacy = json.loads(getattr(argv, "custom_action_param", None) or "{}")
+            if (not isinstance(legacy, dict) or set(legacy) - {"enhanced"}
+                    or any(type(value) is not bool for value in legacy.values())):
+                raise ValueError("广告任务参数无效")
             report = create_workflow(context, Path(__file__).resolve().parents[1]).run()
             if context.tasker.stopping:
                 return False
             if not isinstance(report, dict):
                 raise RuntimeError("广告任务未返回有效结果，无法确认本次循环完成")
+            # 主页复核通过才允许队列继续。跳过不改变报告中的完成状态或奖励记录。
+            if (report.get("completed") is False and report.get("skipped") is True
+                    and report.get("home_confirmed") is True and report.get("finish_reason") == "cm_unavailable"
+                    and not report.get("error") and not report.get("cancelled")):
+                return not context.tasker.stopping
             if report.get('completed') is not True:
                 reason = report.get('error') or '本次广告点击循环未完整结束'
                 visible_log(context, f"广告奖励中止：{reason}")

@@ -9,11 +9,18 @@ from collections.abc import Callable
 import cv2
 import numpy as np
 
-from .device import AdbDevice
+from .device import AdbDevice, navigation_read, navigation_request
 from .chart_catalog import _write_json
 from .ocr import LineOcr, Reading
 from .live_end import blank_transition, LIFE_HUD_AREA
 from .title_screen import TitleScreenDetected, title_screen_visible
+
+
+ENTRY_RESTART_AFTER = 8
+
+
+def request_live_entry(navigator, x, y, reason):
+    navigation_request(lambda: navigator.tap(x, y, reason), getattr(navigator, "log_message", print))
 
 
 def recovery_bottles(mode: str, available: int, consumption: int) -> int:
@@ -83,18 +90,39 @@ class Navigator:
         _, score, _, location = cv2.minMaxLoc(result)
         return float(score), (location[0] + x1, location[1] + y1)
 
-    def wait(self, name: str, timeout: float = 20) -> np.ndarray:
+    def wait(self, name: str, timeout: float = 20, *, retry_solo: bool = False) -> np.ndarray:
         deadline = time.monotonic() + timeout
+        notice_at = deadline - timeout + 30
         best = 0.0
         frame = None
+        menu_seen, restarted, requests = False, False, 1
         while time.monotonic() < deadline:
             self._check_stop()
-            frame = self.device.screenshot()
+            frame = self._entry_frame(deadline)
             self._check_title_screen(frame)
             score, _ = self.match(frame, name)
             best = max(best, score)
             if score >= self.threshold:
                 return frame
+            if name == "live_clear" and time.monotonic() >= notice_at:
+                self.log_message(f"AUTO 仍在等待演出结束，剩余约 {max(0, int(deadline-time.monotonic()))} 秒")
+                notice_at = time.monotonic() + 30
+            # 挑战、协力也会等待选曲。只有刚点了单人入口时，才能从原菜单再次进入。
+            if retry_solo and name == "song_select":
+                menu = self.live_entry_visible(frame, "live_menu")
+                if menu and menu_seen and time.monotonic() < deadline:
+                    menu = False
+                    if requests >= ENTRY_RESTART_AFTER and not restarted:
+                        restarted = True
+                        if self.restart_stalled_entry("live_menu"):
+                            request_live_entry(self, 1194, 649, "主页 Live")
+                            self.wait_stable_live_menu(allow_restart=False)
+                            deadline = time.monotonic() + timeout
+                            continue
+                    else:
+                        requests += 1
+                        request_live_entry(self, 722, 235, f"单人 Live 第 {requests} 次")
+                menu_seen = menu
             time.sleep(0.8)
         self._save_failure(frame, name)
         raise TimeoutError(f"等待 {name} 超时，最高匹配分数 {best:.3f}")
@@ -103,22 +131,60 @@ class Navigator:
         if self.stop_requested():
             raise InterruptedError("用户已停止任务")
 
-    def wait_stable_live_menu(self, timeout: float = 20) -> np.ndarray:
+    def _entry_frame(self, deadline=None):
+        return navigation_read(self.device.screenshot, check_stop=self._check_stop,
+                               retry_log=getattr(self, "log_message", print), pause=time.sleep,
+                               expired=lambda: deadline is not None and time.monotonic() >= deadline)
+
+    def _home_frame(self):
+        # 转场不消耗返回次数，也不能把第一次看到主页时的状态用在复查帧上。
+        for _ in range(20):
+            frame = self._entry_frame()
+            self._check_title_screen(frame)
+            if (("playing" in self.templates and self.match(frame, "playing")[0] >= self.threshold)
+                    or ("life_hud" in self.templates
+                        and self.match(frame, "life_hud", LIFE_HUD_AREA)[0] >= self.threshold)):
+                raise RuntimeError("当前仍在演奏中，停止主页返回，请待演出结束后再启动")
+            if not blank_transition(frame):
+                return frame
+            time.sleep(.4)
+        self._check_stop()
+        raise TimeoutError("返回主页时转场持续未结束，未发送 ESC")
+
+    def live_entry_visible(self, frame, page):
+        if page not in {"home", "live_menu"} or blank_transition(frame):
+            return False
+        conflicts = ("home", "live_menu", "song_select", "prepare", "playing", "recovery_dialog",
+                     "cooperative_matching", "cooperative_ready", "cooperative_cancel", "cooperative_select",
+                     "cooperative_shuffle", "cooperative_disbanded", "cooperative_disbanded_dialog")
+        return (self.match(frame, page)[0] >= self.threshold
+                and not any(name != page and name in self.templates and self.match(frame, name)[0] >= self.threshold
+                            for name in conflicts)
+                and not ("life_hud" in self.templates
+                         and self.match(frame, "life_hud", LIFE_HUD_AREA)[0] >= self.threshold))
+
+    def restart_stalled_entry(self, page, *, eligible=lambda: True, deadline=None):
+        if self.dry_run or not callable(getattr(self.device, "checked_shell", None)):
+            return False
+        from .game_login import GameLogin
+        root = Path(__file__).resolve().parents[1]
+        login = GameLogin(self.device, self, root / "debug/game-login-runs", stop_requested=self.stop_requested,
+                          log_message=self.log_message, ocr_root=root / "resource/models/song_title_ocr")
+        return login.restart_stalled_entry(page, eligible, deadline=deadline)
+
+    def wait_stable_live_menu(self, timeout: float = 20, *, allow_restart=True) -> np.ndarray:
         deadline = time.monotonic() + timeout
         first_seen = None
         home_seen = None
-        entry_retries = 0
+        requests = 1
+        restart_attempted = not allow_restart
         frame = None
         while time.monotonic() < deadline:
             self._check_stop()
-            frame = self.device.screenshot()
+            frame = self._entry_frame(deadline)
             self._check_stop()
             self._check_title_screen(frame)
-            safe = (not blank_transition(frame) and self.match(frame, 'live_menu')[0] >= self.threshold
-                    and not any(name in self.templates and self.match(frame, name)[0] >= self.threshold
-                                for name in ('home', 'song_select', 'prepare', 'playing'))
-                    and not ('life_hud' in self.templates
-                             and self.match(frame, 'life_hud', LIFE_HUD_AREA)[0] >= self.threshold))
+            safe = self.live_entry_visible(frame, "live_menu")
             if safe:
                 if first_seen is not None and time.monotonic() - first_seen >= .8:
                     return frame
@@ -127,20 +193,21 @@ class Navigator:
                 home_seen = None
             else:
                 first_seen = None
-                home = (not blank_transition(frame) and self.match(frame, 'home')[0] >= self.threshold
-                        and not any(name in self.templates and self.match(frame, name)[0] >= self.threshold
-                                    for name in ('live_menu', 'song_select', 'prepare', 'playing'))
-                        and not ('life_hud' in self.templates
-                                 and self.match(frame, 'life_hud', LIFE_HUD_AREA)[0] >= self.threshold))
+                home = self.live_entry_visible(frame, "home")
                 if not home:
                     home_seen = None
                 elif home_seen is None:
                     home_seen = time.monotonic()
-                elif time.monotonic() - home_seen >= .8 and entry_retries < 2:
-                    # 入口点击可能被主页动画吞掉；仅两张间隔新帧仍为唯一主页时有限重试。
-                    entry_retries += 1
-                    self.tap(1194, 649, f'主页 Live 重试 {entry_retries}/2')
+                elif time.monotonic() - home_seen >= .8 and time.monotonic() < deadline:
+                    # 连续的剧情解锁提示会逐个吞掉入口点击。只要仍是唯一主页就继续操作。
                     home_seen = None
+                    if requests >= ENTRY_RESTART_AFTER and not restart_attempted:
+                        restart_attempted = True
+                        if self.restart_stalled_entry("home"):
+                            deadline = time.monotonic() + timeout
+                        continue
+                    requests += 1
+                    request_live_entry(self, 1194, 649, f'主页 Live 第 {requests} 次')
             # 菜单模板可早于可点击状态出现；稳定检查和入口重试共用期限，未知页只等待。
             until = min(deadline, time.monotonic() + .8)
             while time.monotonic() < until:
@@ -170,23 +237,22 @@ class Navigator:
         # 每次输入前确认页面；演奏场仍在运行时停止返回，避免 ESC 暂停或放弃当前演出。
         for backs in range(max_backs + 1):
             self._check_stop()
-            frame = self.device.screenshot()
-            self._check_title_screen(frame)
+            frame = self._home_frame()
             if self.match(frame, "home")[0] >= self.threshold:
                 time.sleep(0.4)
                 self._check_stop()
-                confirmation = self.device.screenshot()
-                self._check_title_screen(confirmation)
-                if self.match(confirmation, "home")[0] >= self.threshold:
+                frame = self._home_frame()
+                if self.match(frame, "home")[0] >= self.threshold:
                     return
-            if "playing" in self.templates and self.match(frame, "playing")[0] >= self.threshold:
-                raise RuntimeError("当前仍在演奏中，停止主页返回，请待演出结束后再启动")
             if self.dry_run or backs >= max_backs:
+                if (not self.dry_run and max_backs > 0 and "live_menu" in self.templates
+                        and self.live_entry_visible(frame, "live_menu") and self.restart_stalled_entry("live_menu")):
+                    return
                 self._save_failure(frame, "return_home")
                 raise RuntimeError(f"未识别到主页，ESC 返回次数={backs}")
             self._check_stop()
             self.log_message(f"未识别到主页，ESC 返回 {backs + 1}/{max_backs}")
-            self.device.back()
+            navigation_request(self.device.back, self.log_message)
             time.sleep(1.0)
 
     def _select_random_song(self, before: np.ndarray) -> None:
@@ -209,12 +275,12 @@ class Navigator:
         if song_mode not in {"current", "random"}:
             raise ValueError("选曲方式无效")
         self.return_to_home()
-        self.tap(1194, 649, "主页 Live")
+        request_live_entry(self, 1194, 649, "主页 Live")
         if self.dry_run:
             return
         self.wait_stable_live_menu()
-        self.tap(722, 235, "单人 Live")
-        frame = self.wait("song_select")
+        request_live_entry(self, 722, 235, "单人 Live")
+        frame = self.wait("song_select", retry_solo=True)
         if song_mode == "random":
             self._select_random_song(frame)
         self.tap(1175, 493, "Master 难度")
@@ -400,12 +466,15 @@ class Navigator:
                     self.recovery_evidence = dict(getattr(self, "recovery_evidence", {}), ok_requested=True)
                     self._persist_recovery_evidence()
                     self.tap(location[0] + width // 2, location[1] + height // 2, "确认体力回复 OK")
-            elif (ok_requested and self.match(frame, "prepare")[0] >= self.threshold
+            elif (ok_requested and self._bonus_return_visible(frame)
                   and self.match(frame, "recovery_dialog")[0] < self.threshold):
                 return
             time.sleep(0.5)
         self._save_failure(frame, "recovery_ok")
         raise TimeoutError("体力回复 OK 确认未完成或未返回准备页")
+
+    def _bonus_return_visible(self, frame: np.ndarray) -> bool:
+        return self.match(frame, "prepare")[0] >= self.threshold
 
     def _bonus_reader(self):
         reader = getattr(self, "bonus_reader", None)
@@ -431,7 +500,7 @@ class Navigator:
         while time.monotonic() < deadline:
             self._check_stop()
             after = self.device.screenshot()
-            if self.match(after, "prepare")[0] >= self.threshold:
+            if self._bonus_return_visible(after):
                 # 只有足额增量才能把整批记为已用；一瓶变化不能证明设置的 N 瓶到账。
                 try:
                     value = reader(after)[0]

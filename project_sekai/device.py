@@ -2,9 +2,67 @@ from __future__ import annotations
 
 import re
 import subprocess
+import time
 
 import cv2
 import numpy as np
+
+
+class DeviceReadError(RuntimeError):
+    """设备只读作业未成功，不能信任该次返回的数据。"""
+
+
+def controller_job(device, method, *args):
+    # 控制器的 wait 没有超时参数。只轮询本次作业，超时不能拿旧截图或把输入排在迟到动作后面。
+    pending = vars(device).get("_unsettled_job")
+    release = method == "post_touch_up"
+    if pending is not None and not release:
+        previous, job = pending
+        if not job.done:
+            raise DeviceReadError(f"MFA 控制器 {previous} 仍未结束，未提交 {method}")
+        if method != "post_screencap" and previous != "post_screencap":
+            raise DeviceReadError(f"MFA 控制器 {previous} 回执迟到，须先取新帧")
+    job = getattr(device.controller, method)(*args)
+    deadline = time.monotonic() + 10.
+    while not job.done:
+        if time.monotonic() >= deadline:
+            device._unsettled_job = (method, job)
+            error = DeviceReadError if method in {"post_screencap", "post_shell"} else RuntimeError
+            raise error(f"MFA 控制器 {method} 等待回执超时（10 秒）")
+        time.sleep(.002)
+    device._unsettled_job = None
+    return job
+
+
+def navigation_request(send, log):
+    # 仅供已有原页和目标页复核的导航调用。回执丢失时动作可能已生效，此处绝不直接重发。
+    try:
+        send()
+    except InterruptedError:
+        raise
+    except (OSError, RuntimeError) as error:
+        log(f"导航输入回执异常，将重新确认当前页面，{error}")
+
+
+def navigation_read(read, *, check_stop, retry_log, pause=time.sleep, expired=None):
+    # 仅供演出外的只读查询。重试必须重新提交作业，绝不重放点击、用药或开演。
+    for attempt in range(3):
+        check_stop()
+        try:
+            value = read()
+        except InterruptedError:
+            raise
+        except (DeviceReadError, OSError):
+            check_stop()
+            if attempt == 2 or (expired and expired()):
+                raise
+            retry_log(f"设备读取暂时失败，重新获取当前状态（{attempt + 1}/2）")
+            pause(.25)
+            if expired and expired():
+                raise
+        else:
+            check_stop()
+            return value
 
 
 class AdbDevice:

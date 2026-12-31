@@ -33,12 +33,24 @@ internal static partial class Program
     }
 
     private static void CheckFirstLiveSync(string python, string fixture, string modePath,
-        List<ISukiDialog> dialogs, ISukiDialogManager manager)
+        List<ISukiDialog> dialogs, ISukiDialogManager manager, Action capturePrompt)
     {
-        string[] entries = ["AutoLive", "SoloChartLive", "CooperativeChartLive", "OneShotChartLive", "SoloChartCalibration"];
-        Require(entries.All(entry => MaaPjskFirstLiveSync.NeedsSync([entry])), "五个演出入口均须首次同步");
-        Require(!MaaPjskFirstLiveSync.NeedsSync(["AdRewards", "Connection", "CheckUpdate", null])
+        string[] entries = ["AutoLive", "SoloChartLive", "ChallengeChartLive", "CooperativeChartLive", "FiveVsFiveChartLive", "OneShotChartLive", "SoloChartCalibration"];
+        Require(entries.All(entry => MaaPjskFirstLiveSync.NeedsSync([entry])), "所有演出入口均须首次同步");
+        Require(!MaaPjskFirstLiveSync.NeedsSync(["UuGameStart", "ReturnHome", "VirtualLive", "MySekai", "AdRewards", "MuMuShutdown", "Connection", "CheckUpdate", null])
             && !MaaPjskFirstLiveSync.NeedsSync([]), "广告、连接、更新和空队列不触发首次同步");
+        var queue = new List<MaaProcessor.NodeAndParam>
+        {
+            new() { Entry = "MuMuShutdown" }, new() { Entry = "MySekai" },
+            new() { Entry = "MuMuShutdown" }, new() { Entry = "VirtualLive" }
+        };
+        Require(MaaPjskMuMuQueue.Extract(queue) && queue.Select(t => t.Entry).SequenceEqual(["MySekai", "VirtualLive"])
+            && !MaaPjskMuMuQueue.Extract(queue), "只提取一次收尾任务，其余任务保持顺序");
+        queue = [new() { Entry = "MuMuShutdown" }];
+        Require(MaaPjskMuMuQueue.Extract(queue) && queue.Count == 0, "单独关机不产生需要连接的任务");
+        Require(MaaPjskMuMuQueue.OnlyShutdown(["MuMuShutdown", "MuMuShutdown"])
+            && !MaaPjskMuMuQueue.OnlyShutdown([]) && !MaaPjskMuMuQueue.OnlyShutdown(["MuMuShutdown", null])
+            && !MaaPjskMuMuQueue.OnlyShutdown(["MySekai", "MuMuShutdown"]), "仅单独关机允许设备列表为空");
         Require(!MaaPjskFirstLiveSync.IsPrepared, "手动完整同步和近期检查不替代首次自动同步");
         var script = Path.Combine(fixture, "automatic-sync.py");
         File.WriteAllText(script, """
@@ -48,7 +60,9 @@ mode=(root/'mode.txt').read_text()
 with (root/'automatic-count.txt').open('a') as out: out.write('sync\n')
 print('automatic fixture ready',flush=True)
 if mode=='slow': time.sleep(30)
-if mode=='fatal': sys.exit(1)
+if mode=='fatal':
+    print('谱面同步失败：HTTP Error 503: Service Unavailable',file=sys.stderr,flush=True)
+    sys.exit(1)
 summary={key:0 for key in ['indexed_songs','stored_songs','songs_with_charts','charts','jackets','skipped_unpublished','added','updated','reused','unchanged','downloaded','downloaded_bytes','stale','recoverable_errors','fatal_errors']}
 summary.update(indexed_songs=1,stored_songs=1,songs_with_charts=1,charts=1,jackets=1,reused=2,recoverable_errors=1 if mode=='partial' else 0)
 manifest={'schema_version':1,'game':'project-sekai','server':'jp','scope':{'song_ids':None,'difficulties':['easy','normal','hard','expert','master','append']},'sync':{'mode':'incremental'},'songs':[{'charts':{'expert':{}},'jacket':{},'errors':[{}] if mode=='partial' else []}],'summary':dict(summary)}
@@ -71,7 +85,9 @@ sys.exit(2 if mode=='partial' else 0)
             Dispatcher.UIThread.RunJobs();
             dialogs.Clear();
         }
-        foreach (var mode in new[] { "fatal", "noresult", "wrongtoken", "badsummary", "badsongs", "badscope" })
+        // 缺少可用索引时只有失败通知。完整索引与本轮同步结果是两个独立条件。
+        File.Delete(Path.Combine(fixture, "manifest.json"));
+        foreach (var mode in new[] { "fatal", "badsummary", "badsongs", "badscope" })
         {
             File.WriteAllText(modePath, mode);
             using var execution = MaaPjskMaintenance.BeginExecution();
@@ -82,6 +98,60 @@ sys.exit(2 if mode=='partial' else 0)
                 "fatal、缺结果及错误token须清理后重试");
             Dismiss();
         }
+        foreach (var action in new[] { "停止任务", "关闭", "跳过本次更新，继续启动", "外部停止", "等待时停止" })
+        {
+            File.WriteAllText(modePath, action switch { "停止任务" => "noresult", "关闭" => "wrongtoken", _ => "fatal" });
+            using var execution = MaaPjskMaintenance.BeginExecution();
+            using var stopChoice = new CancellationTokenSource();
+            var other = manager.CreateDialog().WithTitle("其他提示");
+            if (action == "等待时停止") Require(other.TryShow(), "预置其他弹窗");
+            var countFile = Path.Combine(fixture, "automatic-count.txt");
+            var previousRuns = File.ReadAllLines(countFile).Length;
+            var operation = MaaPjskFirstLiveSync.PrepareAsync(stopChoice.Token);
+            var deadline = DateTime.UtcNow.AddSeconds(6);
+            // 前一轮可能也是相同错误，须先等这轮同步器真正启动并退出。
+            while ((dialogs.Count == 0 || MaaPjskFirstLiveSync.Model.IsSyncing
+                    || (action == "等待时停止" && File.ReadAllLines(countFile).Length == previousRuns))
+                    && !operation.IsCompleted && DateTime.UtcNow < deadline)
+            {
+                Dispatcher.UIThread.RunJobs();
+                Thread.Sleep(10);
+            }
+            Require(!operation.IsCompleted && dialogs.Count == 1 && MaaPjskMaintenance.HasExecuting,
+                "明确选择前不能启动，等待期间须保留执行保护");
+            Require(File.ReadAllLines(countFile).Length == previousRuns + 1 && !MaaPjskFirstLiveSync.Model.IsSyncing,
+                "每次新启动须重新更新，不能沿用上次跳过结果");
+            var prompt = dialogs.Single();
+            if (action == "等待时停止")
+            {
+                stopChoice.Cancel();
+            }
+            else
+            {
+                var actions = prompt.ActionButtons.OfType<Button>().ToArray();
+                Require(prompt.Title == "演出前谱面更新失败" && actions.Length == 2, "失败选择只弹一次");
+                if (action == "外部停止") stopChoice.Cancel();
+                else if (action == "关闭") manager.TryDismissDialog(prompt);
+                else
+                {
+                    if (action.StartsWith("跳过"))
+                    {
+                        Require(prompt.Content!.ToString()!.Contains("503"), "失败弹窗应包含同步器返回的错误");
+                        capturePrompt();
+                    }
+                    actions.Single(b => Equals(b.Content, action)).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }
+            }
+            try { Wait(operation); } catch (OperationCanceledException) when (operation.IsCanceled) { }
+            Require(action.StartsWith("跳过") ? operation.IsCompletedSuccessfully : operation.IsCanceled,
+                "只有明确选择跳过才继续本轮");
+            Require(!MaaPjskFirstLiveSync.IsPrepared && MaaPjskFirstLiveSync.NeedsSync(entries),
+                "跳过不能消耗下次首次同步");
+            if (action == "等待时停止") Require(manager.TryDismissDialog(other.Dialog), "停止不能关闭其他弹窗");
+            else Require(!manager.TryDismissDialog(prompt), "停止后不得遗留本次弹窗");
+            dialogs.Clear();
+        }
+        File.Delete(Path.Combine(fixture, "manifest.json"));
         File.WriteAllText(modePath, "slow");
         var processor = (MaaProcessor)RuntimeHelpers.GetUninitializedObject(typeof(MaaProcessor));
         var reserve = typeof(MaaProcessor).GetMethod("ReserveProjectExecution", BindingFlags.NonPublic | BindingFlags.Instance)!;
@@ -134,7 +204,8 @@ sys.exit(2 if mode=='partial' else 0)
         }
         File.WriteAllText(modePath, "partial");
         var existing = manager.CreateDialog().WithTitle("自动同步前已有提示").WithActionButton("确定", _ => { }, true);
-        existing.TryShow(); dialogs.Clear();
+        Require(existing.TryShow(), "部分失败前不应残留旧弹窗：" + string.Join(",", dialogs.Select(d => d.Title)));
+        dialogs.Clear();
         using (var execution = MaaPjskMaintenance.BeginExecution()) Wait(MaaPjskFirstLiveSync.PrepareAsync(CancellationToken.None));
         Require(MaaPjskFirstLiveSync.IsPrepared && entries.All(entry => !MaaPjskFirstLiveSync.NeedsSync([entry])),
             "partial完整索引允许继续，同进程后续演出不重复同步，已有弹窗不阻塞");

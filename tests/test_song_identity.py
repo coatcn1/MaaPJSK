@@ -61,6 +61,25 @@ class SongIdentityTests(unittest.TestCase):
         processed = matcher.ocr.read.call_args.args[0]
         self.assertEqual(np.count_nonzero(processed[:, :, 0] == 0), 309)
 
+    def test_cooperative_opening_can_resolve_actual_badge_without_assuming_task_difficulty(self):
+        matcher = self.matcher((.95, .45))
+        matcher.read_opening_text = Mock(side_effect=lambda frame, box, **kw:
+            Reading("EXPERT", .98) if box == (65, 653, 320, 692) else Reading("透明エレジー", .99))
+        with patch("project_sekai.song_identity.thumbnail", return_value=np.array([1, 0])):
+            actual = matcher.match(np.zeros((720, 1280, 3), np.uint8), None, "cooperative_final")
+        self.assertEqual(actual.difficulty, "expert")
+        self.assertEqual(actual.song_id, 520)
+        self.assertTrue(matcher.last_evidence["difficulty"]["confirmed"])
+        self.assertEqual(matcher.last_evidence["difficulty"]["source"], "opening_badge")
+
+    def test_unreadable_cooperative_opening_badge_cannot_use_preparation_as_a_guess(self):
+        matcher = self.matcher((.95, .45))
+        matcher.read_opening_text = Mock(side_effect=lambda f, box, **kw:
+            Reading("EXPERT", .49) if kw.get("badge") else Reading("透明エレジー", .99))
+        with self.assertRaisesRegex(ValueError, "左下角难度未确认"):
+            matcher.match(np.zeros((720, 1280, 3), np.uint8), None, "cooperative_final")
+        self.assertFalse(matcher.last_evidence["difficulty"]["confirmed"])
+
     def test_cooperative_opening_records_identity_before_the_missing_chart_decision(self):
         matcher = self.matcher((.95, .45))
         matcher.repository.songs[520]["charts"] = {}

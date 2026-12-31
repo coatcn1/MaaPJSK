@@ -35,6 +35,22 @@
   },
   "task": [
     {
+      "name": "UuGameStart",
+      "label": "🚀 启动游戏（UU 加速）",
+      "entry": "UuGameStart",
+      "default_check": false,
+      "description": "打开 UU 加速器，确认日服世界计划已加速后进入游戏，等待主页。可单独运行，也可放在演出任务前。",
+      "option": []
+    },
+    {
+      "name": "ReturnHome",
+      "label": "🏠 返回主页",
+      "entry": "ReturnHome",
+      "default_check": false,
+      "description": "启动或切回日服游戏，处理登录、奖励和公告，从常用演出菜单返回游戏主页。登录加载持续卡住时最多重启一次游戏。不会进入演出。",
+      "option": []
+    },
+    {
       "name": "AutoLive",
       "label": "🎶 自动演出",
       "description": "通过游戏内 AUTO LIVE 按指定次数循环。按实际单局消耗与当前体力的差额，使用选定饮料补足下一局后开启 AUTO。",
@@ -59,6 +75,19 @@
       ]
     },
     {
+      "name": "ChallengeChartLive",
+      "label": "🏆 挑战演出",
+      "entry": "ChallengeChartLive",
+      "default_check": false,
+      "description": "每日最多一曲。使用所选角色现有编队，不调整体力、不用药、不自动重试。结算时推进挑战印章，集满七枚时默认选钻石。",
+      "option": [
+        "ChallengeChartLiveTeam",
+        "ChallengeChartLiveSongMode",
+        "ChallengeChartLiveDifficulty",
+        "ChallengeChartLiveReward"
+      ]
+    },
+    {
       "name": "CooperativeChartLive",
       "label": "🤝 协力谱面演出",
       "entry": "CooperativeChartLive",
@@ -67,6 +96,19 @@
       "option": [
         "CooperativeChartLiveRoom",
         "CooperativeChartLiveSongMode",
+        "CooperativeChartLiveDifficulty",
+        "CooperativeChartLiveCount",
+        "CooperativeChartLiveRecoveryMode"
+      ]
+    },
+    {
+      "name": "FiveVsFiveChartLive",
+      "label": "⚔️ 5V5 协力演出",
+      "entry": "FiveVsFiveChartLive",
+      "default_check": false,
+      "description": "用于日服 5V5 活动公房。请先在游戏内选好阵营。自动等待组队、匹配对手和系统选歌，再切换到指定难度。演奏设置、体力和结算沿用协力流程。",
+      "option": [
+        "FiveVsFiveChartLiveRoom",
         "CooperativeChartLiveDifficulty",
         "CooperativeChartLiveCount",
         "CooperativeChartLiveRecoveryMode"
@@ -94,15 +136,698 @@
       ]
     },
     {
+      "name": "VirtualLive",
+      "label": "🎪 参加虚拟演出",
+      "entry": "VirtualLive",
+      "default_check": false,
+      "description": "按电脑本地时间预约一场。请提前启动任务并保持游戏在线，开演前自动核对日服场次并入场，确认舞台角色登场后离场。奖励由游戏结算。",
+      "option": ["VirtualLiveTime"]
+    },
+    {
+      "name": "MySekai",
+      "label": "🏡 MySEKAI 家园",
+      "entry": "MySekai",
+      "default_check": false,
+      "description": "在自宅找人对话，前往遗迹找唱片宝箱。野外用俯拍视角沿地图寻路，优先找发光点和漂流桶。只用现有体力，不用钥匙，不砍树挖矿。请先完成游戏内新手引导。",
+      "option": ["MySekaiMode"]
+    },
+    {
       "name": "AdRewards",
       "label": "📺 广告奖励",
       "entry": "AdRewards",
       "default_check": false,
-      "description": "进入手机 CM 后固定点击左上位置，不读取次数；最多三次未弹出观看确认就显示未完成。请求观看后等 10 秒，再每秒用 Android BACK 返回；90 秒无效关闭并重启日服游戏，连续三次恢复后停止并显示未完成。本次最多开始七次，领取数量未确认。",
+      "option": []
+    },
+    {
+      "name": "MuMuShutdown",
+      "label": "🔌 关闭 MuMu 模拟器",
+      "entry": "MuMuShutdown",
+      "default_check": false,
+      "description": "关闭当前连接的 MuMu 实例，确认后台虚拟机退出。可单独运行，和其他游戏任务一起勾选时自动在最后执行。不强制断电。",
       "option": []
     }
   ],
   "option": {
+    "VirtualLiveTime": {
+      "type": "input",
+      "label": "开演时间",
+      "inputs": [
+        {
+          "name": "StartTime",
+          "label": "本地时间 HH:mm，如 20:30",
+          "default": "下一个整点",
+          "pipeline_type": "string",
+          "verify": "^(?:下一个整点|(?:[01]?[0-9]|2[0-3])[:：][0-5][0-9])$",
+          "pattern_msg": "请输入下一个整点或 24 小时制时间，如 20:30"
+        }
+      ],
+      "pipeline_override": {
+        "VirtualLive": {"custom_action_param": {"time": "{StartTime}"}}
+      }
+    },
+    "MySekaiMode": {
+      "type": "select",
+      "label": "家园行动",
+      "default_case": "Daily",
+      "cases": [
+        {
+          "name": "Daily",
+          "label": "日常巡回（对话、唱片宝箱、野外采集）",
+          "pipeline_override": {"MySekai": {"custom_action_param": {"mode": "daily"}}}
+        },
+        {
+          "name": "Talk",
+          "label": "仅自宅找人对话",
+          "pipeline_override": {"MySekai": {"custom_action_param": {"mode": "talk"}}}
+        },
+        {
+          "name": "Record",
+          "label": "仅遗迹唱片宝箱",
+          "pipeline_override": {"MySekai": {"custom_action_param": {"mode": "record"}}}
+        },
+        {
+          "name": "Gather",
+          "label": "仅野外采集",
+          "pipeline_override": {"MySekai": {"custom_action_param": {"mode": "gather"}}}
+        },
+        {
+          "name": "GatherReserve",
+          "label": "仅野外采集（留约一格体力给下次宝箱）",
+          "pipeline_override": {"MySekai": {"custom_action_param": {"mode": "gather_reserve"}}}
+        },
+        {
+          "name": "Pickup",
+          "label": "仅捡野外遗留物（不点采集）",
+          "pipeline_override": {"MySekai": {"custom_action_param": {"mode": "pickup"}}}
+        }
+      ]
+    },
+    "ChallengeChartLiveReward": {
+      "type": "select",
+      "label": "每周自选奖励",
+      "default_case": "Crystal",
+      "cases": [
+        {
+          "name": "Crystal",
+          "label": "钻石",
+          "pipeline_override": {
+            "ChallengeChartLiveRewardConfig": {
+              "custom_action_param": {
+                "reward": "crystal"
+              }
+            }
+          }
+        },
+        {
+          "name": "Manual",
+          "label": "手动选择",
+          "pipeline_override": {
+            "ChallengeChartLiveRewardConfig": {
+              "custom_action_param": {
+                "reward": "manual"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ChallengeChartLiveTeam": {
+      "type": "select",
+      "label": "队伍",
+      "default_case": "VirtualSinger",
+      "cases": [
+        {
+          "name": "VirtualSinger",
+          "label": "VIRTUAL SINGER",
+          "option": [
+            "ChallengeChartLiveVirtualSingerCharacter"
+          ],
+          "pipeline_override": {
+            "ChallengeChartLiveTeamConfig": {
+              "custom_action_param": {
+                "team": "VirtualSinger"
+              },
+              "next": [
+                "ChallengeChartLiveVirtualSingerConfig"
+              ]
+            }
+          }
+        },
+        {
+          "name": "LeoNeed",
+          "label": "Leo/need",
+          "option": [
+            "ChallengeChartLiveLeoNeedCharacter"
+          ],
+          "pipeline_override": {
+            "ChallengeChartLiveTeamConfig": {
+              "custom_action_param": {
+                "team": "LeoNeed"
+              },
+              "next": [
+                "ChallengeChartLiveLeoNeedConfig"
+              ]
+            }
+          }
+        },
+        {
+          "name": "MoreMoreJump",
+          "label": "MORE MORE JUMP！",
+          "option": [
+            "ChallengeChartLiveMoreMoreJumpCharacter"
+          ],
+          "pipeline_override": {
+            "ChallengeChartLiveTeamConfig": {
+              "custom_action_param": {
+                "team": "MoreMoreJump"
+              },
+              "next": [
+                "ChallengeChartLiveMoreMoreJumpConfig"
+              ]
+            }
+          }
+        },
+        {
+          "name": "VividBadSquad",
+          "label": "Vivid BAD SQUAD",
+          "option": [
+            "ChallengeChartLiveVividBadSquadCharacter"
+          ],
+          "pipeline_override": {
+            "ChallengeChartLiveTeamConfig": {
+              "custom_action_param": {
+                "team": "VividBadSquad"
+              },
+              "next": [
+                "ChallengeChartLiveVividBadSquadConfig"
+              ]
+            }
+          }
+        },
+        {
+          "name": "WonderlandsShowtime",
+          "label": "ワンダーランズ×ショウタイム",
+          "option": [
+            "ChallengeChartLiveWonderlandsShowtimeCharacter"
+          ],
+          "pipeline_override": {
+            "ChallengeChartLiveTeamConfig": {
+              "custom_action_param": {
+                "team": "WonderlandsShowtime"
+              },
+              "next": [
+                "ChallengeChartLiveWonderlandsShowtimeConfig"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Nightcord",
+          "label": "25時、ナイトコードで。",
+          "option": [
+            "ChallengeChartLiveNightcordCharacter"
+          ],
+          "pipeline_override": {
+            "ChallengeChartLiveTeamConfig": {
+              "custom_action_param": {
+                "team": "Nightcord"
+              },
+              "next": [
+                "ChallengeChartLiveNightcordConfig"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ChallengeChartLiveVirtualSingerCharacter": {
+      "type": "select",
+      "label": "角色",
+      "default_case": "初音ミク",
+      "cases": [
+        {
+          "name": "初音ミク",
+          "label": "初音ミク",
+          "pipeline_override": {
+            "ChallengeChartLiveVirtualSingerConfig": {
+              "custom_action_param": {
+                "character": "初音ミク"
+              }
+            }
+          }
+        },
+        {
+          "name": "鏡音リン",
+          "label": "鏡音リン",
+          "pipeline_override": {
+            "ChallengeChartLiveVirtualSingerConfig": {
+              "custom_action_param": {
+                "character": "鏡音リン"
+              }
+            }
+          }
+        },
+        {
+          "name": "鏡音レン",
+          "label": "鏡音レン",
+          "pipeline_override": {
+            "ChallengeChartLiveVirtualSingerConfig": {
+              "custom_action_param": {
+                "character": "鏡音レン"
+              }
+            }
+          }
+        },
+        {
+          "name": "巡音ルカ",
+          "label": "巡音ルカ",
+          "pipeline_override": {
+            "ChallengeChartLiveVirtualSingerConfig": {
+              "custom_action_param": {
+                "character": "巡音ルカ"
+              }
+            }
+          }
+        },
+        {
+          "name": "MEIKO",
+          "label": "MEIKO",
+          "pipeline_override": {
+            "ChallengeChartLiveVirtualSingerConfig": {
+              "custom_action_param": {
+                "character": "MEIKO"
+              }
+            }
+          }
+        },
+        {
+          "name": "KAITO",
+          "label": "KAITO",
+          "pipeline_override": {
+            "ChallengeChartLiveVirtualSingerConfig": {
+              "custom_action_param": {
+                "character": "KAITO"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ChallengeChartLiveLeoNeedCharacter": {
+      "type": "select",
+      "label": "角色",
+      "default_case": "星乃一歌",
+      "cases": [
+        {
+          "name": "星乃一歌",
+          "label": "星乃一歌",
+          "pipeline_override": {
+            "ChallengeChartLiveLeoNeedConfig": {
+              "custom_action_param": {
+                "character": "星乃一歌"
+              }
+            }
+          }
+        },
+        {
+          "name": "天馬咲希",
+          "label": "天馬咲希",
+          "pipeline_override": {
+            "ChallengeChartLiveLeoNeedConfig": {
+              "custom_action_param": {
+                "character": "天馬咲希"
+              }
+            }
+          }
+        },
+        {
+          "name": "望月穂波",
+          "label": "望月穂波",
+          "pipeline_override": {
+            "ChallengeChartLiveLeoNeedConfig": {
+              "custom_action_param": {
+                "character": "望月穂波"
+              }
+            }
+          }
+        },
+        {
+          "name": "日野森志歩",
+          "label": "日野森志歩",
+          "pipeline_override": {
+            "ChallengeChartLiveLeoNeedConfig": {
+              "custom_action_param": {
+                "character": "日野森志歩"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ChallengeChartLiveMoreMoreJumpCharacter": {
+      "type": "select",
+      "label": "角色",
+      "default_case": "花里みのり",
+      "cases": [
+        {
+          "name": "花里みのり",
+          "label": "花里みのり",
+          "pipeline_override": {
+            "ChallengeChartLiveMoreMoreJumpConfig": {
+              "custom_action_param": {
+                "character": "花里みのり"
+              }
+            }
+          }
+        },
+        {
+          "name": "桐谷遥",
+          "label": "桐谷遥",
+          "pipeline_override": {
+            "ChallengeChartLiveMoreMoreJumpConfig": {
+              "custom_action_param": {
+                "character": "桐谷遥"
+              }
+            }
+          }
+        },
+        {
+          "name": "桃井愛莉",
+          "label": "桃井愛莉",
+          "pipeline_override": {
+            "ChallengeChartLiveMoreMoreJumpConfig": {
+              "custom_action_param": {
+                "character": "桃井愛莉"
+              }
+            }
+          }
+        },
+        {
+          "name": "日野森雫",
+          "label": "日野森雫",
+          "pipeline_override": {
+            "ChallengeChartLiveMoreMoreJumpConfig": {
+              "custom_action_param": {
+                "character": "日野森雫"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ChallengeChartLiveVividBadSquadCharacter": {
+      "type": "select",
+      "label": "角色",
+      "default_case": "小豆沢こはね",
+      "cases": [
+        {
+          "name": "小豆沢こはね",
+          "label": "小豆沢こはね",
+          "pipeline_override": {
+            "ChallengeChartLiveVividBadSquadConfig": {
+              "custom_action_param": {
+                "character": "小豆沢こはね"
+              }
+            }
+          }
+        },
+        {
+          "name": "白石杏",
+          "label": "白石杏",
+          "pipeline_override": {
+            "ChallengeChartLiveVividBadSquadConfig": {
+              "custom_action_param": {
+                "character": "白石杏"
+              }
+            }
+          }
+        },
+        {
+          "name": "東雲彰人",
+          "label": "東雲彰人",
+          "pipeline_override": {
+            "ChallengeChartLiveVividBadSquadConfig": {
+              "custom_action_param": {
+                "character": "東雲彰人"
+              }
+            }
+          }
+        },
+        {
+          "name": "青柳冬弥",
+          "label": "青柳冬弥",
+          "pipeline_override": {
+            "ChallengeChartLiveVividBadSquadConfig": {
+              "custom_action_param": {
+                "character": "青柳冬弥"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ChallengeChartLiveWonderlandsShowtimeCharacter": {
+      "type": "select",
+      "label": "角色",
+      "default_case": "天馬司",
+      "cases": [
+        {
+          "name": "天馬司",
+          "label": "天馬司",
+          "pipeline_override": {
+            "ChallengeChartLiveWonderlandsShowtimeConfig": {
+              "custom_action_param": {
+                "character": "天馬司"
+              }
+            }
+          }
+        },
+        {
+          "name": "鳳えむ",
+          "label": "鳳えむ",
+          "pipeline_override": {
+            "ChallengeChartLiveWonderlandsShowtimeConfig": {
+              "custom_action_param": {
+                "character": "鳳えむ"
+              }
+            }
+          }
+        },
+        {
+          "name": "草薙寧々",
+          "label": "草薙寧々",
+          "pipeline_override": {
+            "ChallengeChartLiveWonderlandsShowtimeConfig": {
+              "custom_action_param": {
+                "character": "草薙寧々"
+              }
+            }
+          }
+        },
+        {
+          "name": "神代類",
+          "label": "神代類",
+          "pipeline_override": {
+            "ChallengeChartLiveWonderlandsShowtimeConfig": {
+              "custom_action_param": {
+                "character": "神代類"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ChallengeChartLiveNightcordCharacter": {
+      "type": "select",
+      "label": "角色",
+      "default_case": "宵崎奏",
+      "cases": [
+        {
+          "name": "宵崎奏",
+          "label": "宵崎奏",
+          "pipeline_override": {
+            "ChallengeChartLiveNightcordConfig": {
+              "custom_action_param": {
+                "character": "宵崎奏"
+              }
+            }
+          }
+        },
+        {
+          "name": "朝比奈まふゆ",
+          "label": "朝比奈まふゆ",
+          "pipeline_override": {
+            "ChallengeChartLiveNightcordConfig": {
+              "custom_action_param": {
+                "character": "朝比奈まふゆ"
+              }
+            }
+          }
+        },
+        {
+          "name": "東雲絵名",
+          "label": "東雲絵名",
+          "pipeline_override": {
+            "ChallengeChartLiveNightcordConfig": {
+              "custom_action_param": {
+                "character": "東雲絵名"
+              }
+            }
+          }
+        },
+        {
+          "name": "暁山瑞希",
+          "label": "暁山瑞希",
+          "pipeline_override": {
+            "ChallengeChartLiveNightcordConfig": {
+              "custom_action_param": {
+                "character": "暁山瑞希"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "ChallengeChartLiveSongMode": {
+      "type": "select",
+      "label": "选曲方式",
+      "default_case": "Current",
+      "cases": [
+        {
+          "name": "Current",
+          "label": "当前歌曲",
+          "pipeline_override": {
+            "ChallengeChartLiveSongConfig": {
+              "custom_action_param": {
+                "song_mode": "current"
+              }
+            }
+          }
+        },
+        {
+          "name": "Random",
+          "label": "随机选取",
+          "pipeline_override": {
+            "ChallengeChartLiveSongConfig": {
+              "custom_action_param": {
+                "song_mode": "random"
+              }
+            }
+          }
+        },
+        {
+          "name": "Specified",
+          "label": "指定歌曲搜索",
+          "option": [
+            "ChallengeChartLiveSongName"
+          ],
+          "pipeline_override": {
+            "ChallengeChartLiveSongConfig": {
+              "custom_action_param": {
+                "song_mode": "specified"
+              },
+              "next": [
+                "ChallengeChartLiveSongNameConfig"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "ChallengeChartLiveSongName": {
+      "type": "input",
+      "label": "完整歌曲名",
+      "inputs": [
+        {
+          "name": "SongName",
+          "label": "本地目录中的完整曲名",
+          "default": "",
+          "pipeline_type": "string",
+          "verify": "^.+$",
+          "pattern_msg": "请输入完整曲名"
+        }
+      ],
+      "pipeline_override": {
+        "ChallengeChartLiveSongNameConfig": {
+          "custom_action_param": {
+            "song_name": "{SongName}"
+          }
+        }
+      }
+    },
+    "ChallengeChartLiveDifficulty": {
+      "type": "select",
+      "label": "谱面难度",
+      "default_case": "EASY",
+      "cases": [
+        {
+          "name": "EASY",
+          "label": "EASY",
+          "pipeline_override": {
+            "ChallengeChartLiveDifficultyConfig": {
+              "custom_action_param": {
+                "difficulty": "easy"
+              }
+            }
+          }
+        },
+        {
+          "name": "NORMAL",
+          "label": "NORMAL",
+          "pipeline_override": {
+            "ChallengeChartLiveDifficultyConfig": {
+              "custom_action_param": {
+                "difficulty": "normal"
+              }
+            }
+          }
+        },
+        {
+          "name": "HARD",
+          "label": "HARD",
+          "pipeline_override": {
+            "ChallengeChartLiveDifficultyConfig": {
+              "custom_action_param": {
+                "difficulty": "hard"
+              }
+            }
+          }
+        },
+        {
+          "name": "EXPERT",
+          "label": "EXPERT",
+          "pipeline_override": {
+            "ChallengeChartLiveDifficultyConfig": {
+              "custom_action_param": {
+                "difficulty": "expert"
+              }
+            }
+          }
+        },
+        {
+          "name": "MASTER",
+          "label": "MASTER",
+          "pipeline_override": {
+            "ChallengeChartLiveDifficultyConfig": {
+              "custom_action_param": {
+                "difficulty": "master"
+              }
+            }
+          }
+        },
+        {
+          "name": "APPEND",
+          "label": "APPEND",
+          "pipeline_override": {
+            "ChallengeChartLiveDifficultyConfig": {
+              "custom_action_param": {
+                "difficulty": "append"
+              }
+            }
+          }
+        }
+      ]
+    },
     "OneShotChartLiveDifficulty": {
       "type": "select",
       "label": "谱面难度",
@@ -723,6 +1448,35 @@
             "CooperativeChartLiveRoomConfig": {
               "custom_action_param": {
                 "room": "veteran"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "FiveVsFiveChartLiveRoom": {
+      "type": "select",
+      "label": "公房类型",
+      "default_case": "Free",
+      "cases": [
+        {
+          "name": "Free",
+          "label": "自由房间",
+          "pipeline_override": {
+            "FiveVsFiveChartLiveRoomConfig": {
+              "custom_action_param": {
+                "five_vs_five_room": "free"
+              }
+            }
+          }
+        },
+        {
+          "name": "Veteran",
+          "label": "资深房间",
+          "pipeline_override": {
+            "FiveVsFiveChartLiveRoomConfig": {
+              "custom_action_param": {
+                "five_vs_five_room": "veteran"
               }
             }
           }

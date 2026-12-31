@@ -1,0 +1,14 @@
+{
+  "MySekai": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "ProjectSekaiMySekai",
+    "custom_action_param": {"mode": "daily"},
+    "focus": {
+      "Node.Action.Starting": {"content": "开始 MySEKAI 家园行动", "display": ["log"]},
+      "Node.Action.Succeeded": {"content": "家园行动结束，详情见任务日志", "display": ["log"]},
+      "Node.Action.Failed": {"content": "家园行动未完成或已停止，详情见任务日志", "display": ["log", "toast"]}
+    }
+  },
+  "MySekaiLog": {"recognition": "DirectHit", "action": "DoNothing", "post_delay": 0}
+}

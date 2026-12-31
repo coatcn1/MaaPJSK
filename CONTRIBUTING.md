@@ -52,7 +52,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<项目完整路径>\script
 
 源码和已运行的 Agent 是不同状态。修改后先停止任务并关闭本项目 MFA，再运行原命令；已有窗口不会被重部署。部署保留用户演奏设置、任务次数、消耗、Profile 和曲库，本地曲库共用仓库中的 `resource/charts/`。
 
-仅部署时使用 `-StageOnly`，不会打开窗口；本项目 MFA 必须先关闭，其他项目的 MFA 可以继续运行。普通启动仍检查 MFA 互斥。`-VerifyAdbEndpoint` 仅供诊断保存的连接端点，正常启动不需要；不修改 PATH、PowerShell Profile 或创建额外命令入口。
+仅部署时使用 `-StageOnly`，不会打开窗口；本项目 MFA 必须先关闭，其他项目的 MFA 可以继续运行。与其他 MFA 并行启动前先构建设置页。启动脚本核对带设备保护的 Core 哈希，连接时再检查其他 MFA 所选设备。`-VerifyAdbEndpoint` 仅供诊断保存的连接端点，正常启动不需要；不修改 PATH、PowerShell Profile 或创建额外命令入口。
+
+开发版启动从本机进程表核对同名 MFA 的路径，无法确认归属时中止部署。Windows 上 Agent 首次导入 `platform` 时采用 Python 的无 WMI 兼容路径，避免系统查询阻塞 MaaFramework 注册。这个选择只影响当前 Agent 进程，不修改系统服务或 Python 安装。
 
 ## 验证
 
@@ -60,9 +62,13 @@ Python 逻辑先跑受影响测试。涉及任务入口、恢复、持久化、N
 
 ```powershell
 & $pjskPython -X utf8 -m unittest discover -s tests -v
+dotnet run --project tests/DeviceGuardSmoke -c Release
+dotnet run --project tests/MuMuShutdownSmoke -c Release
 dotnet run --project tests/MfaChartSettingsSmoke/MfaChartSettingsSmoke.csproj -c Release -r win-x64 -- $pjskPython '.local/chart-settings/settings-offscreen.png'
 git diff --check
 ```
+
+修改家园地图或巡路后，在仓库根目录运行 `& $pjskPython -X utf8 scripts/check_mysekai_routes.py`。默认按各区实测的镜头朝向估算地标可见范围。追加 `--yaw 0` 可统一朝向，`--json` 会输出路径和未覆盖点。该估算可用于比较路线，实际定位、碰撞和采集仍需实机验证。
 
 纯文档修改检查本地链接、标题结构、代码围栏与差异。不要把当前测试数量作为永久门槛。
 

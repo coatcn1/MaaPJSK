@@ -49,7 +49,8 @@ class SoloLoginControllerLifetimeTests(unittest.TestCase):
                 self.assertEqual(workflow.device.screenshot(), 'frame')
                 self.assertEqual(tasker.generation, 1)
                 self.assertIs(login.call_args.args[0], workflow.device)
-                login.return_value.run.assert_called_once_with()
+                self.assertIs(login.call_args.kwargs["startup"], True)
+                login.return_value.run.assert_called_once_with(return_home=False)
 
 
 if __name__ == '__main__':

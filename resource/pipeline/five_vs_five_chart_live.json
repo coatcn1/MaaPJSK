@@ -1,0 +1,20 @@
+{
+  "FiveVsFiveChartLive": {
+    "recognition": "DirectHit",
+    "action": "DoNothing",
+    "next": [
+      "FiveVsFiveChartLiveRoomConfig"
+    ]
+  },
+  "FiveVsFiveChartLiveRoomConfig": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "ProjectSekaiCooperativeLiveConfig",
+    "custom_action_param": {
+      "five_vs_five_room": "free"
+    },
+    "next": [
+      "CooperativeChartLiveDifficultyConfig"
+    ]
+  }
+}

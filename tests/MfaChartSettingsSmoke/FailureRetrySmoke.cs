@@ -75,6 +75,10 @@ internal static class FailureRetrySmoke
                     && custom.Value<string>("execution_id") == arraySession.ExecutionId,
                 "最终只追加 Run 参数身份，并保留最后生效的旧参数字段");
             arraySession.Claim("STOPPED");
+            var five = new MaaPjskFailureSummary(root);
+            var fiveRun = JObject.Parse(five.Prepare("FiveVsFiveChartLive", "{}")!)["CooperativeChartLiveRun"]!["custom_action_param"]!;
+            require(fiveRun.Value<string>("execution_id") == five.ExecutionId
+                && five.Claim("STOPPED").Single().Content.Contains("协力"), "5V5 必须把本次执行身份传给共用协力节点");
             string Seed(MaaPjskFailureSummary session, bool finalized = true, int failures = 2, string status = "stopped")
             {
                 var param = JObject.Parse(session.Prepare("SoloChartLive", "{\"SoloChartLiveRun\":{\"custom_action_param\":{\"preserved\":7}},\"OtherNode\":{\"next\":[]}}")!);
@@ -97,8 +101,8 @@ internal static class FailureRetrySmoke
             var two = Seed(first);
             require(one != two, "同一 closure 重复 AppendTask 必须每次生成新的 summary 身份");
             require(first.Prepare("SoloChartLiveLog", "{}") == "{}", "嵌套日志不能覆盖真实演出身份");
-            foreach (var entry in new[] { "SoloChartCalibration", "OneShotChartLive", "AutoLive" })
-                require(first.Prepare(entry, "{}") == "{}", "校准、一键和 AUTO 不接入死亡重试汇总");
+            foreach (var entry in new[] { "SoloChartCalibration", "ChallengeChartLive", "OneShotChartLive", "AutoLive" })
+                require(first.Prepare(entry, "{}") == "{}", "挑战、校准、一键和 AUTO 不接入死亡重试汇总");
             var notices = first.Claim("STOPPED");
             require(notices.Count == 2 && notices.All(notice => notice.Content.Contains("累计失败：2 次")), "两个真实 run 应各保留累计失败");
             require(!File.Exists(Path.Combine(root, "config", "play-failure-summaries", one + ".json"))

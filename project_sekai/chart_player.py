@@ -31,8 +31,12 @@ GOLD_TAP_SINGLE_FOLLOWER_GUARD = GOLD_TAP_PAIR_GUARD and os.environ.get('MAAPJSK
 GOLD_TAP_BLUE_CONTEXT_GUARD = (os.environ.get('MAAPJSK_GOLD_TAP_BLUE_CONTEXT_GUARD') == '1'
                               and os.environ.get('MAAPJSK_GOLD_TAP_HEAD_GUARD') != '0'
                               and os.environ.get('MAAPJSK_GOLD_TAP_FOLLOWERS_GUARD') != '0')
+TAP_FIT_OUTLIER_GUARD = os.environ.get('MAAPJSK_TAP_FIT_OUTLIER_GUARD') != '0'
 START_ANCHOR_VERSION = ((30 if GOLD_TAP_SINGLE_FOLLOWER_GUARD else 29 if GOLD_TAP_PAIR_GUARD else 28)
-                        + (3 if GOLD_TAP_BLUE_CONTEXT_GUARD else 0))
+                        + (3 if GOLD_TAP_BLUE_CONTEXT_GUARD else 0)
+                        + (6 if TAP_FIT_OUTLIER_GUARD else 0))
+_WIDE_FIT_RESIDUAL_PX = 12
+_STRICT_FIT_RESIDUAL_PX = 4
 
 
 def _trace_flick_start(gesture: Gesture, busy_until: float, first: Gesture, continuation: bool) -> float:
@@ -1559,7 +1563,7 @@ class ChartBoundHeadTracker:
         return y
 
 
-def _trace_fit_window(samples, seconds):
+def _mature_fit_window(samples, seconds):
     # 两端必须来自已接受真帧；不足成熟跨度或八点时不能退回噪声短窗口。
     if len(samples) < 8 or samples[-1][0] - samples[0][0] < seconds:
         return None
@@ -1595,7 +1599,7 @@ def _anchor_fit_candidates(recent, captured_at, short_window, *, preserve_qualit
             first_hit = origin + (math.log(570 + shift) - intercept) / velocity
             current_velocity = velocity * (heights[-1] + shift)
         residual = float(np.max(np.abs(heights - predicted)))
-        if 60 <= current_velocity <= 9000 and residual <= (4 if short_window else 12):
+        if 60 <= current_velocity <= 9000 and residual <= (_STRICT_FIT_RESIDUAL_PX if short_window else _WIDE_FIT_RESIDUAL_PX):
             # 已进入歧义等待后，早模型不能仅因剩余时间不足就消失并放行迟模型。
             if preserve_quality or first_hit <= captured_at + .8:
                 quality_candidates.append((residual, name, first_hit))
@@ -1604,10 +1608,47 @@ def _anchor_fit_candidates(recent, captured_at, short_window, *, preserve_qualit
     return candidates, quality_candidates
 
 
+def _refit_single_tap_outlier(samples, captured_at):
+    # 末段只用成熟且连续的实测点作独立预测；只允许确认一个更早的偏离点。
+    tail = _mature_fit_window(samples, .500)
+    if tail is None:
+        return None
+    origin = tail[0][0]
+    times = np.array([when - origin for when, _ in samples])
+    heights = np.array([y for _, y in samples])
+    tail_start = bisect_left(samples, tail[0])
+    rate, intercept = np.polyfit(times[tail_start:], np.log(heights[tail_start:] + 30), 1)
+    if rate <= 0:
+        return None
+    errors = np.abs(heights - (np.exp(rate * times + intercept) - 30))
+    if float(errors[tail_start:].max()) > _STRICT_FIT_RESIDUAL_PX:
+        return None
+    outliers = np.flatnonzero(errors > _WIDE_FIT_RESIDUAL_PX)
+    if len(outliers) != 1 or not 0 < outliers[0] < tail_start:
+        return None
+    removed = int(outliers[0])
+    inliers = samples[:removed] + samples[removed + 1:]
+    candidates, _ = _anchor_fit_candidates(inliers, captured_at, False)
+    # 仅复用原透视模型的严格质量，不靠放宽残差或另选一个远离末段预测的模型启动。
+    if not any(model == 'perspective' and residual <= _STRICT_FIT_RESIDUAL_PX
+               for residual, model, _ in candidates):
+        return None
+    reference_hit = origin + (math.log(600) - intercept) / rate
+    return inliers, candidates, {
+        'excluded_sample': samples[removed],
+        'reference_first_hit': float(reference_hit),
+        'reference_residual_pixels': float(errors[tail_start:].max()),
+    }
+
+
 class StartAnchor:
     def __init__(self, gesture: Gesture, *, minimum_samples: int = 2, simultaneous_gestures=(), dense_following_gestures=(), gold_tap_following_gestures=(), gold_tap_slide_following_gestures=(), gold_tap_context_chart=None) -> None:
         self.gesture = gesture
         self.minimum_samples = minimum_samples
+        self.tap_fit_outlier_guard = (TAP_FIT_OUTLIER_GUARD and minimum_samples >= 4
+            and gesture.kind == 'tap' and not gesture.flick
+            and (gold_tap_context_chart is None or isinstance(gold_tap_context_chart, Chart) and sum(
+                abs(note.start - gesture.start) <= 1e-9 for note in gold_tap_context_chart.gestures) == 1))
         # 双金色长条保护默认开启，仅明确 0 回退；本局初始化冻结，纯检测函数不读取环境。
         self.gold_slide_pair_guard = os.environ.get("MAAPJSK_GOLD_SLIDE_PAIR_GUARD") != "0"
         self.simultaneous_gestures = validated_simultaneous(gesture, simultaneous_gestures,
@@ -1781,8 +1822,8 @@ class StartAnchor:
         if len(self.samples) >= 8 and (recent[-1][0] - recent[0][0] < .250 or self.ambiguity_defer is not None):
             if self.chart_bound_tracker is not None and self.chart_bound_tracker.trace_identity_requires_constellation:
                 # 已逐帧证明身份的 TRACE 只用成熟近期运动预测时刻，避免顶部非平稳段拖偏外推。
-                recent = _trace_fit_window(self.samples, .500)
-                trace_check = _trace_fit_window(self.samples, .250)
+                recent = _mature_fit_window(self.samples, .500)
+                trace_check = _mature_fit_window(self.samples, .250)
                 if recent is None or trace_check is None:
                     self.observation['timing_windows'] = {'status': 'waiting_mature_history'}
                     return None
@@ -1856,8 +1897,18 @@ class StartAnchor:
                         self.failure_reason = "trajectory_model_ambiguity_margin"
                         raise RuntimeError("首音轨迹模型时刻仍有歧义且启动余量不足，拒绝从歌曲中途开始")
                     return None
+        outlier_refit = None
         if not candidates:
-            return None
+            # 原宽窗已经有质量合格的模型时，保留其等待或拒绝，避免改变原本正常开场。
+            if (self.tap_fit_outlier_guard and self.chart_bound_tracker is None
+                    and fit_window == "wide_trajectory" and self.ambiguity_defer is None
+                    and self.samples[0][1] < 130 and capture_seconds > 0
+                    and not _anchor_fit_candidates(recent, captured_at, False, preserve_quality=True)[0]):
+                refit = _refit_single_tap_outlier(recent, captured_at)
+                if refit is not None:
+                    recent, candidates, outlier_refit = refit
+            if not candidates:
+                return None
         residual, name, first_hit = min(candidates)
         selection = "minimum_residual"
         perspective = next((candidate for candidate in candidates if candidate[1] == "perspective"), None)
@@ -1867,6 +1918,9 @@ class StartAnchor:
             if name != "perspective":
                 selection = "perspective_pixel_tie"
             residual, name, first_hit = perspective
+        if outlier_refit is not None and (abs(first_hit - outlier_refit['reference_first_hit']) > .020
+                or first_hit - captured_at <= capture_seconds + .080):
+            return None
         if trace_check is not None:
             if not check_candidates:
                 self.observation['timing_windows'] = {'status': 'waiting_check_model'}
@@ -1908,6 +1962,8 @@ class StartAnchor:
                                    for error, model, hit in candidates]}
         if trace_check is not None:
             self.fit['timing_windows'] = dict(self.observation['timing_windows'])
+        if outlier_refit is not None:
+            self.fit['tap_outlier_refit'] = outlier_refit
         if self.ambiguity_guard:
             self.fit["ambiguity_guard"] = {"enabled": True, "deferred": self.ambiguity_defer is not None}
             if self.ambiguity_defer is not None:
@@ -1946,11 +2002,22 @@ class ChartPlayer:
         self.last_observation = -math.inf
         self.sent_actions = 0
 
+    def _touch_ack(self, job, *, releasing=False):
+        # 演奏回执超时只能停止本轮并清理，绝不重发原动作。停止请求不能跳过松指。
+        deadline = self.clock() + 2.
+        while not job.done:
+            if not releasing and self.stop_requested():
+                raise InterruptedError("用户已停止谱面演出")
+            if self.clock() >= deadline:
+                raise RuntimeError("MFA 多点触控回执超时，停止派发并尝试释放")
+            self.sleeper(.0005)
+        return job.succeeded
+
     def release(self) -> None:
         failures = []
         for contact in sorted(self.active):
             try:
-                if not self.controller.post_touch_up(contact).wait().succeeded:
+                if not self._touch_ack(self.controller.post_touch_up(contact), releasing=True):
                     failures.append(contact)
             except Exception:
                 failures.append(contact)
@@ -1989,7 +2056,7 @@ class ChartPlayer:
                     job = self.controller.post_touch_move(event.x, event.y, event.contact, 1)
                 else:
                     job = self.controller.post_touch_up(event.contact)
-                if not job.wait().succeeded:
+                if not self._touch_ack(job):
                     raise RuntimeError(f"MFA 多点触控失败：{event.kind}，触点 {event.contact}")
                 if event.kind == "up":
                     self.active.discard(event.contact)

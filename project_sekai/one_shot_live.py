@@ -178,7 +178,7 @@ class OneShotLive(SoloLive):
                 report["phase"] = "playing"
                 _write_json(directory / "report.json", report)
                 if native_player is not None:
-                    self.play_native(native_player, epoch, offset_ms)
+                    self.play_native(native_player, epoch, offset_ms, report=report)
                 else:
                     self.play(events, epoch, offset_ms, report, directory)
                 close_player()

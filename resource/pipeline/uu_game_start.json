@@ -1,0 +1,14 @@
+{
+  "UuGameStart": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "ProjectSekaiUuGameStart",
+    "custom_action_param": {},
+    "focus": {
+      "Node.Action.Starting": {"content": "正在检查 UU 加速器和日服世界计划", "display": ["log"]},
+      "Node.Action.Succeeded": {"content": "已确认 UU 加速和日服游戏主页", "display": ["log", "toast"]},
+      "Node.Action.Failed": {"content": "UU 启动流程未完成或已停止，请查看任务日志", "display": ["log", "toast"]}
+    }
+  },
+  "UuGameStartLog": {"recognition": "DirectHit", "action": "DoNothing", "post_delay": 0}
+}

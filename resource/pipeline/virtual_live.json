@@ -1,0 +1,14 @@
+{
+  "VirtualLive": {
+    "recognition": "DirectHit",
+    "action": "Custom",
+    "custom_action": "ProjectSekaiVirtualLive",
+    "custom_action_param": {"time": "下一个整点"},
+    "focus": {
+      "Node.Action.Starting": {"content": "准备参加虚拟演出", "display": ["log"]},
+      "Node.Action.Succeeded": {"content": "已确认登场并离场，奖励以游戏实际发放为准", "display": ["log"]},
+      "Node.Action.Failed": {"content": "虚拟演出未完成或已停止，详情见任务日志", "display": ["log", "toast"]}
+    }
+  },
+  "VirtualLiveLog": {"recognition": "DirectHit", "action": "DoNothing", "post_delay": 0}
+}

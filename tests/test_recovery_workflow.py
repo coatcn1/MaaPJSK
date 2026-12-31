@@ -13,16 +13,16 @@ from project_sekai.maa_device import MaaDevice
 class ControllerClickTests(unittest.TestCase):
     def test_failed_click_is_reported_instead_of_silently_waiting(self) -> None:
         controller = SimpleNamespace(post_click=Mock())
-        controller.post_click.return_value.wait.return_value.succeeded = False
+        controller.post_click.return_value.succeeded = False
         with self.assertRaisesRegex(RuntimeError, "控制器点击失败"):
             MaaDevice(controller).tap(794, 386)
 
     def test_successful_click_waits_for_controller_completion(self) -> None:
         controller = SimpleNamespace(post_click=Mock())
-        controller.post_click.return_value.wait.return_value.succeeded = True
+        controller.post_click.return_value.succeeded = True
         MaaDevice(controller).tap(794, 386)
         controller.post_click.assert_called_once_with(794, 386)
-        controller.post_click.return_value.wait.assert_called_once_with()
+        controller.post_click.return_value.wait.assert_not_called()
 
 
 class RecoveryButtonLayoutTests(unittest.TestCase):

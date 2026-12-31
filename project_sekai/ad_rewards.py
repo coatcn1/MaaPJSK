@@ -6,20 +6,29 @@ import hashlib
 from pathlib import Path
 import re
 import time
+import unicodedata
 from uuid import uuid4
 
 import cv2
 import numpy as np
 
-from .diagnostics import write_json as _write_json, make_directory, enabled
+from .ad_android import ad_focus, task_pair
+from .ad_playback import AdPlayback, PLAYER_ACTIVITIES, STORE, is_player
+from .device import DeviceReadError, navigation_read, navigation_request
+from .diagnostics import write_json as _write_json, make_directory
+from .login_popup import (date_update_ok, dialog_bounds, menu_back_visible, new_data_notice,
+                          reward_popup, same_content)
+from .navigator import ENTRY_RESTART_AFTER
 from .ocr import LineOcr
 from .song_identity import read_image, write_image
+from .title_screen import title_screen_visible
+from .uu_game_start import GAME, GAME_ACTIVITIES, focused_app
 
 
 REWARD_POINT = (249, 328)
 WATCH_POINT = (760, 542)
+REWARD_NOTICE_POINT = (1100, 535)
 MAX_AD_STARTS = 7
-BACK_RECOVERY_SECONDS = 90.
 
 
 def loading_spinner(frame):
@@ -69,6 +78,22 @@ class AdRewardPages:
     def text_is(self, frame, box, expected):
         reading = self.ocr.read(frame, box)
         return reading.confidence >= .8 and re.sub(r"\s+", "", reading.text) == expected
+
+    def bonus_received(self, frame):
+        # 体力到账只显示一行窄横幅。上下边缘、暗色遮罩和原 CM 按钮都要存在，不接管回复询问或道具确认。
+        if not self.matches(frame, "ad_rewards"):
+            return False
+        red = frame[:, :100, 2]
+        if (np.median(red[301:304]) - np.median(red[312:315]) < 40
+                or np.median(red[420:423]) - np.median(red[404:407]) < 40):
+            return False
+        sides = np.hstack((frame[314:407:4, :250:4], frame[314:407:4, -250::4]))
+        if np.mean((sides[:, :, 0].astype(np.int16) - sides[:, :, 2] >= 16) & (sides.max(axis=2) < 180)) < .8:
+            return False
+        line = self.ocr.read(frame, (452, 337, 828, 384))
+        text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", line.text))
+        # 日文字模中的浊点与半浊点偶尔混淆，容差只给这两个音节，数量与已完成的动词必须完全一致。
+        return line.confidence >= .9 and re.fullmatch(r"ライ[ブプ][ボポ]ーナスを5回復しました[。.]?", text) is not None
 
     def unique_target(self, frame, name, viewport):
         template, _ = self.anchors[name]
@@ -120,10 +145,25 @@ class AdRewardPages:
         if (self.matches(frame, "ad_watch_question") or self.matches(frame, "ad_watch_bonus_question")) \
                 and self.matches(frame, "ad_watch_start"):
             return {"state": "watch_confirm"}
-        # 遮罩与加载帧仍保留背景文字；绝对亮度门槛阻止归一化模板把它们误判为返回。
-        if self.matches(frame, "ad_rewards") and np.median(frame[145:157, 141:170]) >= 235:
-            return {"state": "rewards"}
         navigator = getattr(self, 'navigator', None)
+        # 多件奖励会遮住左上按钮的右缘，单件奖励仍可完整命中。用按钮亮度区分可操作列表和横幅下的列表。
+        if np.median(frame[145:157, 141:170]) >= 235:
+            clear = np.median(frame[312:344, 139:358]) >= 190
+            if clear and self.matches(frame, "ad_rewards"):
+                return {"state": "rewards"}
+            if (not clear and navigator is not None and menu_back_visible(frame)
+                    and self.text_is(frame, (186, 308, 295, 344), "CM視聴")):
+                popup = reward_popup(frame, self.ocr, managed=True)
+                if (((popup is not None and popup.kind == "reward") or self.bonus_received(frame))
+                        and not title_screen_visible(frame, navigator)
+                        and all(name in navigator.templates and navigator.match(frame, name)[0] < navigator.threshold
+                                for name in ("life_hud", "playing"))):
+                    return {"state": "reward_notice"}
+                return {"state": "unknown"}
+        # 仅在游戏主窗口内复用登录弹窗校验。观看确认、播放器控件和普通 OK 不走此分支。
+        if (navigator is not None and dialog_bounds(frame) and new_data_notice(frame, navigator, self.ocr)
+                and date_update_ok(frame, self.ocr) and not title_screen_visible(frame, navigator)):
+            return {"state": "new_data"}
         hud_absent = (navigator is not None and not any(
             name in navigator.templates and navigator.match(frame, name)[0] >= navigator.threshold
             for name in ('life_hud', 'playing')))
@@ -158,6 +198,7 @@ class AdRewards:
         self.log = log_message or (lambda message: print(message, flush=True))
         self.clock, self.sleeper = clock or time.monotonic, sleeper or time.sleep
         self.game_login = game_login
+        self.ad_owner = None
 
     def check_stop(self):
         if self.stop_requested():
@@ -167,7 +208,7 @@ class AdRewards:
         deadline = self.clock() + seconds
         while self.clock() < deadline:
             self.check_stop()
-            self.sleeper(min(.1, deadline - self.clock()))
+            self.sleeper(max(0., min(.1, deadline - self.clock())))
         self.check_stop()
 
     def persist(self):
@@ -175,7 +216,8 @@ class AdRewards:
 
     def observe(self):
         self.check_stop()
-        frame = self.device.screenshot()
+        frame = navigation_read(self.device.screenshot, check_stop=self.check_stop, retry_log=self.log,
+                                pause=self.pause)
         self.check_stop()
         state = self.pages.observe(frame)
         self.last_frame = frame
@@ -197,7 +239,11 @@ class AdRewards:
         self.check_stop()
         self.report["navigation"].append({"request": reason, "point": list(point)})
         self.persist()
-        self.device.tap(*point)
+        self.check_stop()
+        if point == (42, 42) and not self.report.get("started_ads"):
+            navigation_request(lambda: self.device.tap(*point), self.log)
+        else:
+            self.device.tap(*point)
 
     def switch_world_map(self):
         deadline = self.clock() + 20.
@@ -242,12 +288,48 @@ class AdRewards:
             self.pause(.25)
         raise TimeoutError("世界地图三次请求或 20 秒期限内未确认实际城市地图")
 
+    def open_home_map(self):
+        # 仅重试主页左上角的地图入口。观看请求发出后，原有广告恢复期限和重启预算不变。
+        pages = {"home", "street", "street_cm"}
+        self.tap_state(pages, (42, 42), "打开主页地图")
+        if self.report.get("started_ads"):
+            return self.wait_state({"map", "world_map"})[0]
+        deadline, last_request = self.clock() + 20., self.clock()
+        requests = 1
+        while self.clock() < deadline:
+            state, _ = self.observe()
+            if state["state"] in {"map", "world_map"}:
+                return state
+            if state["state"] in pages and self.clock() - last_request >= 1.:
+                if (requests >= ENTRY_RESTART_AFTER and self.game_login is not None
+                        and not self.report.get("map_restart_checked")):
+                    self.report["map_restart_checked"] = True
+                    if self.game_login.navigator.restart_stalled_entry("home"):
+                        self.report["map_restarted"] = True
+                        deadline = self.clock() + 20.
+                else:
+                    self.tap_state(pages, (42, 42), "打开主页地图")
+                    requests += 1
+                last_request = self.clock()
+            self.pause(.25)
+        raise TimeoutError("广告导航未确认主页地图")
+
     def navigate(self):
-        state, frame = self.wait_state({"home", "street", "street_cm", "rewards"})
+        entry = {"home", "street", "street_cm", "rewards", "reward_notice"}
+        if self.game_login is not None and "game_update" not in self.report:
+            entry.add("new_data")
+        state, frame = self.wait_state(entry)
+        if state["state"] == "reward_notice":
+            # 重新启动时只收起游戏已有的到账提示，不给新任务增加观看或返回计数。
+            state = {"state": self.clear_reward_notice(self.report, self.clock() + 8.)}
+            frame = self.last_frame
+        if state["state"] == "new_data":
+            # 任务重开时可能仍停在上次的游戏提示，不继承上次的广告或计数。
+            self._login_after_update(None, self.clock() + 6.)
+            state, frame = self.wait_state({"home"})
         if state['state'] == 'rewards':
             return state, frame
-        self.tap_state({"home", "street", "street_cm"}, (42, 42), "打开主页地图")
-        state, _ = self.wait_state({"map", "world_map"})
+        state = self.open_home_map()
         if state["state"] == "world_map":
             self.switch_world_map()
         current, _ = self.observe()
@@ -256,72 +338,255 @@ class AdRewards:
         self.report["navigation"].append({"request": "前往スクランブル交差点", "point": current['target']})
         self.persist()
         self.check_stop()
-        self.device.tap(*current['target'])
-        self.wait_state({"home", "street", "street_cm"})
-        self.pause(1.)
-        for _ in range(3):
-            state, _ = self.observe()
-            if state["state"] == "street_cm":
-                break
-            if state["state"] not in {"home", "street"}:
-                state, _ = self.wait_state({"home", "street", "street_cm"})
-                if state["state"] == "street_cm":
-                    break
-            self.check_stop()
-            self.report["navigation"].append({"request": "向左滑到街道最右", "swipe": [1050, 520, 250, 520]})
-            self.persist()
-            self.device.swipe(1050, 520, 250, 520, 450)
-            self.pause(1.)
-        self.wait_state({"street_cm"})
-        current, _ = self.observe()
-        if current["state"] != "street_cm" or not current.get("target"):
-            raise RuntimeError("点击前手机 CM 位置未确认，拒绝沿用旧位置")
-        self.report['navigation'].append({'request': '打开 CM 奖励页', 'point': current['target']})
-        self.persist()
-        self.check_stop()
-        self.device.tap(*current['target'])
-        self.pause(.3)
-        deadline = self.clock() + 2.
+        navigation_request(lambda: self.device.tap(*current["target"]), self.log)
+        deadline, retry_at = self.clock() + 20., self.clock() + 1.
+        previous = None
         while self.clock() < deadline:
-            state, frame = self.observe()
-            if not loading_spinner(frame):
-                # 最近一次 CM 请求已成功；不再等待奖励布局或次数识别，以实际观看弹窗决定是否可点。
-                return {'state': 'reward_entry'}, frame
-            self.pause(.1)
-        raise TimeoutError('CM 入口加载转圈未结束，停止固定位置输入')
-
-    def restart_game(self, attempt):
-        if not attempt.get("start_requested"):
-            raise RuntimeError("尚未确认本任务广告启动，禁止关闭游戏")
-        self.check_stop()
-        restart = {"force_stop_requested": True, "status": "restarting"}
-        attempt["restart"] = restart
-        self.report['restart_requests'] += 1
-        self.persist()
-        self.log(f"广告 BACK {BACK_RECOVERY_SECONDS:g} 秒未返回：关闭并重启日服游戏，再回到奖励页")
-        # 只关闭本任务已请求广告的日服进程；不会触碰其他应用或调用演出控制器。
-        self.device.shell("am force-stop com.sega.pjsekai")
-        self.check_stop()
-        self.device.shell("monkey -p com.sega.pjsekai -c android.intent.category.LAUNCHER 1")
-        if self.game_login is None:
-            raise RuntimeError("广告重启缺少共用登录服务，停止追加请求")
-        restart["login"] = self.game_login.run(wait_for_home=True)
-        restart["status"] = "login_returned"
-        self.persist()
-        self.device.preflight()
-        return self.navigate()[0]
-
-    def record_return(self, attempt, state, *, restarted=False):
-        attempt.update(status='restarted' if restarted else 'returned', returned_at=self.clock(),
-                       returned_after_restart=restarted)
-        if restarted:
-            self.report['consecutive_restarts'] += 1
+            state, _ = self.observe()
+            if state["state"] in {"home", "street", "street_cm"}:
+                break
+            target = state.get("target") if state["state"] == "map" else None
+            if target and previous == target and retry_at <= self.clock() < deadline:
+                self._check_street(deadline)
+                self.log("仍在城市地图，重新点击已确认的街道标签")
+                navigation_request(lambda: self.device.tap(*target), self.log)
+                retry_at, target = self.clock() + 1., None
+            previous = target
+            self.pause(.25)
         else:
-            self.report['normal_returns'] += 1
-            self.report['consecutive_restarts'] = 0
+            raise TimeoutError("20 秒内未确认进入街道，未点击广告")
+        self.pause(1.)
+        return self.open_street_cm()
+
+    def _check_street(self, deadline):
+        self.check_stop()
+        if not self._game_window():
+            self.last_frame = None
+            raise RuntimeError("寻找手机 CM 时游戏已离开前台")
+        if self.clock() >= deadline:
+            raise TimeoutError("未在期限内确认手机 CM，停止街道操作")
+
+    def open_street_cm(self, *, resume_deadline=None):
+        # 游戏收起到账提示后可能直接回街道。沿用同一套手机定位和三次滑动预算，不在主页点奖励位。
+        deadline = self.clock() + 20.
+        if resume_deadline is not None:
+            deadline = min(deadline, resume_deadline)
+        swipes = 0
+        previous = home_since = None
+        while True:
+            self._check_street(deadline)
+            current, frame = self.observe()
+            self._check_street(deadline)
+            state = current["state"]
+            if resume_deadline is not None and state == "rewards":
+                return current, frame
+            clear = state in {"home", "street", "street_cm"} and not dialog_bounds(frame)
+            target = current.get("target") if state == "street_cm" and clear else None
+            # 与手机模板的近邻合并范围一致，允许图标轻微浮动，触摸始终采用最新一次的位置。
+            if target and previous and all(abs(a - b) <= 8 for a, b in zip(target, previous)):
+                self.report["navigation"].append({"request": "打开 CM 奖励页", "point": target})
+                self.persist()
+                self._check_street(deadline)
+                navigation_request(lambda: self.device.tap(*target), self.log)
+                break
+            previous = target
+            if not clear or state == "street_cm":
+                home_since = None
+            elif swipes < 3:
+                self.report["navigation"].append({"request": "向左滑到街道最右", "swipe": [1050, 520, 250, 520]})
+                self.persist()
+                self._check_street(deadline)
+                self.device.swipe(1050, 520, 250, 520, 450)
+                swipes += 1
+                self.pause(1.)
+                continue
+            else:
+                # 找不到入口不能证明次数已用完。只有持续看见可安全交接的主页，才能放行后续任务。
+                if home_since is None:
+                    home_since = self.clock()
+                elif self.clock() - home_since >= 1.5:
+                    return {"state": "cm_unavailable"}, frame
+            self.pause(.25)
+        self.pause(.3)
+        # 手机入口不是观看按钮。仅在两帧仍有同一手机时重试，重进还必须看到实际列表。
+        deadline = min(deadline, self.clock() + 8.)
+        previous, retry_at = None, self.clock() + .7
+        spinner_since = None
+        while True:
+            self._check_street(deadline)
+            current, frame = self.observe()
+            self._check_street(deadline)
+            state = current["state"]
+            if state == "rewards":
+                return current, frame
+            if loading_spinner(frame):
+                if spinner_since is None:
+                    spinner_since = self.clock()
+                elif self.clock() - spinner_since >= 2. and resume_deadline is None:
+                    raise TimeoutError("CM 入口加载转圈未结束，停止固定位置输入")
+                previous = None
+                self.pause(.1)
+                continue
+            spinner_since = None
+            if resume_deadline is None and state not in {"street_cm", "street", "home"}:
+                return {"state": "reward_entry"}, frame
+            target = current.get("target") if state == "street_cm" and not dialog_bounds(frame) else None
+            if (target and previous and self.clock() >= retry_at
+                    and all(abs(a - b) <= 8 for a, b in zip(target, previous))):
+                self.report["navigation"].append({"request": "重新打开 CM 奖励页", "point": target})
+                self.persist()
+                self._check_street(deadline)
+                navigation_request(lambda: self.device.tap(*target), self.log)
+                target, retry_at = None, self.clock() + 1.
+            previous = target
+            self.pause(.25)
+
+    def observe_game_return(self, still_in_game):
+        self.check_stop()
+        self.last_frame = None
+        frame = self.device.screenshot()
+        if not still_in_game():
+            return None
+        state = self.pages.observe(frame)["state"]
+        if not still_in_game():
+            return None
+        self.last_frame = frame
+        return state
+
+    def record_return(self, attempt, state):
+        attempt.update(status="returned", returned_at=self.clock(), returned_after_restart=False)
+        if self.report.get("activity_return", {}).get("index") == attempt["index"]:
+            attempt["status"] = "returned_via_activity"
+            self.report["activity_return"]["rewards_confirmed"] = True
+            self.report["recovered_returns"] += 1
+        else:
+            self.report["normal_returns"] += 1
         write_image(self.directory / f"ad-{attempt['index']:02d}-returned.png", self.last_frame)
         self.persist()
         return state
+
+    def _game_window(self):
+        self.check_stop()
+        package, activity = focused_app(self.device.checked_shell("dumpsys window"))
+        return package == GAME and activity in GAME_ACTIVITIES
+
+    def clear_reward_notice(self, record, deadline):
+        # 只有游戏主窗口可以收起已到账横幅。留在播放器、回执成功或只看到奖励都不算回到列表。
+        previous = self.last_frame
+        last_home = None
+        deadline = min(deadline, self.clock() + 8.)
+        self.log("已回到游戏，正在复核 CM 列表上的奖励到账提示")
+        while self.clock() < deadline:
+            self.pause(.35)
+            if not self._game_window():
+                raise RuntimeError("收起奖励提示前游戏已离开前台")
+            state = self.observe_game_return(self._game_window)
+            if state in ("rewards", "new_data"):
+                return state
+            if state in ("home", "street", "street_cm") and record.get("reward_notice_requests"):
+                if state == last_home and self.clock() < deadline:
+                    return state
+                previous, last_home = None, state
+                continue
+            last_home = None
+            if state not in ("unknown", "reward_notice"):
+                raise RuntimeError("广告奖励提示已切换到其他页面，停止点击")
+            current = self.last_frame if state == "reward_notice" else None
+            if (previous is None or current is None or record.get("reward_notice_requests", 0) >= 2
+                    or not same_content(previous[288:438, 320:960], current[288:438, 320:960])):
+                previous = current
+                continue
+            if not self._game_window() or self.clock() >= deadline:
+                break
+            self.check_stop()
+            record["reward_notice_requests"] = record.get("reward_notice_requests", 0) + 1
+            try:
+                self.device.tap(*REWARD_NOTICE_POINT)
+            except InterruptedError:
+                raise
+            except (OSError, RuntimeError) as error:
+                self.check_stop()
+                self.log(f"收起广告奖励提示的回执异常，重新确认游戏页面（{error}）")
+            self.persist()
+            previous = None
+            self.pause(1.)
+        raise TimeoutError("未确认广告奖励提示已收起，停止后续观看请求")
+
+    def _login_after_update(self, attempt, deadline):
+        if (self.game_login is None or "game_update" in self.report
+                or self.report.get("startup_login", {}).get("new_data_requests")):
+            raise RuntimeError("本次广告任务不能再次确认新数据提示")
+        event = {"after_ad": attempt["index"] if attempt else None, "ok_requests": 0}
+        self.report["game_update"] = event
+        self.persist()
+        self.log("游戏提示有新数据，复核后返回标题并重新登录")
+
+        in_game = self._game_window
+        self.pause(.3)
+        if not in_game() or self.observe_game_return(in_game) != "new_data":
+            raise RuntimeError("游戏新数据提示已变化，未点 OK")
+        self.check_stop()
+        if self.clock() >= deadline:
+            raise TimeoutError("复核游戏新数据提示时已超时，未点 OK")
+        event["ok_requests"] = 1
+        self.device.tap(640, 424)
+        self.persist()
+
+        # 原广告已离开前台。只有双帧标题可以开始共用登录，登录不接管其他窗口，也不重启游戏。
+        login_deadline = self.clock() + 60.
+        titles = 0
+        while self.clock() < login_deadline:
+            if not in_game():
+                raise RuntimeError("等待标题时游戏已离开前台，停止重登")
+            frame = self.device.screenshot()
+            if not in_game():
+                raise RuntimeError("确认标题时前台变化，停止重登")
+            titles = titles + 1 if title_screen_visible(frame, self.pages.navigator) else 0
+            if titles >= 2 and self.clock() < login_deadline:
+                break
+            self.pause(.35)
+        else:
+            raise TimeoutError("新数据提示后未确认游戏标题")
+        login = self.game_login.run(wait_for_home=True, after_data_update=True)
+        if not login.get("completed") or login.get("phase") != "home_confirmed" or not in_game():
+            raise RuntimeError("新数据提示后未确认登录主页")
+        event["home_confirmed"] = True
+        self.persist()
+
+    def recover_game_update(self, attempt, deadline):
+        if not attempt.get("start_requested") or attempt.get("status") != "playing":
+            raise RuntimeError("未确认本次播放器，不能接续游戏更新")
+        self._login_after_update(attempt, deadline)
+        self.log("已重新登录，返回手机 CM，保留本条观看请求")
+        state, _ = self.navigate()
+        if state["state"] == "cm_unavailable":
+            attempt["status"] = "home_after_login"
+            return state
+        if state["state"] != "rewards":
+            state, _ = self.wait_state({"rewards"}, timeout=8.)
+        self.check_stop()
+        attempt.update(status="returned_via_login", returned_at=self.clock(), returned_after_restart=False)
+        self.report["recovered_returns"] = self.report.get("recovered_returns", 0) + 1
+        self.report["game_update"]["rewards_confirmed"] = True
+        self.persist()
+        return state
+
+    def _remember_game(self, attempt):
+        # 仅在本次观看确认页记录实例。超时遗留、手动打开的广告不能借用其他条目的任务栈。
+        self.ad_owner = None
+        if "activity_return" in self.report or not hasattr(self.device, "ad_activity_stack"):
+            return
+        self.check_stop()
+        try:
+            if self._game_window():
+                self.ad_owner = task_pair(self.device.ad_activity_stack())
+        except InterruptedError:
+            raise
+        except (DeviceReadError, OSError):
+            self.check_stop()
+        attempt["game_instance_confirmed"] = self.ad_owner is not None
+        if self.ad_owner is None:
+            self.log("未确认原游戏页面的实例，本条只处理正常广告控件")
 
     def start_ad(self, state):
         attempt = {'index': len(self.report['ads']) + 1, 'status': 'opening_confirmation',
@@ -339,6 +604,7 @@ class AdRewards:
             while self.clock() < deadline:
                 state, _ = self.observe()
                 if state['state'] == 'watch_confirm':
+                    self._remember_game(attempt)
                     self.tap_state({'watch_confirm'}, WATCH_POINT, '视聴開始')
                     attempt.update(start_requested=True, status='waiting_ad')
                     self.report['started_ads'] += 1
@@ -353,51 +619,47 @@ class AdRewards:
         return None
 
     def watch(self, attempt):
-        self.log(f"广告奖励：第 {attempt['index']} 次，先等待 10 秒，再按 BACK 返回")
-        self.pause(10.)
-        deadline = self.clock() + 120.
-        recovery_at = self.clock() + BACK_RECOVERY_SECONDS
-        while self.clock() < deadline:
-            state, _ = self.observe()
-            if self.clock() >= deadline:
-                break
+        player = AdPlayback(self, attempt)
+        state = player.watch()
+        if state["state"] == "new_data":
+            # 交出播放器读重试循环后再处理游戏弹窗，避免重登失败重放 OK 或重发本条观看请求。
+            return self.recover_game_update(attempt, player.deadline)
+        if state["state"] in {"reward_home", "switch_home"}:
+            switched = state["state"] == "switch_home"
+            self.log("已确认回到街道，重新检查手机 CM 入口")
+            state, _ = self.open_street_cm(resume_deadline=player.deadline)
             if state["state"] == "rewards":
+                attempt["game_return_state"] = "rewards"
                 return self.record_return(attempt, state)
-            if self.clock() >= recovery_at:
-                if self.report['consecutive_restarts'] >= 2:
-                    attempt['final_recovery_only'] = True
-                restored = self.restart_game(attempt)
-                return self.record_return(attempt, restored, restarted=True)
-            if state["state"] in {"home", "map", "street", "street_cm", "watch_confirm", "title"}:
-                raise RuntimeError("广告等待已离开播放器或返回确认弹窗，停止 BACK 并保留未完成记录")
-            self.check_stop()
-            attempt["back_requests"] += 1
-            self.persist()
-            # 广告页只使用用户指定的 BACK，不触碰外链、购买、下载或安装按钮。
-            self.device.back()
-            self.pause(1.)
-        self.check_stop()
-        attempt['hard_timeout_recovery'] = True
-        restored = self.restart_game(attempt)
-        return self.record_return(attempt, restored, restarted=True)
+            attempt["status"] = "home_after_switch" if switched else "home_after_notice"
+        return state
+
+    def check_entry(self):
+        # 手动打开、上次遗留的广告及商店不能交给共用登录截图处理。
+        package, activity = navigation_read(
+            lambda: ad_focus(self.device.checked_shell("dumpsys window"), PLAYER_ACTIVITIES),
+            check_stop=self.check_stop, retry_log=self.log, pause=self.pause)
+        if package == STORE or (package == GAME and is_player(activity)):
+            raise RuntimeError("当前已有广告或商店页面，本次任务不会接管，请先回到游戏")
 
     def run(self):
         self.directory = self.report_root / (datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid4().hex[:8])
         make_directory(self.directory, parents=True)
-        self.report = {"schema_version": 2, "task": "ad_rewards", "completed": False,
+        self.report = {"schema_version": 3, "task": "ad_rewards", "completed": False,
                        "started_at": datetime.now().astimezone().isoformat(), "navigation": [],
-                       "ads": [], "started_ads": 0, "normal_returns": 0, "restart_requests": 0,
+                       "ads": [], "started_ads": 0, "normal_returns": 0, "recovered_returns": 0, "restart_requests": 0,
                        "consecutive_restarts": 0, "completed_ads": None, "rewards_claimed": None,
                        "daily_exhausted": None}
         self.last_frame = None
         try:
             self.persist()
             self.check_stop()
+            self.check_entry()
             if self.game_login is not None:
                 self.report['startup_login'] = self.game_login.run()
             self.device.preflight()
             state, _ = self.navigate()
-            while self.report['started_ads'] < MAX_AD_STARTS:
+            while state["state"] != "cm_unavailable" and self.report['started_ads'] < MAX_AD_STARTS:
                 attempt = self.start_ad(state)
                 if attempt is None:
                     self.report['finish_reason'] = 'fixed_position_no_confirmation'
@@ -405,15 +667,16 @@ class AdRewards:
                     self.log('固定位置未弹出观看确认，结束本次点击循环')
                     break
                 state = self.watch(attempt)
-                if self.report['consecutive_restarts'] >= 3:
-                    self.report['finish_reason'] = 'consecutive_restart_limit'
-                    self.report['error'] = '连续三次 BACK 无效，已恢复游戏页面，结束本次点击循环'
-                    self.log('连续三次 BACK 无效，已恢复游戏页面，结束本次点击循环')
-                    break
             else:
-                self.report['finish_reason'] = 'start_request_limit'
-                self.report['completed'] = True
-                self.log('本次已请求开始 7 次，结束本次点击循环；领取数量未确认')
+                if state["state"] == "cm_unavailable":
+                    self.check_stop()
+                    self.report.update(finish_reason="cm_unavailable", skipped=True, home_confirmed=True)
+                    self.log(f"本次已请求观看 {self.report['started_ads']} 次，街道主页未找到可用的手机 CM，"
+                             "跳过剩余广告，继续后续任务。未确认当天剩余次数")
+                else:
+                    self.report['finish_reason'] = 'start_request_limit'
+                    self.report['completed'] = True
+                    self.log(f'本次已请求开始 {self.report["started_ads"]} 次，结束本次点击循环；领取数量未确认')
             self.check_stop()
             return self.report
         except Exception as error:

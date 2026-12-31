@@ -58,7 +58,12 @@ public sealed class MaaPjskFailureSummary
 
     public string? Prepare(string entry, string? parameters)
     {
-        var mode = entry switch { "SoloChartLive" => "solo", "CooperativeChartLive" => "cooperative", _ => null };
+        var mode = entry switch
+        {
+            "SoloChartLive" => "solo",
+            "CooperativeChartLive" or "FiveVsFiveChartLive" => "cooperative",
+            _ => null
+        };
         if (mode is null) return parameters;
         lock (_sync)
         {

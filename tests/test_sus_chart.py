@@ -503,6 +503,7 @@ class Clock:
 
 
 class Controller:
+    done = True
     def __init__(self): self.events = []; self.fail_move = False; self.stopped = False
     def post_touch_down(self, x, y, contact, pressure):
         self.events.append(('down', contact)); return self
@@ -515,6 +516,18 @@ class Controller:
 
 
 class PlayerTests(unittest.TestCase):
+    def test_lost_legacy_touch_receipt_still_releases_the_contact(self):
+        clock, controller = Clock(), Controller()
+        class Pending:
+            done = False
+            def wait(self):
+                raise AssertionError("不能无限等待触控回执")
+        controller.post_touch_down = lambda *args: Pending()
+        player = ChartPlayer(controller, lambda: False, clock=clock, sleeper=clock.sleep)
+        with self.assertRaisesRegex(RuntimeError, "回执超时"):
+            player.play(compile_touches(parse_sus(HEADER + '#00112:14')), 1)
+        self.assertEqual(controller.events, [('up', 0)])
+        self.assertFalse(player.active)
     def test_start_anchor_ignores_static_cover_then_tracks_first_note(self):
         gesture = Gesture((Point(1, 8, 4, 5),), 'trace')
         baseline = np.zeros((720,1280,3),np.uint8)

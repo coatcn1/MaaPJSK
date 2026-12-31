@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -12,9 +13,35 @@ ROOT = Path(__file__).resolve().parents[1]
 
 @unittest.skipUnless(shutil.which("powershell"), "需要 PowerShell 检查部署进程门禁")
 class MfaLaunchTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "需要 Windows Agent 入口")
+    def test_agent_registers_mysekai_without_wmi_and_restores_imports(self):
+        probe = """import runpy, sys
+from pathlib import Path
+server = Path(sys.argv[1])
+sys.path.insert(0, str(server.parent))
+sys.modules.pop('platform', None)
+sys.modules.pop('_wmi', None)
+class BlockWmi:
+    def find_spec(self, name, *args):
+        if name == '_wmi':
+            raise AssertionError('尝试访问 WMI')
+sys.meta_path.insert(0, BlockWmi())
+loaded = runpy.run_path(str(server), run_name='agent_probe')
+import platform
+assert platform.system() == 'Windows'
+assert platform.machine()
+assert '_wmi' not in sys.modules
+assert 'mysekai' in loaded
+"""
+        with tempfile.TemporaryDirectory() as cwd:
+            result = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", probe,
+                                     str(ROOT / "agent/server.py")], cwd=cwd,
+                                    capture_output=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def probe_launch_environment(self, easing=None, hidden_chain=None, trace_contacts=None, *, title_gray=None,
                                  gold_pair=None, single_follower=None, blue_context=None, standalone_flick=None,
-                                 shared_cover=None, portable=False):
+                                 shared_cover=None, tap_fit=None, portable=False):
         probe = """import json
 from types import SimpleNamespace
 from project_sekai import sus_chart, chart_player
@@ -78,7 +105,8 @@ if (PJSK_PORTABLE) {
                             ("MAAPJSK_GOLD_TAP_SINGLE_FOLLOWER_GUARD", single_follower),
                             ("MAAPJSK_GOLD_TAP_BLUE_CONTEXT_GUARD", blue_context),
                             ("MAAPJSK_SHARED_COVER_OPENING_IDENTITY", shared_cover),
-                            ("MAAPJSK_STANDALONE_FLICK_GUARD", standalone_flick)):
+                            ("MAAPJSK_STANDALONE_FLICK_GUARD", standalone_flick),
+                            ("MAAPJSK_TAP_FIT_OUTLIER_GUARD", tap_fit)):
             if value is not None:
                 env[name] = value
         result = subprocess.run(["powershell", "-NoProfile", "-Command", script], cwd=ROOT,
@@ -89,7 +117,7 @@ if (PJSK_PORTABLE) {
     def test_normal_launcher_enables_verified_defaults_without_parameters(self):
         self.assertEqual(self.probe_launch_environment(),
                          {"easing": True, "hidden_chain": True, "trace_contacts": True, "title_gray": True,
-                          "shared_cover": True, "start_anchor_version": 33, "version": 178, "flick": 0,
+                          "shared_cover": True, "start_anchor_version": 39, "version": 178, "flick": 0,
                           "gesture_count": 2})
 
     def test_launcher_preserves_explicit_independent_rollbacks(self):
@@ -114,33 +142,35 @@ if (PJSK_PORTABLE) {
         self.assertFalse(grayscale_off["title_gray"])
         self.assertTrue(grayscale_off["shared_cover"])
         self.assertFalse(self.probe_launch_environment(shared_cover="0")["shared_cover"])
-        self.assertEqual(grayscale_off["start_anchor_version"], 33)
-        self.assertEqual(self.probe_launch_environment(blue_context="0")["start_anchor_version"], 30)
-        self.assertEqual(self.probe_launch_environment(single_follower="0")["start_anchor_version"], 32)
+        self.assertEqual(grayscale_off["start_anchor_version"], 39)
+        self.assertEqual(self.probe_launch_environment(blue_context="0")["start_anchor_version"], 36)
+        self.assertEqual(self.probe_launch_environment(single_follower="0")["start_anchor_version"], 38)
+        self.assertEqual(self.probe_launch_environment(tap_fit="0")["start_anchor_version"], 33)
         pair_off = self.probe_launch_environment(gold_pair="0")
         self.assertTrue(pair_off["title_gray"])
-        self.assertEqual(pair_off["start_anchor_version"], 31)
+        self.assertEqual(pair_off["start_anchor_version"], 37)
         self.assertEqual((grayscale_off["version"], pair_off["version"]), (178, 178))
 
     def test_portable_launcher_matches_development_defaults_and_rollbacks(self):
         self.assertEqual(self.probe_launch_environment(portable=True), self.probe_launch_environment())
         for override in ("easing", "hidden_chain", "trace_contacts", "standalone_flick", "gold_pair",
-                         "single_follower", "blue_context", "title_gray", "shared_cover"):
+                         "single_follower", "blue_context", "title_gray", "shared_cover", "tap_fit"):
             with self.subTest(override=override):
                 flags = {override: "0"}
                 self.assertEqual(self.probe_launch_environment(portable=True, **flags),
                                  self.probe_launch_environment(**flags))
 
-    def check_guard(self, stage_only, processes):
+    def check_guard(self, stage_only, processes, *, guard=None):
         script = r"""[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding
 $ErrorActionPreference = 'Stop'
 $targetRoot = 'D:\TestWorkspace\MaaPJSK\.local\mfa-generic'
+$projectRoot = 'PJSK_PROJECT_ROOT'
 $StageOnly = PJSK_STAGE_ONLY
 $pjskFakeProcesses = ConvertFrom-Json -InputObject 'PJSK_FAKE_PROCESSES'
-function Get-CimInstance { return $pjskFakeProcesses }
+function Get-Process { return $pjskFakeProcesses }
 $pjskAst = [System.Management.Automation.Language.Parser]::ParseFile('PJSK_SCRIPT_PATH', [ref]$null, [ref]$null)
 $pjskGuards = @($pjskAst.EndBlock.Statements | Where-Object {
-    $_.Extent.Text -match 'Get-CimInstance|otherProcesses.Count|current.Count'
+    $_.Extent.Text -match 'Get-Process|\$mfaProcesses|otherProcesses.Count|current.Count'
 })
 if ($pjskGuards.Count -lt 3) { throw '没有找到实际启动脚本的进程门禁' }
 $pjskCode = ($pjskGuards | ForEach-Object { $_.Extent.Text }) -join "`n"
@@ -154,16 +184,35 @@ try {
         script = script.replace("PJSK_STAGE_ONLY", "$true" if stage_only else "$false")
         script = script.replace("PJSK_FAKE_PROCESSES", json.dumps(processes).replace("'", "''"))
         script = script.replace("PJSK_SCRIPT_PATH", str(ROOT / "scripts/launch-mfa.ps1").replace("'", "''"))
-        result = subprocess.run(["powershell", "-NoProfile", "-Command", script],
-                                capture_output=True, encoding="utf-8", timeout=20)
+        with tempfile.TemporaryDirectory() as directory:
+            script = script.replace("PJSK_PROJECT_ROOT", directory.replace("'", "''"))
+            if guard:
+                import hashlib
+                root = Path(directory) / ".local/chart-settings"
+                root.mkdir(parents=True)
+                (root / "MFAAvalonia.Core.dll").write_bytes(b"fixture")
+                digest = hashlib.sha256(b"fixture" if guard == "valid" else b"changed").hexdigest()
+                (root / "compatibility.json").write_text(json.dumps({"device_guard_core_sha256": digest}))
+            # Python 可能继承 pwsh 7 的模块搜索路径，Windows PowerShell 需加载自己的 Get-FileHash。
+            env = {k: v for k, v in os.environ.items() if k.lower() != "psmodulepath"}
+            result = subprocess.run(["powershell", "-NoProfile", "-Command", script],
+                                    capture_output=True, encoding="utf-8", timeout=20, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout.splitlines()[-1])
 
     def foreign_process(self):
-        return {"ProcessId": 321, "ExecutablePath": r"D:\OtherWorkspace\MFA\MaaBanGDream.exe"}
+        return {"Id": 321, "ProcessName": "MaaBanGDream", "Path": r"D:\OtherWorkspace\MFA\MaaBanGDream.exe"}
 
     def own_process(self):
-        return {"ProcessId": 123, "ExecutablePath": r"D:\TestWorkspace\MaaPJSK\.local\mfa-generic\MFAAvalonia.exe"}
+        return {"Id": 123, "ProcessName": "MFAAvalonia",
+                "Path": r"D:\TestWorkspace\MaaPJSK\.local\mfa-generic\MFAAvalonia.exe"}
+
+    def test_unreadable_mfa_path_stops_staging_but_other_processes_are_ignored(self):
+        other = {"Id": 321, "ProcessName": "unrelated", "Path": None}
+        self.assertTrue(self.check_guard(False, [other])["allowed"])
+        result = self.check_guard(True, [dict(self.own_process(), Path=None)])
+        self.assertFalse(result["allowed"])
+        self.assertIn("无法核实 MFA 实例路径", result["error"])
 
     def test_stage_only_allows_other_project_mfa(self):
         self.assertTrue(self.check_guard(True, [self.foreign_process()])["allowed"])
@@ -173,10 +222,12 @@ try {
         self.assertFalse(result["allowed"])
         self.assertIn("MaaPJSK 的 MFA 已运行", result["error"])
 
-    def test_launch_keeps_the_controller_exclusivity_guard(self):
+    def test_launch_requires_patched_core_for_coexistence(self):
         result = self.check_guard(False, [self.foreign_process()])
         self.assertFalse(result["allowed"])
         self.assertIn("其他 MFA 实例正在运行", result["error"])
+        self.assertFalse(self.check_guard(False, [self.foreign_process()], guard="changed")["allowed"])
+        self.assertTrue(self.check_guard(False, [self.foreign_process()], guard="valid")["allowed"])
 
     def test_closed_runtime_allows_staging_and_launch(self):
         self.assertTrue(self.check_guard(True, [])["allowed"])

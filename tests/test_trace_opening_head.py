@@ -755,12 +755,12 @@ class TraceOpeningHeadTests(unittest.TestCase):
         self.assertLessEqual(anchor.fit['first_hit'], 1.7999274)
 
     def test_trace_fit_window_requires_maturity_and_preserves_real_endpoints(self):
-        from project_sekai.chart_player import _trace_fit_window
-        self.assertIsNone(_trace_fit_window([(index * .05, 60 + index * 5) for index in range(8)], .5))
-        self.assertIsNone(_trace_fit_window([(index * .1, 60 + index * 5) for index in range(6)], .5))
+        from project_sekai.chart_player import _mature_fit_window
+        self.assertIsNone(_mature_fit_window([(index * .05, 60 + index * 5) for index in range(8)], .5))
+        self.assertIsNone(_mature_fit_window([(index * .1, 60 + index * 5) for index in range(6)], .5))
         samples = [(index * .005, 60 + index * 3) for index in range(180)]
         before = list(samples)
-        window = _trace_fit_window(samples, .5)
+        window = _mature_fit_window(samples, .5)
         self.assertEqual(len(window), 32)
         self.assertEqual(window[-1], samples[-1])
         self.assertGreaterEqual(window[-1][0] - window[0][0], .5)
@@ -768,10 +768,10 @@ class TraceOpeningHeadTests(unittest.TestCase):
         self.assertEqual(samples, before)
 
     def test_trace_sixty_millisecond_cadence_extends_short_check_window_to_eight_points(self):
-        from project_sekai.chart_player import _trace_fit_window
+        from project_sekai.chart_player import _mature_fit_window
         samples = [(index * .06, 60 + index * 15) for index in range(20)]
         for seconds in (.250, .500):
-            window = _trace_fit_window(samples, seconds)
+            window = _mature_fit_window(samples, seconds)
             self.assertGreaterEqual(len(window), 8)
             self.assertGreaterEqual(window[-1][0] - window[0][0], seconds)
         chart = self.unique_constellation_chart()

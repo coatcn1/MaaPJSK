@@ -9,6 +9,7 @@ $liveDefaults = @(
     'MAAPJSK_GOLD_TAP_PAIR_GUARD'
     'MAAPJSK_GOLD_TAP_SINGLE_FOLLOWER_GUARD'
     'MAAPJSK_GOLD_TAP_BLUE_CONTEXT_GUARD'
+    'MAAPJSK_TAP_FIT_OUTLIER_GUARD'
 )
 foreach ($name in $liveDefaults) {
     if ([Environment]::GetEnvironmentVariable($name, 'Process') -ne '0') {

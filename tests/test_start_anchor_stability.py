@@ -33,6 +33,35 @@ AMBIGUOUS_TRAJECTORY = (
 
 
 class AnchorStabilityTests(unittest.TestCase):
+    def test_fast_tap_refits_one_early_point_without_replacing_the_tracked_head(self):
+        times = (0., .20, *(index / 20 for index in range(5, 22)))
+        samples = [(when, 52. if when == .20 else 79 * math.exp(1.48 * when) - 30)
+                   for when in times]
+        with patch("project_sekai.chart_player.TAP_FIT_OUTLIER_GUARD", True, create=True):
+            anchor, epoch = self.replay(samples, capture_seconds=.051)
+        self.assertIsNotNone(epoch)
+        self.assertAlmostEqual(epoch, 10 + math.log(600 / 79) / 1.48, places=6)
+        self.assertEqual(anchor.samples[1], (10.20, 52.))
+        self.assertEqual(anchor.fit["tap_outlier_refit"]["excluded_sample"], (10.20, 52.))
+        self.assertGreater(epoch - anchor.samples[-1][0] - .051 - .051, .080)
+        with patch("project_sekai.chart_player.TAP_FIT_OUTLIER_GUARD", False):
+            _, epoch = self.replay(samples, capture_seconds=.051)
+        self.assertIsNone(epoch)
+
+    def test_refit_does_not_override_a_good_or_multiply_contaminated_trajectory(self):
+        times = (0., .20, .25, .30, *(index / 20 for index in range(9, 22)))
+        valid = [(when, 79 * math.exp(1.48 * when) - 30) for when in times]
+        with patch("project_sekai.chart_player.TAP_FIT_OUTLIER_GUARD", False):
+            old, original_epoch = self.replay(valid)
+        with patch("project_sekai.chart_player.TAP_FIT_OUTLIER_GUARD", True):
+            new, refit_epoch = self.replay(valid)
+            bad = [(when, y - 20 if when in (.20, .45) else y) for when, y in valid]
+            unstable, unstable_epoch = self.replay(bad)
+        self.assertEqual(refit_epoch, original_epoch)
+        self.assertEqual(new.fit, old.fit)
+        self.assertEqual(len(unstable.samples), len(bad))
+        self.assertIsNone(unstable_epoch)
+
     def test_upward_background_candidate_never_becomes_motion_trajectory(self):
         frame = np.zeros((1, 1, 3), np.uint8)
         anchor = StartAnchor(Gesture((Point(0, 8, 3),), 'tap'), minimum_samples=4)

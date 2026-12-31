@@ -21,10 +21,12 @@ from .chart_player import ChartPlayer, StartAnchor, compile_touches, first_note_
 from .calibration import verify_profile_anchor
 from .life_monitor import LifeDepleted, LifeGuard, ZeroLifeTemplate
 from .failure_retry import FailureRetryBudget
+from .device import controller_job
 from .live_end import LIFE_HUD_AREA, LiveEndGuard, blank_transition, input_finished, release_finished
 from .game_login import GameLogin
+from .login_popup import date_update_notice, date_update_ok
 from .game_timing import GameTimingTemplates
-from .navigator import Navigator, read_available_bonus, recovery_bottles
+from .navigator import Navigator, read_available_bonus, recovery_bottles, request_live_entry
 from .ocr import LineOcr, Reading
 from .performance_trace import PerformanceTrace
 from .song_identity import SongMatcher, normalize_title, write_image
@@ -125,6 +127,8 @@ class LiveResult:
 
 
 class SoloLive:
+    task_label = "单人谱面演出"
+
     def __init__(self, device, template_config: Path, chart_root: Path, model_root: Path, report_root: Path,
                  *, stop_requested=lambda: False, log_message=print) -> None:
         self.device, self.stop_requested, self.log = device, stop_requested, log_message
@@ -191,7 +195,14 @@ class SoloLive:
             return {}
         return {"tap_feedback_initial_step_ms": initial_step_ms, "tap_feedback_chart": chart}
 
-    def play_native(self, player, epoch, offset_ms):
+    def play_native(self, player, epoch, offset_ms, *, report=None):
+        if report is not None and (report.get("start_anchor", {}).get("fit") or {}).get("tap_outlier_refit"):
+            # 重拟合数值通过后，在真实首条指令的偏移及当前时钟上再次确认可交接。
+            from .native_player import NativeStartupRejected
+            try:
+                confirm_native_startup_margin(epoch, player.events[0].time, offset_ms, report)
+            except RuntimeError as error:
+                raise NativeStartupRejected(str(error)) from error
         # 只接收本局正式输入期间的保护帧；开场、结算和下一次重试不共享回执或方向票。
         feedback = player.report.get("tap_feedback")
         self.tap_feedback_player = player if feedback and feedback.get("effective", True) else None
@@ -319,7 +330,7 @@ class SoloLive:
         if self.native_search_text_present(frame):
             raise RuntimeError("原生搜索编辑框并非空白，拒绝重复输入")
         self.navigator._check_stop()
-        if not self.device.controller.post_input_text(query).wait().succeeded:
+        if not controller_job(self.device, "post_input_text", query).succeeded:
             raise RuntimeError("歌曲搜索文本输入失败")
         self.wait_search_submission(title)
         self.navigator._check_stop()
@@ -445,13 +456,19 @@ class SoloLive:
             return 'ready'
         return 'unknown'
 
+    def open_song_select(self):
+        self.navigator.return_to_home()
+        request_live_entry(self.navigator, 1194, 649, "主页 Live")
+        self.navigator.wait_stable_live_menu()
+        request_live_entry(self.navigator, 722, 235, "单人 Live")
+        return self.navigator.wait("song_select", retry_solo=True)
+
+    def wait_preparation(self):
+        return self.navigator.wait("prepare")
+
     def select(self, difficulty: str, song_mode: str, *, song_name: str | None = None):
         expected_song_id = self.resolve_specified_song(song_name, difficulty) if song_mode == 'specified' else None
-        self.navigator.return_to_home()
-        self.navigator.tap(1194, 649, "主页 Live")
-        self.navigator.wait_stable_live_menu()
-        self.navigator.tap(722, 235, "单人 Live")
-        frame = self.navigator.wait("song_select")
+        frame = self.open_song_select()
         selected = self.matcher.match(frame, difficulty, "song_select") if song_mode == "current" else None
         if song_mode == 'specified':
             # 先确认目标歌曲，再切换该歌曲的难度组；上一首没有APPEND不能阻止有APPEND的指定目标。
@@ -487,7 +504,7 @@ class SoloLive:
             if state != 'ready':
                 raise RuntimeError("指定歌曲的决定按钮未确认可用，拒绝点击")
         self.navigator.tap(1007, 590, "选曲确认")
-        frame = self.navigator.wait("prepare")
+        frame = self.wait_preparation()
         prepared = self.matcher.match(frame, difficulty, "prepare")
         if selected is not None and selected.song_id != prepared.song_id:
             raise RuntimeError("切换难度后当前歌曲发生变化，拒绝演出其他歌曲")
@@ -574,6 +591,11 @@ class SoloLive:
         # 只有菜单保存及返回成功才缓存；每局可用体力和回复证据不属于设置快照。
         snapshot.update({key: bonus[key] for key in ("requested_consumption", "consumption", "confirmed",
                                                    "original_consumption", "source_report")})
+
+    def prepare_round(self, report, directory, bonus_snapshot, bonus_consumption, recovery_mode, recovery_count):
+        self.prepare_task_bonus(bonus_consumption, report, directory, bonus_snapshot)
+        self.prepare_playback(report)
+        self.ensure_bonus_available(recovery_mode, recovery_count, report, directory)
 
     def prepare_playback(self, report, *, frame=None):
         self.navigator.ensure_auto(False)
@@ -678,9 +700,12 @@ class SoloLive:
             if pending_batch:
                 _write_json(directory / "report.json", report)
             return
+        if mode == "off" and not pending_batch:
+            # 保留游戏消耗设置，实际扣除由游戏决定。协力恢复只对需要处理的缺口等待。
+            report["bonus"]["availability"] = "insufficient_continue"
+            self.log(f"当前体力 {available}，每局设置 {consumption}，自动用药已关闭，继续演出")
+            return
         report["bonus"]["availability"] = "insufficient"
-        if mode == "off":
-            raise RuntimeError(f"当前体力 {available}，每局需要 {consumption}；自动用药已关闭，请补充体力或修改任务设置")
         if pending_batch:
             _write_json(directory / "report.json", report)
             raise RuntimeError("本任务先前已请求批量用药但到账未确认，请用户处理；不追加或重复整批")
@@ -819,12 +844,16 @@ class SoloLive:
         if native_start_target is not None:
             report["native_startup_hud_fastpath"] = {"enabled": startup_fastpath, "accepted_frames": 0, "fallback_frames": 0}
         self.preplay_life_frames = deque(maxlen=8)
+        initial_opening_frame = None
         if ready_action is None:
             self.navigator.tap(1013, 563, "开始单人谱面演出")
         else:
             # 准备页不足以确认时仍保留开场机会；确认之前只能操作准备按钮，不能派发谱面触控。
             ready_identity = ready_action()
-            if identity is None and ready_identity is not None:
+            if isinstance(ready_identity, np.ndarray):
+                # 协力倒计时自动推进时，复查准备按钮的这一帧可能已经是最终封面。
+                initial_opening_frame = ready_identity
+            elif identity is None and ready_identity is not None:
                 identity = ready_identity
         clicked_at = time.perf_counter()
         deadline = time.monotonic() + opening_timeout
@@ -839,6 +868,7 @@ class SoloLive:
                   if chart is not None else None)
         loading_saved = False
         last_error = ""
+        different_badge = None
         problem_priority = (-1, -1.0)
         samples = []
         captured_frames = []
@@ -892,10 +922,16 @@ class SoloLive:
 
         frame = None
         previous_opening_request = None
+        notice_at = time.monotonic() + 30 if wait_for_opening else None
         while time.monotonic() < (opening_deadline_provider() if final is None and opening_deadline_provider is not None else deadline):
+            if notice_at is not None and final is None and time.monotonic() >= notice_at:
+                self.log(f"仍在等待最终封面，剩余约 {max(0, int(deadline-time.monotonic()))} 秒，未发送输入")
+                notice_at = time.monotonic() + 30
             before = time.perf_counter()
             hud_playing = False
-            if startup_fastpath and final is not None:
+            if initial_opening_frame is not None:
+                frame, initial_opening_frame = initial_opening_frame, None
+            elif startup_fastpath and final is not None:
                 self.navigator._check_stop()
                 frame = self.device.screenshot()
                 self.navigator._check_stop()
@@ -932,9 +968,11 @@ class SoloLive:
                 loading_saved = True
             if final is None:
                 try:
-                    difficulty = identity.difficulty if identity is not None else report["requested_difficulty"]
+                    difficulty = (None if identity_phase == "cooperative_final" else
+                                  identity.difficulty if identity is not None else report["requested_difficulty"])
                     candidate = self.matcher.match(frame, difficulty, identity_phase)
                 except ValueError as error:
+                    different_badge = None
                     last_error = str(error)
                     self.record_identity_check(report, "opening", captured_at=captured_at, error=last_error)
                     attempts = report.setdefault("final_identity_attempts", [])
@@ -953,12 +991,27 @@ class SoloLive:
                     self.record_identity_check(report, "opening", captured_at=captured_at)
                     if identity is not None and candidate.song_id != identity.song_id:
                         raise RuntimeError("准备页与最终封面的歌曲不同，拒绝触控")
+                    if identity_phase == "cooperative_final":
+                        if (report.get("ready_identity") or {}).get("song_id", candidate.song_id) != candidate.song_id:
+                            raise RuntimeError("准备确认与最终封面的歌曲不同，拒绝触控")
+                        requested = report.get("requested_difficulty", identity.difficulty if identity else None)
+                        if requested and candidate.difficulty != requested:
+                            # 不用单帧误读替换任务难度。再次读取同一首歌和实际难度后才允许换谱。
+                            key = candidate.song_id, candidate.difficulty
+                            if different_badge != key:
+                                different_badge = key
+                                self.pause(.03)
+                                continue
+                            report["opening_difficulty_change"] = {"requested": requested,
+                                "actual": candidate.difficulty, "confirmed_frames": 2}
+                            print(f"开场两次确认实际难度为 {candidate.difficulty.upper()}，按游戏难度演奏", flush=True)
                     report["final_identity"] = candidate.to_dict()
                     self.final_frame = frame.copy()
                     # 资源及 Native 初始化异常必须向外传播，不能作为动画中的 OCR 失败重试。
                     if on_final_identity is not None:
+                        prepared_chart = chart
                         chart = on_final_identity(candidate)
-                        if anchor is None:
+                        if anchor is None or prepared_chart is not chart:
                             anchor = StartAnchor(chart.first, minimum_samples=minimum_samples,
                                                  simultaneous_gestures=first_note_context(chart) if getattr(chart, "gestures", None) else (),
                                                  dense_following_gestures=dense_first_note_context(chart) if getattr(chart, "gestures", None) else (),
@@ -1563,35 +1616,75 @@ class SoloLive:
                                       "lateness_ms_max": max(player.lateness, default=0) * 1000}
 
     def date_update_notice(self, frame):
-        if blank_transition(frame) or 'life_hud' not in self.navigator.templates:
-            return None
-        hsv = cv2.cvtColor(frame[220:500, 220:1100], cv2.COLOR_BGR2HSV)
-        mask = cv2.inRange(hsv, (0, 0, 225), (179, 25, 245))
-        _, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        modal = next((row for row in stats[1:]
-                      if abs(row[0] - 31) <= 8 and abs(row[1] - 28) <= 8
-                      and abs(row[2] - 778) <= 16 and abs(row[3] - 224) <= 16
-                      and row[4] >= row[2] * row[3] * .86), None)
-        if modal is None:
-            return None
-        if (self.navigator.match(frame, 'playing')[0] >= self.navigator.threshold
-                or self.navigator.match(frame, 'life_hud', LIFE_HUD_AREA)[0] >= self.navigator.threshold):
-            return None
-        # 只在结算的已知中部弹窗几何成立后读固定两行；普通结算与开场不追加 OCR。
-        updated = self.ocr.read(frame, (510, 306, 778, 337))
-        title = self.ocr.read(frame, (520, 335, 774, 365))
-        if (updated.confidence < .85 or title.confidence < .85
-                or normalize_title(updated.text) != normalize_title('日付が更新されました。')
-                or normalize_title(title.text) != normalize_title('タイトルに戻ります。')):
-            return None
-        return {'updated': asdict(updated), 'return_to_title': asdict(title),
-                'modal_box': [int(modal[0] + 220), int(modal[1] + 220), int(modal[2]), int(modal[3])]}
+        return date_update_notice(frame, self.navigator, getattr(self, "ocr", None))
+
+    def date_update_ok(self, frame):
+        return date_update_ok(frame, self.ocr)
+
+    @staticmethod
+    def can_recover_settlement(report):
+        end = report.get('end_detection', {})
+        return (report.get('phase') == 'settlement' and input_finished(report)
+                and end.get('input_and_release_complete') is True and end.get('confirmation_frames', 0) >= 2
+                and report.get('live_status') != 'failed'
+                and not any(report.get(key) for key in ('death_confirmed', 'cancelled', 'release_error', 'playback_error')))
+
+    def settlement_login_service(self, report):
+        if getattr(self, '_settlement_login_report', None) is not report:
+            self.settlement_login = GameLogin(
+                self.device, self.navigator, self.report_root.parent / 'game-login-runs',
+                stop_requested=self.stop_requested, log_message=self.log, ocr=self.ocr)
+            self._settlement_login_report = report
+        return self.settlement_login
+
+    def recover_date_update(self, report, directory, deadline):
+        notice = report['date_update_notice']
+        if (not self.can_recover_settlement(report)
+                or report['end_detection'].get('life_seen_during_playback') is not True):
+            raise RuntimeError('游戏日期已更新，需要重新登录，缺少本局安全结束证明')
+        login = self.settlement_login_service(report)
+        login.safe_log('结算时游戏日期已更新，复核弹窗后等待标题页重新登录')
+        if not login.foreground():
+            raise RuntimeError('日更弹窗确认前游戏不在前台，停止结算输入')
+        # 保存证据和前台检查都可能跨越页面切换。只在新帧仍是原提示时点一次，之后不再补点或 BACK。
+        frame = self.device.screenshot()
+        self.navigator._check_stop()
+        if self.date_update_notice(frame) is not None:
+            if not self.date_update_ok(frame) or title_screen_visible(frame, self.navigator):
+                raise RuntimeError('日更弹窗的 OK 按钮未确认，停止结算输入')
+            if not login.foreground():
+                raise RuntimeError('日更弹窗点击前游戏已离开前台，停止结算输入')
+            login.check_stop()
+            if time.monotonic() >= deadline:
+                raise TimeoutError('日更弹窗复核超过结算期限')
+            notice['ok_requests'] = 1
+            self.device.tap(640, 424)
+            frame = None
+        # 标题可能淡入或短暂消失。只允许双帧标题进入共用登录，转场和未知页不得落回普通结算。
+        logged_in = False
+        while time.monotonic() < deadline:
+            self.navigator._check_stop()
+            if not logged_in and frame is not None and title_screen_visible(frame, self.navigator):
+                frame = self.recover_settlement_title(report, directory, TitleScreenDetected(frame), deadline)
+                logged_in = report.get('settlement_login', {}).get('status') == 'home_confirmed'
+            if frame is not None and (login.matches(frame, 'playing')
+                                      or self.navigator.match(frame, 'life_hud', LIFE_HUD_AREA)[0] >= self.navigator.threshold):
+                raise RuntimeError('日更恢复期间重新出现演奏画面，停止结算输入')
+            if (logged_in and login.matches(frame, 'home') and not login.known_notice(frame)
+                    and self.date_update_notice(frame) is None and login.foreground()):
+                login.check_stop()
+                if time.monotonic() >= deadline:
+                    break
+                report['requires_relogin'] = False
+                return frame
+            self.pause(min(.3, max(0., deadline - time.monotonic())))
+            if time.monotonic() >= deadline:
+                break
+            frame = self.device.screenshot()
+        raise TimeoutError('日更后未在结算期限内确认标题登录和实际主页')
 
     def recover_settlement_title(self, report, directory, error, deadline):
-        end = report.get('end_detection', {})
-        if (not input_finished(report) or report.get('phase') != 'settlement'
-                or end.get('input_and_release_complete') is not True or end.get('confirmation_frames', 0) < 2
-                or any(report.get(key) for key in ('death_confirmed', 'cancelled', 'release_error', 'playback_error'))):
+        if not self.can_recover_settlement(report):
             raise error
         self.navigator._check_stop()
         if not title_screen_visible(error.frame, self.navigator):
@@ -1609,24 +1702,20 @@ class SoloLive:
                                                         'confirmation_frames': 2})
         write_image(directory / 'settlement-title-first.png', error.frame)
         write_image(directory / 'settlement-title-confirmed.png', fresh)
-        if getattr(self, '_settlement_login_report', None) is not report:
-            self._settlement_login_report = report
-            self.settlement_login = GameLogin(
-                self.device, self.navigator, self.report_root.parent / 'game-login-runs',
-                stop_requested=self.stop_requested, log_message=self.log, ocr=self.ocr)
+        login = self.settlement_login_service(report)
         try:
             self.log('结算后确认登录页，停止 BACK 并登录，回主页后计入已演出次数')
-            outcome = self.settlement_login.run(wait_for_home=True, resume=True, deadline=deadline)
+            outcome = login.run(wait_for_home=True, resume=True, deadline=deadline)
             recovery.update(status='home_confirmed', report=outcome)
         except Exception as login_error:
             recovery.update(status='failed', error=f'{type(login_error).__name__}: {login_error}',
-                            report=getattr(self.settlement_login, 'report', {}))
+                            report=getattr(login, 'report', {}))
             raise
         self.navigator._check_stop()
         # 登录服务的回执后仍获取实际主页，不以标题消失代替本局的返回证明。
         return self.check_observation_frame(self.device.screenshot())
 
-    def collect(self, report: dict, directory: Path):
+    def collect(self, report: dict, directory: Path, *, handle_overlay=None):
         deadline = time.monotonic() + 120
         completed = False
         failed = False
@@ -1644,32 +1733,31 @@ class SoloLive:
 
         def settlement_screenshot():
             try:
-                return self.screenshot()
+                frame = self.screenshot()
             except TitleScreenDetected as error:
-                return self.recover_settlement_title(report, directory, error, deadline)
+                frame = self.recover_settlement_title(report, directory, error, deadline)
 
-        def inspect_date_update(frame):
             if not release_finished({**report, 'playback': report.get('playback') or {}}):
                 date_frames.clear()
-                return False
+                return frame
             notice = self.date_update_notice(frame)
             if notice is None:
                 date_frames.clear()
-                return False
+                return frame
             date_frames.append(frame)
             if len(date_frames) < 2:
                 self.pause(.3)
-                return True
+                return None
             report.update(requires_relogin=True, requires_relogin_reason='game_date_updated_return_to_title',
                           requires_relogin_at=datetime.now().astimezone().isoformat(),
                           date_update_frame='date-update-confirmed.png')
-            report['date_update_notice'] = {**notice, 'confirmation_frames': 2,
+            report['date_update_notice'] = {**notice, 'confirmation_frames': 2, 'ok_requests': 0,
                                             'frames': ['date-update-first.png', 'date-update-confirmed.png']}
             report['result_status'] = 'recorded' if report.get('judgements') else 'unreadable'
-            # 当前释放已成立才写证据；日更必须人工重登，不能用结算安全像素或 BACK 关闭。
             write_image(directory / 'date-update-first.png', date_frames[0])
             write_image(directory / 'date-update-confirmed.png', date_frames[1])
-            raise RuntimeError('游戏日期已更新，需要重新登录；停止结算页面输入')
+            date_frames.clear()
+            return self.recover_date_update(report, directory, deadline)
 
         def require_current_release():
             if not release_finished({**report, 'playback': report.get('playback') or {}}):
@@ -1690,6 +1778,11 @@ class SoloLive:
                 failed = True
                 report["live_status"] = "failed"
                 write_image(directory / "live-failed.png", frame)
+            # 挑战印章会遮住成绩。首次观察和 BACK 前的新帧均须拦截，避免把弹窗背后的数字当成成绩。
+            if handle_overlay is not None and handle_overlay(frame, end_guard.ended, deadline):
+                last_candidate = None
+                stable = 0
+                return True
             # 标签来自本帧既有 OCR；数字尚未就绪也能证明已到成绩页，不沿用上一帧或上一局标记。
             self._result_label_visible = False
             candidate = None
@@ -1706,7 +1799,7 @@ class SoloLive:
                     result["total_matches_chart"] = result["total"] == expected_total if expected_total else None
                     report["judgements"] = result
                     write_image(directory / "result.png", frame)
-            return candidate
+            return False
 
         def wait_for_result_digits(frame):
             nonlocal result_observation_deadline
@@ -1760,11 +1853,12 @@ class SoloLive:
 
         while time.monotonic() < deadline:
             frame = settlement_screenshot()
-            if inspect_date_update(frame):
+            if frame is None:
                 continue
             if wait_for_transition(frame):
                 continue
-            inspect_settlement(frame)
+            if inspect_settlement(frame):
+                continue
             if self.navigator.match(frame, "home")[0] >= self.navigator.threshold:
                 require_current_release()
                 if failed:
@@ -1808,11 +1902,12 @@ class SoloLive:
                 break
             confirmation = settlement_screenshot()
             step["rechecked_at_s"] = time.monotonic()
-            if inspect_date_update(confirmation):
+            if confirmation is None:
                 continue
             if wait_for_transition(confirmation):
                 continue
-            inspect_settlement(confirmation)
+            if inspect_settlement(confirmation):
+                continue
             if wait_for_result_digits(confirmation):
                 continue
             if self.navigator.match(confirmation, "home")[0] >= self.navigator.threshold:
@@ -1856,7 +1951,7 @@ class SoloLive:
         consumption_label = "沿用游戏设置" if bonus_consumption == "current" else f"每局 {bonus_consumption} 体力"
         recovery_label = "自动用药关闭" if recovery_mode == "off" else f"不足时使用{'小' if recovery_mode == 'small' else '大'}饮料补足下一局所需体力"
         trace_requested = trace_opening_head_guard_requested()
-        self.log(f"单人谱面演出：已完成 0 / 总数 {count}；{difficulty.upper()}；{consumption_label}；{recovery_label}；"
+        self.log(f"{self.task_label}：已完成 0 / 总数 {count}；{difficulty.upper()}；{consumption_label}；{recovery_label}；"
                  f"TRACE首头候选请求：{'开启' if trace_requested else '关闭'}")
         while self.performed_rounds < count:
             if self.stop_requested():
@@ -1901,9 +1996,7 @@ class SoloLive:
                 self.set_performance_trace_plan(events)
                 report["chart"]["duration"] = chart.duration
                 report["chart"]["planned_actions"] = len(events)
-                self.prepare_task_bonus(bonus_consumption, report, directory, bonus_snapshot)
-                self.prepare_playback(report)
-                self.ensure_bonus_available(recovery_mode, recovery_count, report, directory)
+                self.prepare_round(report, directory, bonus_snapshot, bonus_consumption, recovery_mode, recovery_count)
                 if engine == "native":
                     from .native_player import NativePlayer, NativeStartupRejected
                     native_player = NativePlayer(self.device.controller, events, directory, self.stop_requested,
@@ -1923,6 +2016,8 @@ class SoloLive:
                     startup_failed = True
                     raise
                 self.life_epoch = epoch
+                start_fit = report.get("start_anchor", {}).get("fit") or {}
+                native_start_guard = getattr(self, "native_startup_guard", False) or bool(start_fit.get("tap_outlier_refit"))
                 if calibration_profile is not None:
                     verify_profile_anchor(calibration_profile, report)
                 _write_json(directory / "report.json", report)
@@ -1932,9 +2027,9 @@ class SoloLive:
                     if native_player is not None:
                         report["playback"] = native_player.report
                         try:
-                            self.play_native(native_player, epoch, offset_ms)
+                            self.play_native(native_player, epoch, offset_ms, report=report)
                         except NativeStartupRejected as startup_error:
-                            if (getattr(self, "native_startup_guard", False)
+                            if (native_start_guard
                                     and report["playback"].get("sent_actions") == 0
                                     and report["playback"].get("executed_actions") == 0):
                                 # 清理也可能抛错，须在清理前冻结原零派发拒绝，禁止转入结算。
@@ -1962,7 +2057,7 @@ class SoloLive:
                         raise
                     playback_error = error
                     report["playback_error"] = f"{type(error).__name__}: {error}"
-                    if (engine == "native" and getattr(self, "native_startup_guard", False)
+                    if (engine == "native" and native_start_guard
                             and isinstance(error, NativeStartupRejected)
                             and report["playback"].get("sent_actions") == 0
                             and report["playback"].get("executed_actions") == 0):
@@ -2095,7 +2190,7 @@ class SoloLive:
             self.performed_rounds += 1
             if report.get("completed"):
                 self.completed_rounds += 1
-            self.log(f"单人谱面演出：已完成 {self.performed_rounds} / 总数 {count}；完整成绩 {self.completed_rounds}；{("报告 " + directory.name) if enabled() else "本局未写入日志"}")
+            self.log(f"{self.task_label}：已完成 {self.performed_rounds} / 总数 {count}；完整成绩 {self.completed_rounds}；{("报告 " + directory.name) if enabled() else "本局未写入日志"}")
             if report.get("settlement_warning"):
                 self.log(f"{report['settlement_warning']}；已演出 {round_index}/{count}，完整记录 {self.completed_rounds}")
             if report.get("judgements"):

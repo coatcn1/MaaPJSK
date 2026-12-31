@@ -39,6 +39,8 @@ foreach ($name in @('ChartCatalogSettingsUserControl.axaml', 'ChartCatalogSettin
     Copy-Item -LiteralPath (Join-Path $projectRoot "mfa-chart-ui\$name") -Destination $viewTarget -Force
 }
 Copy-Item -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\MaaPjskTaskStatus.cs') -Destination (Join-Path $sourceRoot 'MFAAvalonia\Extensions\MaaFW') -Force
+Copy-Item -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\MaaPjskMuMuShutdown.cs') -Destination (Join-Path $sourceRoot 'MFAAvalonia\Extensions\MaaFW') -Force
+Copy-Item -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\MaaPjskMuMuQueue.cs') -Destination (Join-Path $sourceRoot 'MFAAvalonia\Extensions\MaaFW') -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\MaaPjskScreenshotPreflight.cs') -Destination (Join-Path $sourceRoot 'MFAAvalonia\Extensions\MaaFW') -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\SystemSleepHelper.cs') -Destination (Join-Path $sourceRoot 'MFAAvalonia\Helper') -Force
 foreach ($name in @('MaaPjskReleaseUpdate.cs', 'MaaPjskReleaseDownload.cs')) {
@@ -155,8 +157,20 @@ $screenshotPreflight = @'
 $processor = [regex]::Replace($processor, $screenshotPattern, $screenshotPreflight)
 $connectionEntry = 'InitializeConnectionTasksAsync(token);'
 if ($processor.Split(@($connectionEntry), [StringSplitOptions]::None).Count -ne 2) { throw '上游连接任务入队入口不匹配' }
-# 空队列保留原有启动脚本和连接，仅跳过无业务任务时的截图预检。
-$processor = $processor.Replace($connectionEntry, 'InitializeConnectionTasksAsync(token, taskAndParams.Count > 0);')
+# 关机属于本机任务。单独执行时，即使模拟器窗口消失也不能先启动窗口或等待 ADB 连接。
+$coreEntry = 'AddCoreTasksAsync(taskAndParams, token);'
+if ($processor.Split(@($coreEntry), [StringSplitOptions]::None).Count -ne 2) { throw '上游任务入队入口不匹配' }
+$queueSetup = @'
+var shutdownMuMu = MaaPjskMuMuQueue.Extract(taskAndParams);
+            if (!shutdownMuMu || taskAndParams.Count > 0)
+                InitializeConnectionTasksAsync(token, taskAndParams.Count > 0);
+'@
+$queueTail = @'
+AddCoreTasksAsync(taskAndParams, token);
+            if (shutdownMuMu)
+                TaskQueue.Enqueue(MaaPjskMuMuQueue.Create(this, taskAndParams.Count == 0, token));
+'@
+$processor = $processor.Replace($connectionEntry, $queueSetup).Replace($coreEntry, $queueTail)
 $connectionSignature = 'private void InitializeConnectionTasksAsync(CancellationToken token)'
 if ($processor.Split(@($connectionSignature), [StringSplitOptions]::None).Count -ne 2) { throw '上游连接任务方法入口不匹配' }
 $processor = $processor.Replace($connectionSignature, 'private void InitializeConnectionTasksAsync(CancellationToken token, bool validateScreenshot)')
@@ -237,6 +251,17 @@ $entry = @'
 
 $taskPath = Join-Path $sourceRoot 'MFAAvalonia\ViewModels\Pages\TaskQueueViewModel.cs'
 $taskSource = [IO.File]::ReadAllText($taskPath)
+$deviceGuard = 'var skipDeviceCheck = beforeTask.Contains('
+if ($taskSource.Split(@($deviceGuard), [StringSplitOptions]::None).Count -ne 2) { throw '上游任务设备检查入口不匹配' }
+$standaloneGuard = @'
+// 窗口已关闭时设备列表可能为空。仅单独关机交给电脑端核对记住的连接，混合队列保留原检查。
+        var shutdownOnly = CurrentController == MaaControllerTypes.Adb &&
+            MFAAvalonia.Extensions.MaaFW.MaaPjskMuMuQueue.OnlyShutdown(TaskItemViewModels
+                .Where(t => !t.IsResourceOptionItem && (t.IsChecked || t.IsCheckedWithNull == null))
+                .Select(t => t.InterfaceItem?.Entry));
+        var skipDeviceCheck = shutdownOnly || beforeTask.Contains(
+'@
+$taskSource = $taskSource.Replace($deviceGuard, $standaloneGuard)
 $pattern = 'public void StartTask\(\)\s*\{'
 if ([regex]::Matches($taskSource, $pattern).Count -ne 1) { throw '上游任务启动入口不匹配' }
 $guard = @'
@@ -259,6 +284,7 @@ public void StartTask()
 [IO.File]::WriteAllText($taskPath, [regex]::Replace($taskSource, $pattern, $guard), [Text.UTF8Encoding]::new($false))
 
 & (Join-Path $PSScriptRoot 'patch-mfa-diagnostics.ps1') -SourceRoot $sourceRoot -ProjectRoot $projectRoot
+& (Join-Path $PSScriptRoot 'patch-mfa-device-guard.ps1') -SourceRoot $sourceRoot -ProjectRoot $projectRoot
 
 # 暂停任务期间的主动内存回收；.NET 自行触发的 GC 仍由运行时管理。
 $memoryPath = Join-Path $sourceRoot 'MFAAvalonia\Helper\AvaloniaMemoryCracker.cs'
@@ -305,6 +331,7 @@ if ($LASTEXITCODE -ne 0) { throw '谱面管理设置页编译失败' }
 Copy-Item -LiteralPath (Join-Path $buildRoot 'MFAAvalonia.Core.dll') -Destination $outputRoot -Force
 @{
     source_ref = 'v2.12.0'
+    device_guard_core_sha256 = (Get-FileHash -LiteralPath (Join-Path $buildRoot 'MFAAvalonia.Core.dll') -Algorithm SHA256).Hash
     icon_sha256 = (Get-FileHash -LiteralPath $projectIcon -Algorithm SHA256).Hash
     host_sha256 = (Get-FileHash -LiteralPath (Join-Path $buildRoot 'MFAAvalonia.exe') -Algorithm SHA256).Hash
     stock_host_sha256 = (Get-FileHash -LiteralPath (Join-Path $RuntimeSource 'MFAAvalonia.exe') -Algorithm SHA256).Hash
