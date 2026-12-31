@@ -106,6 +106,7 @@ if (-not (Test-Path -LiteralPath $settingsPath -PathType Leaf)) {
 $settings = Get-Content -LiteralPath $settingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $settings.NoAutoStart = 'True'
 $settings | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $settingsPath -Encoding UTF8
+Copy-Item -LiteralPath (Join-Path $projectRoot 'scripts\live-launch-defaults.txt') -Destination $scriptsTarget -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\server.py') -Destination $agentTarget -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\uu_game_start.py') -Destination $agentTarget -Force
 Copy-Item -LiteralPath (Join-Path $projectRoot 'agent\return_home.py') -Destination $agentTarget -Force

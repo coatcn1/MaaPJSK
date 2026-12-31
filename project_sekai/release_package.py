@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import zipfile
 
-from .release_update import MANIFEST, checked_name, digest, validate_manifest, write_json
+from .release_update import MANIFEST, checked_name, digest, validate_live_launch, validate_manifest, write_json
 
 TEMPLATE_CONFIGS = {
     ".local/config.json": "maapjsk-templates.json",
@@ -165,7 +165,7 @@ def build(source: Path, mfa: Path, python_archive: Path, output: Path, version: 
         raise ValueError("interface 版本与构建版本不同")
     interface["agent"]["child_exec"] = "{PROJECT_DIR}/runtime/python/python.exe"
     write_json(target / "interface.json", interface)
-    for script in ("start-release.ps1", "live-launch-defaults.ps1", "apply-release-update.ps1",
+    for script in ("start-release.ps1", "live-launch-defaults.ps1", "live-launch-defaults.txt", "apply-release-update.ps1",
                    "update-release.py", "sync_sekai_catalog.py", "task_wake.py"):
         copy(source / "scripts" / script, target / "scripts" / script)
     copy(source / "packaging/MaaPJSK.cmd", target / "MaaPJSK.cmd")
@@ -184,6 +184,7 @@ def build(source: Path, mfa: Path, python_archive: Path, output: Path, version: 
     write_json(target / "BUILD-INFO.json", {"schema": 1, "version": version, "source_commit": commit, "mfa_source_commit": "7cb1e404", "dirty_probe": bool(status), "python_archive_sha256": digest(python_archive)})
     files = {p.relative_to(target).as_posix(): digest(p) for p in sorted(target.rglob("*")) if p.is_file() and not p.relative_to(target).as_posix().startswith("runtime/")}
     value = validate_manifest({"schema": 1, "package": "MaaPJSK", "architecture": "win-x64", "version": version, "source_commit": commit, "python_archive_sha256": digest(python_archive), "managed_files": files})
+    validate_live_launch(target, value)
     write_json(target / MANIFEST, value)
     for suffix, selected in [(".zip", [p for p in target.rglob("*") if p.is_file()]), ("-update.zip", [target / file for file in files] + [target / MANIFEST])]:
         archive = output / (package_name + suffix)
@@ -202,6 +203,7 @@ def check_package(root: Path) -> dict:
     for name, checksum in value["managed_files"].items():
         if digest(root / name) != checksum:
             raise ValueError(f"发行文件与清单不符：{name}")
+    validate_live_launch(root, value)
     required = {"MaaPJSK.exe", "MaaPJSK.cmd", "scripts/start-release.ps1", "scripts/update-release.py",
                 "scripts/apply-release-update.ps1", "scripts/task_wake.py", "libs/MFAAvalonia.Core.dll", "project_sekai/native/maapjsk_native.pyd",
                 "resource/models/song_title_ocr/inference.onnx", "resource/models/song_title_ocr/inference.yml",

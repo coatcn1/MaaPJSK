@@ -60,7 +60,7 @@
   powershell -NoProfile -ExecutionPolicy Bypass -File "<仓库完整路径>\scripts\launch-mfa.ps1"
   ```
 
-- 开发版和便携版共用 `scripts/live-launch-defaults.ps1`。验证两个脚本的默认值与显式回退。调整默认项时同步核对直接启动 Agent、完整包及更新包，不依赖旧目录残留。
+- 开发版、便携版共用 `scripts/live-launch-defaults.ps1`。默认项只维护在 `scripts/live-launch-defaults.txt`，Agent 导入任务前读取。验证两个脚本和直接启动 Agent 的默认值与显式回退，完整包和更新包须自带清单和入口，不依赖旧目录。
 - 开发版验收须接入原入口。核对部署文件及 GUI 到 Agent 的设置传递，谱面修复另核对实际 SHA256、trace 触控版本和保存计划。未启用的候选明确说明，排障和回退方法放专题文档。不得擅开无关实验或修改正式安装。
 - 交付分开说明改动、构建／部署、当前进程是否生效、验证及实机缺口。用户自行启动或验收时只部署，不代开 MFA 或任务，不恢复叫停的测试。
 

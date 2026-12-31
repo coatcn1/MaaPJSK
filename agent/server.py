@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -7,6 +9,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+
+def _apply_live_defaults() -> None:
+    # 直接打开 EXE 时没有启动脚本的环境。任务导入会冻结谱面与校准版本，必须先补齐同一份默认项。
+    names = (ROOT / "scripts/live-launch-defaults.txt").read_text(encoding="utf-8-sig").splitlines()
+    if not names or any(not re.fullmatch(r"MAAPJSK_[A-Z0-9_]+", name) for name in names):
+        raise ValueError("演出默认项清单无效，请检查安装文件。")
+    for name in names:
+        if os.environ.get(name) != "0":
+            os.environ[name] = "1"
+
+
+_apply_live_defaults()
 
 # Windows 上 MaaFramework 导入时会调用 platform.system()。WMI 服务无响应会让所有任务
 # 卡在注册前。仅在本进程首次加载 platform 时使用标准库的无 WMI 分支，随后恢复模块搜索。

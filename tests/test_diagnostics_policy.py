@@ -70,6 +70,8 @@ class DiagnosticsPolicyTests(unittest.TestCase):
                 _write_json(root / "config/performance-settings.json", PerformanceSettings(
                     disable_logging=disabled, framework_logging=framework).__dict__)
                 shutil.copyfile(repo / "agent/server.py", root / "agent/server.py")
+                (root / "scripts").mkdir()
+                shutil.copyfile(repo / "scripts/live-launch-defaults.txt", root / "scripts/live-launch-defaults.txt")
                 code = ("import sys,runpy;sys.path.insert(0,sys.argv[1]);runpy.run_path(sys.argv[2],run_name='diagnostics_fixture');"
                         "from project_sekai.diagnostics import write_json;from pathlib import Path;"
                         "write_json(Path('debug/project-evidence.json'),{'input_completed':True})")
