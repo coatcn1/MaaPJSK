@@ -74,6 +74,40 @@ class ScriptDevice:
 
 @unittest.skipUnless(native_engine.available(), '先运行 scripts/build-native.ps1 才能验证 Native')
 class NativeTests(unittest.TestCase):
+    def test_unbound_warmup_can_be_closed_without_gameplay(self):
+        clock = Clock()
+        device = ScriptDevice(clock)
+        with tempfile.TemporaryDirectory() as tmp:
+            player = NativePlayer(None, None, Path(tmp), lambda: False, clock=clock, sleeper=clock.sleep, device=device)
+            player.prepare()
+            player.close()
+            self.assertEqual(player.report["planned_actions"], 0)
+            self.assertTrue(player.report["release_confirmed"])
+            self.assertFalse(any(line.startswith("d ") for line in device.commands))
+            with self.assertRaises(RuntimeError):
+                player.bind_plan(())
+
+    def test_cooperative_warmup_has_no_inputs_and_only_plays_final_plan(self):
+        clock = Clock()
+        device = ScriptDevice(clock)
+        def plan(x):
+            return (Touch(.25, 2, 0, "down", x, 570), Touch(.31, 0, 0, "up", x, 570))
+        with tempfile.TemporaryDirectory() as tmp:
+            player = NativePlayer(None, None, Path(tmp), lambda: False, clock=clock, sleeper=clock.sleep, device=device)
+            player.prepare()
+            with self.assertRaises(RuntimeError):
+                player.play(clock(), 0)
+            player.bind_plan(plan(123))
+            player.bind_plan(plan(789))
+            self.assertEqual(device.commands, ["c", "w 0", "c"])
+            player.play(clock(), 0)
+            with self.assertRaises(RuntimeError):
+                player.bind_plan(plan(123))
+            player.close()
+            downs = [line.split()[2] for line in device.commands if line.startswith("d ")]
+            self.assertEqual(downs, ["789"])
+            self.assertTrue(player.report["release_confirmed"])
+
     def test_async_fresh_life_zero_reaches_release_before_deferred_png(self):
         clock = Clock(); device = ScriptDevice(clock); guard = LifeGuard(); requests = []
         class Job:

@@ -46,11 +46,11 @@ class NativePlayer:
                  async_observation=False, observation_request=None, captured_frame_observer=None,
                  observation_invalidated=None,
                  tap_feedback_initial_step_ms=None, tap_feedback_chart=None):
-        validate_touches(events)
         if (not math.isfinite(observation_interval) or observation_interval <= 0
                 or observation_budget is not None and (not math.isfinite(observation_budget) or observation_budget < 0)):
             raise ValueError("演奏保护采样间隔或耗时预算无效")
-        self.events = events
+        self.events = self.timeline = None
+        self._plan_frozen = False
         self.directory = Path(directory)
         self.stop_requested, self.clock, self.sleeper = stop_requested, clock, sleeper
         self.idle_observer, self.last_observation = idle_observer, -math.inf
@@ -63,19 +63,15 @@ class NativePlayer:
             self.async_observation = NativeObservation(observation_request, captured_frame_observer,
                 interval=observation_interval, invalidate=observation_invalidated, clock=clock,
                 stop_requested=stop_requested)
-        if tap_feedback_initial_step_ms is not None and tap_feedback_chart is None:
-            raise ValueError("普通单键反馈缺少源谱面")
-        self.tap_feedback = (None if tap_feedback_initial_step_ms is None else
-                             TapFeedback(tap_feedback_chart, events, tap_feedback_initial_step_ms))
+        self.tap_feedback = None
         self.tap_feedback_observation = None
         self.game_phase_correction_ms = 0.0
         self.published_game_phase_ms = 0.0
         self.pending_game_phase_application = None
         self.playback_epoch = None
         self.action_receipts = []
-        self.action_receipt_capacity = min(max(16384, len(events)), 262144)
+        self.action_receipt_capacity = 0
         module = native_engine.module()
-        self.timeline = module.Timeline([asdict(event) for event in events])
         self.compiler = module.ScriptCompiler()
         self.calibrator = module.LatencyCalibrator()
         self.offsets = offsets_from_dict(latency_offsets or {})
@@ -95,7 +91,7 @@ class NativePlayer:
         self.wait_costs = deque(maxlen=64)
         self.clock_offset = None
         self.prepared = False
-        self.report = {"engine": "native", "planned_actions": len(events), "sent_actions": 0,
+        self.report = {"engine": "native", "planned_actions": 0, "sent_actions": 0,
                        "executed_actions": 0, "release_confirmed": False, "chunks": 0,
                        "calibration_chunks": 0, "clock_basis": "probe-midpoint", "native_version": module.version(),
                        "game_phase_feedback_version": GAME_PHASE_FEEDBACK_VERSION,
@@ -103,6 +99,34 @@ class NativePlayer:
                        "game_phase_correction_ms": 0.0, "game_phase_applications": [],
                        "game_phase_rejections": []}
         self.report["device_clock_samples"] = []
+        self.capture_feedback_receipts = False
+        if events is not None:
+            self.bind_plan(events, tap_feedback_initial_step_ms=tap_feedback_initial_step_ms,
+                           tap_feedback_chart=tap_feedback_chart)
+        if idle_observer is not None:
+            self.report["observation"] = {"interval_s": observation_interval, "samples": 0, "max_cost_ms": 0,
+                                          "minimum_headroom_ms": max(.42, (observation_budget or 0) + .15) * 1000,
+                                          "deferred_windows": 0}
+        if self.async_observation is not None:
+            self.report["observation"] = self.async_observation.report
+            self.report["observation"].update(minimum_headroom_ms=max(.42, (observation_budget or 0) + .15) * 1000,
+                                              deferred_windows=0)
+
+    def bind_plan(self, events, *, tap_feedback_initial_step_ms=None, tap_feedback_chart=None):
+        # 协力可先建立无触点连接，最终封面确认实际难度后再确定计划。启动或清理后绝不换谱。
+        if self._plan_frozen or self.report["sent_actions"] or self.expected or self.active:
+            raise RuntimeError("Native 已启动或正在清理，禁止替换谱面")
+        validate_touches(events)
+        timeline = native_engine.module().Timeline([asdict(event) for event in events])
+        if tap_feedback_initial_step_ms is not None and tap_feedback_chart is None:
+            raise ValueError("普通单键反馈缺少源谱面")
+        self.tap_feedback = (None if tap_feedback_initial_step_ms is None else
+                             TapFeedback(tap_feedback_chart, events, tap_feedback_initial_step_ms))
+        self.events, self.timeline = events, timeline
+        self.action_receipt_capacity = min(max(16384, len(events)), 262144)
+        self.report["planned_actions"] = len(events)
+        for key in ("tap_feedback", "native_touch_receipts"):
+            self.report.pop(key, None)
         if self.tap_feedback is not None:
             if not hasattr(self.timeline, "try_set_tap_feedback_phase"):
                 self.tap_feedback.report.update(status="unavailable", effective=False,
@@ -116,14 +140,6 @@ class NativePlayer:
                 "path": str((self.directory / "native-touch-receipts.jsonl").resolve()),
                 "planned_actions": len(events), "captured_actions": 0,
                 "capacity": self.action_receipt_capacity, "truncated": False, "dropped_actions": 0}
-        if idle_observer is not None:
-            self.report["observation"] = {"interval_s": observation_interval, "samples": 0, "max_cost_ms": 0,
-                                          "minimum_headroom_ms": max(.42, (observation_budget or 0) + .15) * 1000,
-                                          "deferred_windows": 0}
-        if self.async_observation is not None:
-            self.report["observation"] = self.async_observation.report
-            self.report["observation"].update(minimum_headroom_ms=max(.42, (observation_budget or 0) + .15) * 1000,
-                                              deferred_windows=0)
 
     def check_stop(self):
         if self.stop_requested():
@@ -324,6 +340,9 @@ class NativePlayer:
     def play(self, epoch: float, offset_ms: int):
         if not self.prepared:
             raise RuntimeError("Native 尚未在准备页完成连接")
+        if self.timeline is None:
+            raise RuntimeError("Native 尚未绑定已确认的谱面")
+        self._plan_frozen = True
         started_at = self.clock()
         try:
             self.timeline.start(epoch, started_at, offset_ms)
@@ -401,7 +420,7 @@ class NativePlayer:
         return self.report
 
     def record_execution_metrics(self):
-        self.report["queue_underflows"] = self.timeline.underflows
+        self.report["queue_underflows"] = self.timeline.underflows if self.timeline is not None else 0
         if self.drift:
             self.report.update({"execution_drift_ms_p50": float(np.percentile(self.drift, 50)),
                                 "execution_drift_ms_p95": float(np.percentile(self.drift, 95)),
@@ -412,6 +431,7 @@ class NativePlayer:
                                 "planned_execution_drift_ms_max_abs": max(map(abs, self.planned_drift))})
 
     def close(self):
+        self._plan_frozen = True
         if self.async_observation is not None:
             self.async_observation.close()
         # 生命保护和取消同样需要保留停止前的调度证据，不能只在完整结算时记录。

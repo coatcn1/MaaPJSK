@@ -75,6 +75,10 @@ internal static class FailureRetrySmoke
                     && custom.Value<string>("execution_id") == arraySession.ExecutionId,
                 "最终只追加 Run 参数身份，并保留最后生效的旧参数字段");
             arraySession.Claim("STOPPED");
+            var five = new MaaPjskFailureSummary(root);
+            var fiveRun = JObject.Parse(five.Prepare("FiveVsFiveChartLive", "{}")!)["CooperativeChartLiveRun"]!["custom_action_param"]!;
+            require(fiveRun.Value<string>("execution_id") == five.ExecutionId
+                && five.Claim("STOPPED").Single().Content.Contains("协力"), "5V5 必须把本次执行身份传给共用协力节点");
             string Seed(MaaPjskFailureSummary session, bool finalized = true, int failures = 2, string status = "stopped")
             {
                 var param = JObject.Parse(session.Prepare("SoloChartLive", "{\"SoloChartLiveRun\":{\"custom_action_param\":{\"preserved\":7}},\"OtherNode\":{\"next\":[]}}")!);

@@ -29,7 +29,7 @@ class AutoLiveConfigurationTests(unittest.TestCase):
         interface_path = Path(__file__).resolve().parents[1] / "interface.json"
         interface = json.loads(interface_path.read_text(encoding="utf-8"))
         self.assertEqual([task["name"] for task in interface["task"]],
-                         ["UuGameStart", "ReturnHome", "AutoLive", "SoloChartLive", "ChallengeChartLive", "CooperativeChartLive", "OneShotChartLive", "SoloChartCalibration", "VirtualLive", "MySekai", "AdRewards", "MuMuShutdown"])
+                         ["UuGameStart", "ReturnHome", "AutoLive", "SoloChartLive", "ChallengeChartLive", "CooperativeChartLive", "FiveVsFiveChartLive", "OneShotChartLive", "SoloChartCalibration", "VirtualLive", "MySekai", "AdRewards", "MuMuShutdown"])
         shutdown = interface["task"][-1]
         self.assertEqual(shutdown["entry"], "MuMuShutdown")
         # 单色电源符号会让同一列表的其他任务也回退到单色字体。

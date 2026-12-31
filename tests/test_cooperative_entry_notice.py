@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from project_sekai.cooperative_live import CooperativeLive, EntryRecoveryExhausted
+from project_sekai.cooperative_live import CooperativeLive, EntryRecoveryExhausted, RuntimeRecoveryExhausted
 
 
 class EntryNoticeTests(unittest.TestCase):
@@ -83,6 +83,59 @@ class EntryNoticeTests(unittest.TestCase):
         self.assertEqual(self.workflow.entry_request_count, 1)
         self.assertEqual(self.workflow.menu_request_count, 1)
         self.assertFalse(self.workflow.current_report['completed'])
+
+    def test_three_story_popups_cannot_consume_the_last_home_tap(self):
+        self.state = "home"
+        w = self.workflow
+        w.current_report.update(round=2, total_rounds=7, song_mode="system")
+        def tap(*args):
+            if w.navigator.tap.call_count > 3:
+                self.tap(*args)
+        w.navigator.tap.side_effect = tap
+        w.open_rooms()
+        self.assertEqual((w.entry_request_count, w.menu_request_count), (4, 1))
+        self.assertLess(self.clock, 12)
+        w.navigator.restart_stalled_entry.assert_not_called()
+
+    def test_stuck_entry_restarts_then_resumes_same_round_without_join_or_refill(self):
+        self.state = "home"
+        w = self.workflow
+        w.current_report.update(round=2, total_rounds=7, bonus={"consumption": 5, "confirmed": True})
+        w.navigator.tap.side_effect = None
+        def restart(page, **kwargs):
+            self.assertEqual(page, "home")
+            w.navigator.tap.side_effect = self.tap
+            return True
+        w.navigator.restart_stalled_entry.side_effect = restart
+        w.open_rooms()
+        w.navigator.restart_stalled_entry.assert_called_once()
+        self.assertEqual(self.state, "cooperative_room")
+        self.assertEqual(w.current_report['round'], 2)
+        self.assertEqual(w.current_report['bonus']['consumption'], 5)
+        self.assertEqual(w.current_report["attempts"], [])
+        self.assertLess(self.clock, 30)
+
+    def test_expired_entry_still_acts_on_confirmed_home_during_recovery(self):
+        self.state = "home"
+        self.workflow.entry_deadline = -1
+        self.workflow.entry_request_count = 3
+        self.recover()
+        self.assertEqual(self.state, "cooperative_room")
+        self.assertEqual(self.workflow.entry_request_count, 4)
+        self.assertEqual(self.workflow.menu_request_count, 1)
+        self.assertLess(self.clock, 6)
+
+    def test_no_entry_restart_with_unreleased_input_pending_or_joined_room(self):
+        self.state = "home"
+        w = self.workflow
+        for report in ({"playback": {"sent_actions": 1}}, {"joined_room": True},
+                       {"recovery": {"status": "started"}}, {"attempts": [{}]}, {"phase": "playing"}):
+            self.assertFalse(w.entry_navigation_scope(report))
+        w.pending_native_player = object()
+        self.assertFalse(w.entry_navigation_scope({}))
+        w.pending_native_player = None
+        w.join_request_count = 1
+        self.assertFalse(w.entry_navigation_scope({}))
 
     def test_expired_entry_notice_closure_reopens_window_and_keeps_button_budgets(self):
         self.workflow.entry_deadline = -1
@@ -249,8 +302,10 @@ class EntryNoticeTests(unittest.TestCase):
             self.workflow.open_rooms()
         self.workflow.device.back.assert_not_called()
         self.workflow.ocr.read.assert_not_called()
-        with self.assertRaises(InterruptedError):
+        started = self.clock
+        with self.assertRaisesRegex(RuntimeRecoveryExhausted, "120"):
             self.recover()
+        self.assertLessEqual(self.clock - started, 121)
         self.assertNotIn('entry_recovery_error', self.workflow.current_report)
 
     def test_connection_failures_do_not_reset_recovery_120_seconds(self):
@@ -340,7 +395,7 @@ class EntryNoticeTests(unittest.TestCase):
         self.assertLessEqual(self.clock, 122)
         self.workflow.device.back.assert_not_called()
 
-    def test_real_run_room_arrival_then_bonus_failure_keeps_original_resource_wait(self):
+    def test_real_run_room_arrival_then_bonus_failure_reports_resource_timeout(self):
         self.state = 'cooperative_room'
         self.workflow.make_report_directory = Mock()
         def bonus_failure(consumption, report, *args, **kwargs):
@@ -348,9 +403,10 @@ class EntryNoticeTests(unittest.TestCase):
             raise ValueError('体力不足，等待用户处理')
         self.workflow.prepare_task_bonus = Mock(side_effect=bonus_failure)
         self.workflow.read_available_bonus = Mock(return_value=(0, []))
-        with self.assertRaises(InterruptedError):
+        with self.assertRaisesRegex(RuntimeRecoveryExhausted, "体力回复复查已达 60 秒"):
             self.workflow.run(99, 'expert', 'random', engine='native')
-        self.assertGreaterEqual(self.clock, 120)
+        self.assertGreaterEqual(self.clock, 60)
+        self.assertLess(self.clock, 65)
         self.assertTrue(self.workflow.entry_notice_disqualified)
         self.assertEqual(self.workflow.last_report['runtime_recovery']['state'], 'waiting_resource')
         self.assertNotIn('entry_recovery_error', self.workflow.last_report)

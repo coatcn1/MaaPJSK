@@ -56,18 +56,25 @@ COOPERATIVE_DIFFICULTIES = {
     "master": ((1191, 510), (128, 153)),
 }
 
+# 5V5 的五个圆钮整体上移，沿用普通协力取样框时会把下方文字和背景算入圆心。
+FIVE_VS_FIVE_POINTS = {"easy": (873, 468), "normal": (953, 472), "hard": (1033, 476),
+                       "expert": (1113, 480), "master": (1193, 484)}
+
 
 def cooperative_difficulty_selected(frame: np.ndarray, difficulty: str) -> bool:
     if difficulty not in COOPERATIVE_DIFFICULTIES:
         return False
     # 协力准备页没有独立难度条；选中圆钮的实心颜色是本机难度的证据，其他玩家卡片不参与确认。
-    (x, y), (low, high) = COOPERATIVE_DIFFICULTIES[difficulty]
-    crop = cv2.cvtColor(frame[y - 23:y + 24, x - 23:x + 24], cv2.COLOR_BGR2HSV)
+    point, (low, high) = COOPERATIVE_DIFFICULTIES[difficulty]
     yy, xx = np.ogrid[-23:24, -23:24]
     disk = xx * xx + yy * yy <= 23 * 23
-    colored = ((crop[:, :, 0] >= low) & (crop[:, :, 0] <= high)
-               & (crop[:, :, 1] >= 110) & (crop[:, :, 2] >= 150))
-    return float(np.mean(colored[disk])) >= .55
+    for x, y in (point, FIVE_VS_FIVE_POINTS[difficulty]):
+        crop = cv2.cvtColor(frame[y - 23:y + 24, x - 23:x + 24], cv2.COLOR_BGR2HSV)
+        colored = ((crop[:, :, 0] >= low) & (crop[:, :, 0] <= high)
+                   & (crop[:, :, 1] >= 110) & (crop[:, :, 2] >= 150))
+        if float(np.mean(colored[disk])) >= .55:
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -405,7 +412,8 @@ class SongMatcher:
         text = cv2.copyMakeBorder(text, 5, 5, 6, 6, cv2.BORDER_CONSTANT, value=(255, 255, 255))
         return self.ocr.read(text, (0, 0, text.shape[1], text.shape[0]))
 
-    def match(self, frame: np.ndarray, difficulty: str, phase: str) -> Identity:
+    def match(self, frame: np.ndarray, difficulty: str | None, phase: str) -> Identity:
+        requested = difficulty
         if phase in {"prepare", "song_select"}:
             corners = np.float32([(910, 80), (1159, 92), (1146, 341), (897, 327)])
             target = np.float32([(0, 0), (255, 0), (255, 255), (0, 255)])
@@ -429,8 +437,29 @@ class SongMatcher:
         title = (self.read_opening_text(frame, title_box) if phase in {"final", "cooperative_final", "one_shot_final"} else
                  self.read_result_title(frame, title_box) if phase == "cooperative_result" else
                  self.read_preparation_title(frame, title_box))
+        if phase == "cooperative_prepare" and self._match_title(title)["song_id"] is None:
+            # 5V5 曲名随面板向右下倾斜，固定横条会切掉长标题末尾。旋正后只接纳唯一完整曲名。
+            crop = frame[340:410, 835:1240]
+            aligned = cv2.warpAffine(crop, cv2.getRotationMatrix2D((6, 25), 2.8, 1.), (405, 70))
+            alternate = self.read_preparation_title(aligned, (4, 10, 403, 48))
+            evidence = self._match_title(alternate)
+            if evidence["song_id"] is not None and evidence["score"] == 1.:
+                title = alternate
         title_options = {}
         actual_badge = []
+        if difficulty is None:
+            if phase != "cooperative_final":
+                raise ValueError("仅协力开场可从实际难度条确定谱面")
+            # 已入房后倒计时可能自动确认其他难度。先读左下角，再用实读难度消解同名封面。
+            badge = self.read_opening_text(frame, difficulty_box, badge=True)
+            if badge.confidence < .7 or normalize_title(badge.text) not in COOPERATIVE_DIFFICULTIES:
+                badge = self.read_opening_text(frame, difficulty_box, badge=True, preserve_grayscale=True)
+            difficulty = normalize_title(badge.text)
+            if badge.confidence < .7 or difficulty not in COOPERATIVE_DIFFICULTIES:
+                self.last_evidence = {"phase": phase, "difficulty": {"text": badge.text,
+                    "confidence": badge.confidence, "confirmed": False}}
+                raise ValueError(f"协力开场左下角难度未确认：{badge.text!r}")
+            actual_badge.append(badge)
         if phase == "cooperative_final" and getattr(self, "cooperative_title_grayscale", False):
             title_options["read_grayscale_title"] = lambda: self.read_opening_text(frame, title_box, preserve_grayscale=True)
         shared_opening = (phase in {"final", "cooperative_final", "one_shot_final"}
@@ -449,6 +478,8 @@ class SongMatcher:
                 if phase == "cooperative_prepare":
                     selected = [name for name in COOPERATIVE_DIFFICULTIES if cooperative_difficulty_selected(frame, name)]
                     return difficulty if selected == [difficulty] else None
+                if requested is None and actual_badge:
+                    return difficulty
                 badge = (self.read_opening_text(frame, difficulty_box, badge=True) if phase in {"final", "cooperative_final", "one_shot_final"}
                          else self.ocr.read(frame, difficulty_box))
                 if shared_opening and (badge.confidence < .7 or normalize_title(badge.text) not in
@@ -477,8 +508,10 @@ class SongMatcher:
             badge = actual_badge[0] if actual_badge else (self.read_opening_text(frame, difficulty_box, badge=True) if phase in {"final", "cooperative_final"}
                      else self.ocr.read(frame, difficulty_box))
             confirmed = badge.confidence >= .7 and normalize_title(badge.text) == difficulty
-            self.last_evidence["difficulty"] = {"requested": difficulty, "text": badge.text,
+            self.last_evidence["difficulty"] = {"requested": requested, "text": badge.text,
                                                 "confidence": badge.confidence, "confirmed": confirmed}
+            if requested is None:
+                self.last_evidence["difficulty"].update(source="opening_badge", actual=difficulty)
             if not confirmed:
                 raise ValueError(f"实际难度不一致：请求={difficulty}，实读={badge.text!r}，置信度={badge.confidence:.3f}")
         if difficulty not in song["charts"] and phase not in {"cooperative_prepare", "cooperative_final", "one_shot_final"}:

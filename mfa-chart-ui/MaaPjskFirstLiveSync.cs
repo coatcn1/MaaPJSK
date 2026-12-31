@@ -21,7 +21,7 @@ public static class MaaPjskFirstLiveSync
             return !_completed && System.Linq.Enumerable.Any(entries, IsLiveEntry);
     }
     public static bool IsLiveEntry(string? entry) => entry is "AutoLive" or "SoloChartLive" or "ChallengeChartLive"
-        or "CooperativeChartLive" or "OneShotChartLive" or "SoloChartCalibration";
+        or "CooperativeChartLive" or "FiveVsFiveChartLive" or "OneShotChartLive" or "SoloChartCalibration";
     public static async Task PrepareAsync(CancellationToken token, MaaProcessor? owner = null)
     {
         // 子进程两条输出与绑定属性沿同一 UI 上下文推进，避免并发改写进度队列。

@@ -26,7 +26,6 @@ class RoomSearchTests(unittest.TestCase):
         w.entry_notice_disqualified = True
         w.join_request_count = 1
         w.join_deadline = 60.
-        w.max_rematches = 3
         w.round_rematches = 0
         w.matched = False
         w.room_progress = {}
@@ -45,7 +44,7 @@ class RoomSearchTests(unittest.TestCase):
         w.score = self.score
         w.navigator.match.side_effect = lambda frame, page, *_: (self.score(frame, page), (0, 0))
         w.ocr = Mock()
-        self.labels = {(638, 95, 840, 136): 'SELECT ROOM', (508, 223, 775, 263): 'ルームを探しています…',
+        self.labels = {(674, 95, 840, 136): 'SELECT ROOM', (508, 223, 775, 263): 'ルームを探しています…',
                        (579, 436, 704, 477): 'キャンセル'}
         w.ocr.read.side_effect = lambda frame, box: SimpleNamespace(text=self.labels.get(box, ''), confidence=.99)
         w.settlement_page = Mock(return_value=None)
@@ -103,7 +102,7 @@ class RoomSearchTests(unittest.TestCase):
         self.assertEqual(self.workflow.join_deadline, 60.)
         self.assertFalse(self.workflow.matched)
 
-    def test_expired_search_cancel_requires_two_room_frames_then_keeps_total_join_budget(self):
+    def test_expired_search_cancel_requires_two_room_frames_and_keeps_join_history(self):
         self.recover()
         state = self.report['room_search_recovery']
         self.assertTrue(state['search_cancel_confirmed'])
@@ -114,6 +113,58 @@ class RoomSearchTests(unittest.TestCase):
         self.assertEqual(self.workflow.round_rematches, 0)
         self.assertFalse(self.report.get('joined_room', False))
         self.assertFalse(self.report['completed'])
+
+    def test_search_refresh_excludes_animated_bars_and_rejoins_same_room(self):
+        w = self.workflow
+        first = self.screenshot()
+        fresh = self.frames['search_animated'] = first.copy()
+        fresh[105:120, 644:669] = 255
+        original_read = w.ocr.read.side_effect
+
+        def read(frame, box):
+            if box[1] == 95 and frame is fresh and box[0] <= 668:
+                # 实际搜索页的音量动画会被误读为标题前缀，不能用模糊匹配放行。
+                return SimpleNamespace(text='M. SELECT ROOM', confidence=.88)
+            return original_read(frame, box)
+
+        w.ocr.read.side_effect = read
+        w.device.screenshot.side_effect = lambda: fresh if self.state == 'search' else self.screenshot()
+        self.assertTrue(w.handle_room_search(first, self.report, self.directory))
+        self.recover()
+        self.assertTrue(self.report['room_search_recovery']['search_cancel_confirmed'])
+        w.device.back.assert_called_once_with()
+        w.navigator.tap.side_effect = lambda *_: setattr(self, 'state', 'search')
+        with self.assertRaisesRegex(TimeoutError, '60 秒'):
+            w.choose('veteran', 'expert', 'random', {'attempts': [{}]}, self.directory)
+        w.navigator.tap.assert_called_once_with(920, 431, '匹配资深房间')
+        self.assertEqual((w.join_request_count, w.round_rematches), (2, 0))
+
+    def test_delayed_search_cancel_waits_for_actual_room_without_second_esc(self):
+        w = self.workflow
+        sent = []
+        w.device.back.side_effect = lambda: sent.append(self.now)
+
+        def pause(seconds):
+            self.now += seconds
+            if sent and self.now - sent[0] >= 2.5:
+                self.state = 'room'
+
+        w.pause = pause
+        self.recover()
+        state = self.report['room_search_recovery']
+        self.assertTrue(state['search_cancel_confirmed'])
+        self.assertEqual(state['room_confirmation_frames'], 2)
+        self.assertEqual(state['requests'], 1)
+        w.device.back.assert_called_once_with()
+
+    def test_search_that_never_closes_after_esc_does_not_repeat_or_rejoin(self):
+        w = self.workflow
+        w.device.back.side_effect = None
+        self.assert_terminal('20')
+        w.device.back.assert_called_once_with()
+        w.navigator.tap.assert_not_called()
+        self.assertFalse(self.report['room_search_recovery']['search_cancel_confirmed'])
+        self.assertLessEqual(self.now, 81.)
 
     def test_three_ack_failures_consume_budget_then_terminal_without_reset(self):
         times = []
@@ -197,7 +248,26 @@ class RoomSearchTests(unittest.TestCase):
         self.json.assert_not_called()
         self.index.assert_not_called()
 
-    def test_real_choose_run_retries_new_reports_but_never_sends_fifth_join(self):
+    def test_expired_join_still_on_room_without_visible_search_can_retry(self):
+        self.state = 'room'
+        self.workflow.join_request_count = 100
+        self.recover()
+        self.assertIsNone(self.workflow.join_deadline)
+        self.assertEqual(self.report['room_search_recovery']['room_confirmation_frames'], 2)
+        self.workflow.device.back.assert_not_called()
+        self.assertEqual(self.report['task_state'], 'ready')
+
+    def test_new_search_can_recover_after_disband_only_if_previous_room_actually_closed(self):
+        previous = {'join_confirmed_page': 'cooperative_matching', 'room_recovery': {'returned_to_room': False}}
+        self.report['attempts'].insert(0, previous)
+        self.assertFalse(self.workflow.room_search_scope(self.report))
+        previous['room_recovery']['returned_to_room'] = True
+        self.recover()
+        self.workflow.device.back.assert_called_once_with()
+        self.assertIsNone(self.workflow.join_deadline)
+        self.assertEqual(self.report['task_state'], 'ready')
+
+    def test_real_choose_run_keeps_joining_same_room_after_search_timeouts_until_stop(self):
         w = self.workflow
         self.state = 'search'
         self.now = 0.
@@ -206,30 +276,28 @@ class RoomSearchTests(unittest.TestCase):
         w.begin_performance_trace = Mock()
         w.make_report_directory = Mock()
         def reports_bounded(*_):
-            if w.make_report_directory.call_count > 5:
+            if w.make_report_directory.call_count > 7:
                 self.fail(f"恢复反复重建报告：{w.last_report.get('error')}；clock={self.now}")
             _[0].mkdir(parents=True, exist_ok=True)
         w.make_report_directory.side_effect = reports_bounded
         order = []
-        def join(*_):
+        def join(x, y, *_):
+            self.assertEqual((x, y), (920, 431))
             order.append(('join', w.join_request_count))
             self.state = 'search'
+            self.stopped = w.join_request_count == 7
         def cancel():
             order.append(('back', w.join_request_count))
             self.state = 'room'
         w.navigator.tap.side_effect = join
         w.device.back.side_effect = cancel
-        with self.assertRaisesRegex(RuntimeError, '入房请求总预算') as raised:
+        with self.assertRaises(InterruptedError):
             w.run(15, 'expert', 'random', room='veteran', engine='native')
-        self.assertEqual(type(raised.exception).__name__, 'RuntimeRecoveryExhausted')
-        self.assertEqual(w.navigator.tap.call_count, 4)
-        self.assertEqual(w.device.back.call_count, 5)
-        self.assertEqual(order[:2], [('back', 0), ('join', 1)])
-        self.assertEqual(w.make_report_directory.call_count, 4)
-        self.assertEqual((w.join_request_count, w.round_rematches, w.performed_rounds, w.completed_rounds), (4, 0, 0, 0))
-        self.assertIn('点击房间后 60 秒', w.last_report['error'])
-        self.assertIn('点击房间后 60 秒', w.last_report['failure_reason'])
-        self.assertTrue(w.last_report['room_search_recovery']['search_cancel_confirmed'])
+        self.assertEqual(order, [action for i in range(7) for action in [('back', i), ('join', i + 1)]])
+        self.assertGreater(self.now, 360)
+        self.assertEqual(w.make_report_directory.call_count, 7)
+        self.assertEqual((w.join_request_count, w.round_rematches, w.performed_rounds, w.completed_rounds), (7, 0, 0, 0))
+        self.assertTrue(w.last_report['cancelled'])
         self.assertFalse(w.last_report.get('joined_room', False))
         self.assertEqual(w.failure_retry_budget.failure_count, 0)
 
@@ -441,7 +509,7 @@ class RoomSearchTests(unittest.TestCase):
         self.assertTrue(self.report['runtime_resource_ready'])
         self.assertEqual(self.report['bonus']['availability'], 'insufficient')
 
-    def test_resource_available_then_preflight_failure_then_insufficient_restores_resource_wait(self):
+    def test_resource_available_then_preflight_failure_then_insufficient_has_a_deadline(self):
         self.state = 'room'
         w = self.workflow
         w.join_deadline = None
@@ -449,15 +517,29 @@ class RoomSearchTests(unittest.TestCase):
         w.read_available_bonus = Mock(side_effect=lambda *_: (5 if w.device.preflight.call_count == 0 else 4, None))
         w.device.preflight.side_effect = OSError('环境检查失败')
         w.stop_requested = lambda: self.now >= 250.
-        with self.assertRaises(InterruptedError):
-            self.recover()
+        self.assert_terminal('体力回复复查已达 60 秒')
         w.device.preflight.assert_called_once()
-        self.assertGreaterEqual(self.now, 250.)
+        self.assertLess(self.now, 130.)
         self.assertNotIn('runtime_resource_ready', self.report)
-        self.assertNotIn('runtime_recovery_error', self.report)
         self.assertEqual(self.report['runtime_recovery']['state'], 'waiting_resource')
         self.assertIn('suspended_at', w.runtime_recovery_episode)
         self.assertEqual(self.report['error'], 'TimeoutError: 原入房60秒超时')
+
+    def test_unconfirmed_batch_on_unknown_page_reports_progress_and_stops_without_extra_input(self):
+        w = self.workflow
+        self.state = 'unknown'
+        w.join_deadline = None
+        self.report['bonus'] = {'availability': 'insufficient', 'consumption': 5}
+        self.report['recovery'] = dict(status='started', mode='small', requested_bottles=5,
+                                       expected_increase=5, available_before=0, ok_requested=True)
+        w.navigator._bonus_return_visible.return_value = False
+        self.assert_terminal('体力回复复查已达 60 秒')
+        self.assertLess(self.now, 125.)
+        self.assertGreaterEqual(sum('体力回复仍在复查' in call.args[0] for call in w.log.call_args_list), 3)
+        w.device.back.assert_not_called()
+        w.device.tap.assert_not_called()
+        w.navigator.tap.assert_not_called()
+        self.assertEqual(self.report['recovery']['status'], 'started')
 
 
 if __name__ == '__main__':

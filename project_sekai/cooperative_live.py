@@ -18,12 +18,14 @@ from .diagnostics import write_json as _write_json, make_directory, enabled
 from .chart_player import compile_touches
 from .life_monitor import LifeDepleted, LifeGuard, ZeroLifeTemplate
 from .failure_retry import FailureRetryBudget
+from .five_vs_five import FiveVsFivePages
 from .game_login import GameLogin
 from .live_end import LIFE_HUD_AREA, LiveEndGuard, blank_transition, input_finished, release_finished
 from .live_exit import background_game as exit_to_emulator_home
-from .navigator import Navigator
+from .navigator import ENTRY_RESTART_AFTER, Navigator
 from .solo_live import LiveResult, SoloLive, confirm_native_startup_margin, is_light_mode
-from .song_identity import COOPERATIVE_DIFFICULTIES, cooperative_difficulty_selected, read_image, write_image
+from .song_identity import (COOPERATIVE_DIFFICULTIES, FIVE_VS_FIVE_POINTS,
+                            cooperative_difficulty_selected, read_image, write_image)
 from .sus_chart import parse_sus
 
 
@@ -49,11 +51,15 @@ PAGE_AREAS = {
 }
 ENTRY_WAIT_SECONDS = 60
 ROOM_WAIT_SECONDS = 180
+MATCHING_STAGES = {"matching", "team", "opponent"}
+# 组队、匹配对手与普通协力的提名、抽选互斥，共用同一进展和恢复时钟。
+ROOM_STAGE_RANK = {"matching": 0, "team": 1, "opponent": 2, "select": 1, "shuffle": 2, "ready": 3, "cancel": 4}
 PLAY_OBSERVATION_INTERVAL = 2.0
 ENTRY_NOTICE_WAIT_SECONDS = 20
 ENTRY_RECOVERY_WAIT_SECONDS = 120
 ROOM_SEARCH_WAIT_SECONDS = 20
 RUNTIME_RECOVERY_WAIT_SECONDS = 120
+BONUS_RECOVERY_WAIT_SECONDS = 60
 COOPERATIVE_LIFE_BAR = (1008, 48, 1177, 56)
 
 
@@ -82,7 +88,7 @@ class RoomDisbanded(RuntimeError):
 
 
 class RoomMatchingTimeout(RoomDisbanded):
-    """成员房间等待超时，确认安全退出后复用有限重匹配。"""
+    """成员房间等待超时，确认安全退出后继续匹配原房型。"""
 
 
 class MissingCooperativeChart(ValueError):
@@ -97,7 +103,7 @@ def append_cooperative_result_index(root, directory, report):
     playback = (report.get("playback") or {})
     row = {"run": directory.name, "started_at": report["started_at"], "room": report["room"],
            "song_id": identity.get("song_id"), "title": identity.get("title"),
-           "difficulty": report["requested_difficulty"], "completed": report.get("completed", False),
+           "difficulty": identity.get("difficulty", report["requested_difficulty"]), "completed": report.get("completed", False),
            "live_status": report.get("live_status", "unknown"), "result_status": report.get("result_status", "not_available"),
            "error": report.get("error"),
            **{key: values.get(key) for key in (*JUDGEMENTS, "total", "perfect_rate", "hit_rate",
@@ -120,6 +126,8 @@ def append_cooperative_result_index(root, directory, report):
 
 
 class CooperativeNavigator(Navigator):
+    five_vs_five: FiveVsFivePages | None = None
+
     def __init__(self, device, base_config: Path, cooperative_config: Path, **kwargs):
         super().__init__(device, base_config, **kwargs)
         config = json.loads(cooperative_config.read_text(encoding="utf-8-sig"))
@@ -137,7 +145,67 @@ class CooperativeNavigator(Navigator):
         # 共用回复流程在公房匹配前执行；其返回页名称仍为 prepare，实际证据来自房间选择页。
         if name == "prepare":
             name = "cooperative_room"
+        if name == "cooperative_room" and self.five_vs_five is not None:
+            return float(self.five_vs_five.room_visible(frame)), (0, 0)
         return super().match(frame, name, area or PAGE_AREAS.get(name))
+
+    def live_entry_visible(self, frame, page):
+        return (super().live_entry_visible(frame, page)
+                and (self.five_vs_five is None or not self.five_vs_five.matching_stage(frame)))
+
+    def bonus_notice_amount(self, frame):
+        if self.five_vs_five is None:
+            return None
+        amount = self.five_vs_five.bonus_notice_amount(frame)
+        if (amount and self.match(frame, "playing")[0] < self.threshold
+                and self.match(frame, "life_hud", LIFE_HUD_AREA)[0] < self.threshold):
+            return amount
+        return None
+
+    def _bonus_return_visible(self, frame):
+        batch = getattr(self, "recovery_evidence", {})
+        return (super()._bonus_return_visible(frame)
+                or bool(batch.get("ok_requested") and batch.get("expected_increase")
+                        and self.bonus_notice_amount(frame) == batch["expected_increase"]))
+
+    def _dismiss_bonus_notice(self, reason):
+        if self.five_vs_five is None:
+            return super()._dismiss_bonus_notice(reason)
+        return self.close_room_bonus_notice(self.recovery_evidence["expected_increase"], reason)
+
+    def close_room_bonus_notice(self, amount, reason, *, check_wait=None):
+        deadline = time.monotonic() + (10 if check_wait is None else BONUS_RECOVERY_WAIT_SECONDS)
+        next_back, interval = 0., 1.
+        while time.monotonic() < deadline:
+            self._check_stop()
+            if check_wait is not None:
+                check_wait()
+            frame = self.device.screenshot()
+            if self.match(frame, "cooperative_room")[0] >= self.threshold:
+                return frame
+            if time.monotonic() >= next_back and self.bonus_notice_amount(frame) == amount:
+                self.log_message(f"{reason}，复核已恢复 {amount} 点体力的横幅后按 ESC")
+                self.device.preflight()
+                # 日志、设备检查期间提示可能消失。不能把关闭提示的 BACK 发到选房页。
+                fresh = self.device.screenshot()
+                if self.bonus_notice_amount(fresh) == amount:
+                    self._check_stop()
+                    if check_wait is not None:
+                        check_wait()
+                    if time.monotonic() >= deadline:
+                        break
+                    # 持续遮挡时逐步拉长按键间隔，画面复查、停止和超时判断不能跟着延迟。
+                    next_back = time.monotonic() + interval
+                    interval = min(15., interval * 2)
+                    try:
+                        self.device.back()
+                    except InterruptedError:
+                        raise
+                    except (OSError, RuntimeError) as error:
+                        # 回执丢失时可能已关闭，只有再次看见同一横幅才允许重试。
+                        self.log_message(f"关闭体力提示的回执异常，重新检查画面，{error}")
+            time.sleep(.25)
+        raise TimeoutError("体力回复完成提示尚未关闭，将重新确认画面，不再用药")
 
     def ensure_auto(self, enabled):
         self._check_stop()
@@ -146,6 +214,8 @@ class CooperativeNavigator(Navigator):
 
 
 class CooperativeLive(SoloLive):
+    five_vs_five: FiveVsFivePages | None = None
+
     def __init__(self, device, template_config: Path, cooperative_config: Path, chart_root: Path,
                  model_root: Path, report_root: Path, *, stop_requested=lambda: False, log_message=print):
         super().__init__(device, template_config, chart_root, model_root, report_root,
@@ -184,6 +254,8 @@ class CooperativeLive(SoloLive):
 
         def room_return_confirmed(frame):
             # 卡片可在提示后方先出现，阻挡输入的横幅或弹窗消失后才算返回成功。
+            if getattr(self, "room_search_guard", False):
+                return self.unique_room_destination(frame)
             return (not blank_transition(frame)
                     and self.score(frame, "cooperative_room") >= self.navigator.threshold
                     and self.score(frame, "cooperative_disbanded") < self.navigator.threshold
@@ -409,25 +481,87 @@ class CooperativeLive(SoloLive):
             raise RuntimeError(f"{reason}前页面已改变，拒绝使用过期页面点击")
         if page == "cooperative_room" and getattr(self, "room_search_guard", False) and not self.unique_room_destination(frame):
             raise RuntimeError("房间选择页不唯一或仍有入房前搜索，拒绝重复加入")
-        if page in {"home", "live_menu"} and not self.recovery_hud_absent(frame):
-            raise RuntimeError("主页入口出现演奏 HUD，拒绝点击")
+        if page in {"home", "live_menu"}:
+            if not self.recovery_hud_absent(frame):
+                raise RuntimeError("主页入口出现演奏 HUD，拒绝点击")
+            if not self.entry_page_visible(frame, page):
+                raise RuntimeError("主页或 LIVE 菜单入口存在页面冲突，拒绝点击")
         self.navigator.tap(x, y, reason)
         return frame
 
+    def entry_page_visible(self, frame, page):
+        other = "live_menu" if page == "home" else "home"
+        return (not blank_transition(frame) and self.recovery_hud_absent(frame)
+                and self.score(frame, page) >= self.navigator.threshold
+                and self.score(frame, other) < self.navigator.threshold
+                and (self.five_vs_five is None or not self.five_vs_five.matching_stage(frame))
+                and all(self.score(frame, name) < self.navigator.threshold for name in
+                        ("cooperative_room", "cooperative_matching", "cooperative_select", "cooperative_ready",
+                         "cooperative_cancel", "cooperative_disbanded", "cooperative_disbanded_dialog",
+                         "song_select", "recovery_dialog")))
+
+    def advance_live_entry(self, frame, report):
+        # 入口点击可能只关闭一层剧情提示。计数用于记录和触发恢复，不能代替到达下一页的证据。
+        state = self.entry_navigation
+        if time.monotonic() - state.get("last_request", float("-inf")) < 1.:
+            return
+        for page, counter, x, y, label in (("home", "entry_request_count", 1194, 649, "主页 Live"),
+                                          ("live_menu", "menu_request_count", 907, 235, "多人 Live")):
+            if not self.entry_page_visible(frame, page):
+                continue
+            count = getattr(self, counter, 0)
+            if (count >= ENTRY_RESTART_AFTER and not state.get("restart_attempted")
+                    and self.entry_navigation_scope(report)):
+                # 发送前占用，重建报告或丢失回执不能重复强停。仅确认重新登录后开新导航窗口。
+                state.update(restart_attempted=True, restart_page=page)
+                if self.navigator.restart_stalled_entry(page, eligible=lambda: self.entry_navigation_scope(report)) is True:
+                    state["home_after_restart"] = True
+                    self.entry_deadline = time.monotonic() + ENTRY_WAIT_SECONDS
+                    self.safe_log("已回到主页，继续当前协力目标，已演出次数不变")
+                return
+            setattr(self, counter, count + 1)
+            state[page + "_requests"] = count + 1
+            if count and (count == 3 or count % 5 == 0):
+                self.safe_log(f"仍在{label}，继续尝试进入下一页（第 {count + 1} 次）")
+            try:
+                self.tap_page(page, x, y, label)
+            finally:
+                # 点击回执异常后也保留最小间隔，避免跨报告重试时连点。
+                state["last_request"] = time.monotonic()
+            return
+
+    def handle_previous_bonus_notice(self, frame, report):
+        # 前次任务可能在到账后被停止。只收起明确的完成横幅，不把它计入本次消费。
+        if self.five_vs_five is None or not self.entry_navigation_scope(report):
+            return False
+        amount = self.navigator.bonus_notice_amount(frame)
+        if type(amount) is not int or amount <= 0:
+            return False
+        self.navigator.close_room_bonus_notice(amount, "关闭选房页遗留的体力回复提示")
+        return True
+
     def open_rooms(self):
         if (getattr(self, "resume_selection", False)
-                or getattr(self, "resume_stage", None) in {"select", "shuffle", "ready", "cancel"}):
+                or getattr(self, "resume_stage", None) in {"team", "opponent", "select", "shuffle", "ready", "cancel"}):
             return
         self.matched = False
+        if not hasattr(self, "entry_navigation"):
+            self.entry_navigation = {}
+        report = getattr(self, "current_report", None)
+        if report is None:
+            report = {}
+        report["entry_navigation"] = self.entry_navigation
         if getattr(self, "entry_deadline", None) is None:
             self.entry_deadline = time.monotonic() + ENTRY_WAIT_SECONDS
-        last_request = None
         while True:
             self.check_runtime_stop()
             frame = self.screenshot()
-            report = getattr(self, "current_report", None)
+            if self.handle_previous_bonus_notice(frame, report):
+                if time.monotonic() >= self.entry_deadline:
+                    raise TimeoutError("协力入口 60 秒内未确认体力横幅已消失，重新核对选房页")
+                continue
             if self.handle_entry_restriction(
-                    frame, report if report is not None else {}, getattr(self, "current_directory", None)):
+                    frame, report, getattr(self, "current_directory", None)):
                 if time.monotonic() >= self.entry_deadline:
                     raise TimeoutError("协力入口未在 60 秒内确认，保留本局等待安全恢复")
                 continue
@@ -445,15 +579,7 @@ class CooperativeLive(SoloLive):
                     return frame
                 if time.monotonic() >= self.entry_deadline:
                     raise TimeoutError("主页到多人房间选择超过 60 秒，保留本局等待安全恢复")
-                if last_request is None or time.monotonic() - last_request >= 1:
-                    if self.score(frame, "home") >= self.navigator.threshold and getattr(self, "entry_request_count", 0) < 3:
-                        self.entry_request_count = getattr(self, "entry_request_count", 0) + 1
-                        last_request = time.monotonic()
-                        self.tap_page("home", 1194, 649, "主页 Live")
-                    elif self.score(frame, "live_menu") >= self.navigator.threshold and getattr(self, "menu_request_count", 0) < 3:
-                        self.menu_request_count = getattr(self, "menu_request_count", 0) + 1
-                        last_request = time.monotonic()
-                        self.tap_page("live_menu", 907, 235, "多人 Live")
+                self.advance_live_entry(frame, report)
             if time.monotonic() >= self.entry_deadline:
                 raise TimeoutError("协力入口未在 60 秒内确认，保留本局等待安全恢复")
             self.pause(.25)
@@ -499,10 +625,13 @@ class CooperativeLive(SoloLive):
         raise CooperativeEntryRestricted(message)
 
     def entry_notice_scope(self, report):
+        return getattr(self, "entry_notice_guard", False) and self.entry_navigation_scope(report)
+
+    def entry_navigation_scope(self, report):
         playback = report.get("playback")
-        return (getattr(self, "entry_notice_guard", False)
-                and not getattr(self, "entry_notice_disqualified", False)
+        return (not getattr(self, "entry_notice_disqualified", False)
                 and getattr(self, "join_request_count", 0) == 0
+                and getattr(self, "join_deadline", None) is None
                 and not getattr(self, "matched", False) and not getattr(self, "room_progress", None)
                 and not report.get("attempts")
                 and report.get("bonus", {}).get("availability") != "insufficient"
@@ -634,7 +763,9 @@ class CooperativeLive(SoloLive):
                 and report.get("recovery", {}).get("status") != "started"
                 and not any(report.get(key) for key in
                             ("joined_room", "ready_confirmed", "skipped_after_input", "death_confirmed", "cancelled"))
-                and not any(attempt.get("join_confirmed_page") is not None for attempt in report.get("attempts", []))
+                and not any(attempt.get("join_confirmed_page") is not None
+                            and not attempt.get("room_recovery", {}).get("returned_to_room")
+                            for attempt in report.get("attempts", []))
                 and report.get("phase") not in {"playing", "settlement"}
                 and (playback is None or (playback.get("sent_actions", 0) == 0
                      and playback.get("executed_actions", 0) == 0 and release_finished(report))))
@@ -645,7 +776,8 @@ class CooperativeLive(SoloLive):
                 or any(self.score(frame, page) >= self.navigator.threshold
                        for page in (set(PAGE_AREAS) - {"cooperative_room", "playing"}) | {"live_menu", "song_select"})):
             return False
-        labels = (((638, 95, 840, 136), "SELECTROOM"),
+        # 标题左侧的音量条会随音乐变化，混入 OCR 会让同一搜索页在 ESC 前复查时失配。
+        labels = (((674, 95, 840, 136), "SELECTROOM"),
                   ((508, 223, 775, 263), "ルームを探しています…"),
                   ((579, 436, 704, 477), "キャンセル"))
         for box, expected in labels:
@@ -655,6 +787,8 @@ class CooperativeLive(SoloLive):
                 text = text[:-3] + "…"
             if reading.confidence < .85 or text != expected:
                 return False
+        if self.five_vs_five is not None and not self.five_vs_five.free_match_label(frame):
+            return False
         # 白色圆角胶囊须来自原位置的真实连通轮廓；文字或亮度均值不能构造取消按钮。
         hsv = cv2.cvtColor(frame[412:501, 505:775], cv2.COLOR_BGR2HSV)
         mask = cv2.inRange(hsv, (0, 0, 220), (179, 35, 255))
@@ -674,17 +808,18 @@ class CooperativeLive(SoloLive):
             state = self.room_search_recovery = {"requests": 0, "search_cancel_confirmed": False,
                                                 "join_request": getattr(self, "join_request_count", 0)}
         report["room_search_recovery"] = state
-        state["remaining_join_requests"] = max(0, 1 + getattr(self, "max_rematches", 3)
-                                                - getattr(self, "join_request_count", 0))
         return state
+
+    @staticmethod
+    def waiting_for_bonus(report):
+        return (report.get("recovery", {}).get("status") == "started"
+                or report.get("bonus", {}).get("availability") == "insufficient"
+                and not report.get("runtime_resource_ready"))
 
     def runtime_recovery_exempt(self, report):
         return (getattr(self, "pending_native_player", None) is not None
                 or report.get("playback") is not None and not release_finished(report)
-                or report.get("death_confirmed") or report.get("cancelled")
-                or (report.get("bonus", {}).get("availability") == "insufficient"
-                    and not report.get("runtime_resource_ready"))
-                or report.get("recovery", {}).get("status") == "started")
+                or report.get("death_confirmed") or report.get("cancelled"))
 
     def runtime_terminal(self, report, reason):
         self.check_runtime_stop()
@@ -694,8 +829,7 @@ class CooperativeLive(SoloLive):
         raise RuntimeRecoveryExhausted(reason)
 
     def check_runtime_recovery_deadline(self, report, error, *, enforce=True):
-        if not getattr(self, "room_search_guard", False):
-            return
+        waiting_bonus = self.waiting_for_bonus(report)
         self.check_runtime_stop()
         now = time.monotonic()
         state = getattr(self, "runtime_recovery_episode", None)
@@ -703,8 +837,21 @@ class CooperativeLive(SoloLive):
             if state is not None:
                 state.setdefault("suspended_at", now)
             return
+        if waiting_bonus:
+            # 不重复消费不等于无限等待。体力核对有独立期限，截图、日志或重试失败均不能续期。
+            if state is not None:
+                state.setdefault("suspended_at", now)
+            wait = report.setdefault("bonus_recovery_wait", {"started_at": now, "last_notice": now})
+            elapsed = now - wait["started_at"]
+            if enforce and elapsed >= BONUS_RECOVERY_WAIT_SECONDS:
+                self.runtime_terminal(report, "体力回复复查已达 60 秒，仍无法确认到账或恢复选房页，"
+                                      "已停止任务并保留本批记录，未追加饮料")
+            if now - wait["last_notice"] >= 15:
+                wait["last_notice"] = now
+                self.safe_log(f"体力回复仍在复查，已等待 {int(elapsed)} 秒，不重复用药")
+            return
         progress = getattr(self, "room_progress", {})
-        rank = {"matching": 0, "select": 1, "shuffle": 2, "ready": 3, "cancel": 4}.get(progress.get("stage"), -1)
+        rank = ROOM_STAGE_RANK.get(progress.get("stage"), -1)
         joins = getattr(self, "join_request_count", 0)
         # 报告重建和同阶段反复失败不是新进展；只有真实新入房请求或严格前进的房内阶段开新窗口。
         if state is None or joins > state["join_request"] or rank > state["stage_rank"]:
@@ -715,7 +862,7 @@ class CooperativeLive(SoloLive):
         report["runtime_recovery_episode"] = state
         report.setdefault("error", f"{type(error).__name__}: {error}")
         # 原房内无进展时钟及其有限 ESC 窗口先完成，不能被共同 120 秒抢先截断。
-        if progress.get("stage") == "matching" and now < progress.get("deadline", 0) + ROOM_SEARCH_WAIT_SECONDS:
+        if progress.get("stage") in MATCHING_STAGES and now < progress.get("deadline", 0) + ROOM_SEARCH_WAIT_SECONDS:
             return
         login = getattr(self, "settlement_login", None)
         if login is not None and not getattr(self, "settlement_login_completed", False):
@@ -744,7 +891,9 @@ class CooperativeLive(SoloLive):
             return False
         login = GameLogin(self.device, self.navigator, self.report_root,
                           stop_requested=self.stop_requested, log_message=self.safe_log)
-        if "observed_at" in state and self.unique_room_destination(frame):
+        # 点击可能没有生效，也可能漏掉很短的搜索动画。单次入房超时后双帧确认选房页即可再试。
+        expired = getattr(self, "join_deadline", None) is not None and time.monotonic() >= self.join_deadline
+        if ("observed_at" in state or expired) and self.unique_room_destination(frame):
             self.pause(.25)
             fresh = self.device.screenshot()
             self.check_runtime_stop()
@@ -766,8 +915,15 @@ class CooperativeLive(SoloLive):
         if not state.get("inherited_search") and time.monotonic() < self.join_deadline:
             return False
         deadline = state.setdefault("deadline", time.monotonic() + ROOM_SEARCH_WAIT_SECONDS)
-        if time.monotonic() >= deadline or state["requests"] >= 3:
-            self.runtime_terminal(report, "入房前搜索取消的三次请求或 20 秒期限已耗尽，未确认安全返回，已停止任务")
+        if time.monotonic() >= deadline:
+            self.runtime_terminal(report, "入房前搜索取消超过 20 秒，未确认返回房间选择页，已停止任务")
+            return False
+        # ESC 正常返回后只等页面变化。取消动画可能超过一秒，再按会退出刚返回的房间选择页。
+        if state.get("back_sent"):
+            self.pause(.25)
+            return True
+        if state["requests"] >= 3:
+            self.runtime_terminal(report, "入房前搜索取消的三次请求均异常，未确认安全返回，已停止任务")
             return False
         if time.monotonic() - state.get("last_request", float("-inf")) < 1:
             self.pause(.25)
@@ -779,7 +935,7 @@ class CooperativeLive(SoloLive):
                 state["evidence_error"] = str(evidence_error)
         self.recovery_state(report, directory, "waiting_room_search")
         reason = "新任务检测到遗留搜索" if state.get("inherited_search") else "入房前搜索已超过 60 秒"
-        self.safe_log(f"{reason}，准备 ESC 取消 {state['requests'] + 1}/3；剩余入房请求 {state['remaining_join_requests']}")
+        self.safe_log(f"{reason}，准备 ESC 取消本次搜索，确认回到选房页后继续匹配")
         self.check_runtime_stop()
         if not login.foreground():
             return False
@@ -792,6 +948,7 @@ class CooperativeLive(SoloLive):
         state["requests"] += 1
         state["last_request"] = time.monotonic()
         self.device.back()
+        state["back_sent"] = True
         self.pause(.25)
         return True
 
@@ -807,8 +964,27 @@ class CooperativeLive(SoloLive):
             raise InterruptedError("用户已停止协力")
         self.navigator._check_stop()
 
+    def check_operation_wait(self, report, key, label, error, *, seconds=30):
+        # 清理、写盘和死亡退出不能借用普通导航的暂停条件，否则连报错也会被无限推迟。
+        self.check_runtime_stop()
+        now = time.monotonic()
+        waits = report.setdefault("operation_waits", {})
+        state = waits.setdefault(key, {"started_at": now, "next_log": now})
+        elapsed = now - state["started_at"]
+        if elapsed >= seconds:
+            reason = f"{label}连续 {seconds} 秒未完成，已停止任务，{error}"
+            report.update(runtime_recovery_error=reason, task_state="runtime_recovery_exhausted")
+            self.safe_log(reason)
+            raise RuntimeRecoveryExhausted(reason)
+        if now >= state["next_log"]:
+            self.safe_log(f"{label}未完成，已等待 {int(elapsed)} 秒，继续复查，{error}")
+            state["next_log"] = now + 10.
+
     def recovery_state(self, report, directory, state, error=None, *, destination=None):
-        if state == "ready" and getattr(self, "room_search_guard", False):
+        if state == "waiting_release":
+            self.check_operation_wait(report, "release", "本轮触点释放",
+                                      report.get("release_error", "未取得当前释放证明，禁止页面操作"))
+        if state == "ready":
             self.check_runtime_recovery_deadline(report, error or report.get("error", "普通恢复"), enforce=False)
             episode = getattr(self, "runtime_recovery_episode", None)
             if episode is not None:
@@ -817,20 +993,25 @@ class CooperativeLive(SoloLive):
                     self.check_runtime_recovery_deadline(report, error or report.get("error", "同阶段恢复"))
                 elif destination is not None:
                     returned.append(destination)
-        if state not in {"ready", "entry_notice_closed", "search_cancel_confirmed"}:
+        # 落盘有独立期限。只有原本就在恢复的轮次才由写入方同时复查导航期限。
+        if state not in {"ready", "entry_notice_closed", "search_cancel_confirmed", "waiting_persistence"}:
             self.check_runtime_recovery_deadline(report, error or report.get("error", "普通恢复"))
         previous = report.setdefault("runtime_recovery", {})
         detail = str(error) if error is not None else None
+        now = time.monotonic()
         if previous.get("state") == state and previous.get("detail") == detail:
+            if now >= previous.get("next_log", 0) and state in {"waiting_connection", "waiting_page", "waiting_room", "waiting_login"}:
+                self.safe_log(f"协力仍在复查，{detail or '等待安全页面'}，未增加演出次数")
+                previous["next_log"] = now + 15
             return
-        previous.update(state=state, detail=detail)
+        previous.update(state=state, detail=detail, next_log=now + 15)
         report["task_state"] = state
         if error is not None:
             previous["error"] = f"{type(error).__name__}: {error}"
         # 相同等待状态不刷日志和磁盘；恢复、释放及持久化证据分别记录。
         labels = {"waiting_release": "等待触点释放确认", "waiting_connection": "等待连接恢复",
                   "waiting_page": "等待安全页面", "waiting_room": "等待房间安全恢复",
-                  "waiting_persistence": "等待结果文件可写", "waiting_resource": "等待用户补充体力或处理回复",
+                  "waiting_persistence": "等待结果文件可写", "waiting_resource": "正在复查体力和回复提示",
                   "waiting_login": "等待结算后标题登录或用户返回主页",
                   "waiting_entry_notice": "等待入口公告关闭", "entry_notice_closed": "入口公告已确认关闭",
                   "waiting_room_search": "等待入房前搜索取消", "search_cancel_confirmed": "入房前搜索已确认取消",
@@ -855,6 +1036,7 @@ class CooperativeLive(SoloLive):
             report["playback"] = player.report
             if release_finished(report):
                 self.pending_native_player = None
+                report.get("operation_waits", {}).pop("release", None)
                 return
             if cancelled:
                 return
@@ -907,6 +1089,43 @@ class CooperativeLive(SoloLive):
                 and end.get("input_and_release_complete") is True
                 and end.get("settlement_page") in {"team_result", "personal_result"})
 
+    def reconcile_bonus_recovery(self, frame, report, directory):
+        # OK 已发出但回执、画面或体力数值可能迟到。只复核已请求的这一批，不重新打开用药窗口。
+        batch = report.get("recovery", {})
+        if (not self.waiting_for_bonus(report) or not batch.get("ok_requested")
+                or batch.get("status") not in {"started", "credited"}
+                or report.get("joined_room") or report.get("skipped_after_input")
+                or report.get("phase") in {"playing", "settlement"} or not self.recovery_hud_absent(frame)):
+            return False
+        before = batch.get("available_before")
+        count = batch.get("requested_bottles")
+        expected = batch.get("expected_increase")
+        if (type(before) is not int or before < 0 or type(count) is not int or count < 1
+                or batch.get("mode") not in {"small", "large"}
+                or expected != count * (10 if batch["mode"] == "large" else 1)
+                or not self.navigator._bonus_return_visible(frame)):
+            return False
+        value, _ = self.read_available_bonus(frame)
+        if value < before + expected:
+            return False
+        self.pause(.3)
+        fresh = self.device.screenshot()
+        self.check_runtime_stop()
+        if (not self.recovery_hud_absent(fresh) or not self.navigator._bonus_return_visible(fresh)
+                or self.read_available_bonus(fresh)[0] != value):
+            return False
+        batch.update(status="credited", completed_bottles=count, available_after=value, confirmed_frames=2)
+        self.navigator.recovery_evidence = dict(batch)
+        self.navigator._persist_recovery_evidence()
+        _write_json(directory / "report.json", report)
+        if self.navigator.bonus_notice_amount(fresh) == expected:
+            self.navigator.close_room_bonus_notice(
+                expected, "关闭已核实到账的体力回复提示",
+                check_wait=lambda: self.check_runtime_recovery_deadline(report, "等待关闭体力提示"))
+        report["bonus"].update(availability="recovered", available_after=value)
+        self.safe_log(f"已复核体力从 {before} 变为 {value}，保留本批 {count} 瓶记录，继续当前局")
+        return True
+
     def wait_runtime_destination(self, report, directory, error):
         # 诊断禁写时路径对外为空，恢复事件仍须独立存在；目录只作内存标识，不要求落盘。
         run_id = report.get("run_id")
@@ -939,6 +1158,12 @@ class CooperativeLive(SoloLive):
             if self.handle_entry_restriction(frame, report, directory):
                 self.check_entry_recovery_deadline(report, error)
                 self.check_runtime_recovery_deadline(report, error)
+                continue
+            if self.handle_previous_bonus_notice(frame, report):
+                self.check_entry_recovery_deadline(report, error)
+                self.check_runtime_recovery_deadline(report, error)
+                continue
+            if self.reconcile_bonus_recovery(frame, report, directory):
                 continue
             self.observe_entry_scope(frame, report)
             self.check_entry_recovery_deadline(report, error)
@@ -1001,12 +1226,6 @@ class CooperativeLive(SoloLive):
                     # 登录回执不等于本局完成，下一张安全主页和 preflight 才能确认返回。
                     title_streak = 0
                     continue
-            if report.get("rematch_limit_reached"):
-                if getattr(self, "room_search_guard", False):
-                    self.runtime_terminal(report, "当前演出的三次重匹配预算已耗尽，已停止任务")
-                self.recovery_state(report, directory, "waiting_room", error)
-                self.pause(2.)
-                continue
             if not blank_transition(frame):
                 hud_absent = self.recovery_hud_absent(frame)
                 attempt = (report["attempts"][-1] if report.get("attempts") else report.setdefault("runtime_attempt", {}))
@@ -1018,7 +1237,7 @@ class CooperativeLive(SoloLive):
                 stage = self.observe_room_progress(frame, enforce=False) if hud_absent and no_input else None
                 progress = getattr(self, "room_progress", {})
                 if stage is not None:
-                    # ACK 失败也可能已实际进房；唯一房内新帧才补记入房证明并沿袭预算。
+                    # ACK 失败也可能已实际进房，唯一房内新帧才补记入房证明并沿袭该房计时。
                     self.matched = True
                     report["joined_room"] = True
                     attempt.setdefault("join_confirmed_at", captured_at)
@@ -1045,7 +1264,7 @@ class CooperativeLive(SoloLive):
                             return
                         frame = self.device.screenshot()
                         hud_absent = self.recovery_hud_absent(frame) and not blank_transition(frame)
-                    elif stage != "matching":
+                    elif stage not in MATCHING_STAGES:
                         self.resume_stage = stage
                         self.resume_selection = stage == "select"
                         self.entry_deadline = None
@@ -1080,14 +1299,16 @@ class CooperativeLive(SoloLive):
                             self.recovery_state(report, directory, "waiting_room", "入房确认 60 秒已耗尽，未见实际房内页，不重复加入")
                             self.pause(2.)
                             continue
-                        if (getattr(self, "room_search_guard", False)
-                                and getattr(self, "join_request_count", 0) >= 1 + getattr(self, "max_rematches", 3)):
-                            self.runtime_terminal(report, "当前目标的入房请求总预算已耗尽，已停止任务")
-                    if ((getattr(self, "entry_deadline", None) is not None
-                         and time.monotonic() >= self.entry_deadline
-                         and self.score(frame, "cooperative_room") < self.navigator.threshold)
-                            or (getattr(self, "entry_request_count", 0) >= 3 and self.score(frame, "home") >= self.navigator.threshold)
-                            or (getattr(self, "menu_request_count", 0) >= 3 and self.score(frame, "live_menu") >= self.navigator.threshold)):
+                    expired = (getattr(self, "entry_deadline", None) is not None and time.monotonic() >= self.entry_deadline
+                               and self.score(frame, "cooperative_room") < self.navigator.threshold)
+                    if expired and self.entry_navigation_scope(report):
+                        # 旧入口超时后，迟到的明确主页仍可在原恢复期限内推进，不能只记录等待。
+                        self.entry_navigation = getattr(self, "entry_navigation", {})
+                        report["entry_navigation"] = self.entry_navigation
+                        self.advance_live_entry(frame, report)
+                        self.pause(1.)
+                        continue
+                    if expired:
                         self.recovery_state(report, directory, "waiting_page", error)
                         self.pause(2.)
                         continue
@@ -1095,32 +1316,27 @@ class CooperativeLive(SoloLive):
                     recovery = report.get("recovery", {})
                     if bonus.get("availability") == "insufficient" or recovery.get("status") == "started":
                         try:
+                            if recovery.get("status") == "started" and recovery.get("ok_requested"):
+                                raise ValueError("已请求体力回复，继续双帧复查整批到账，不重复用药")
                             available, _ = self.read_available_bonus(frame)
                             consumption = bonus.get("consumption")
                             if (type(consumption) is int and type(available) is int
                                     and 0 <= available < consumption <= 10):
                                 report.pop("runtime_resource_ready", None)
                             if type(consumption) is not int or available < consumption:
-                                raise ValueError("等待用户补充体力或完成回复处理，不追加另一批饮料")
+                                raise ValueError("体力尚未足额确认，继续复查，不追加另一批饮料")
                             report["runtime_resource_ready"] = True
                         except ValueError as resource_error:
                             self.recovery_state(report, directory, "waiting_resource", resource_error)
                             self.pause(1.)
                             continue
-                    # 只在实际安全目的页准备新入房时消费重匹配预算，失败本身不预扣。
-                    if report.get("joined_room") and not report.get("rematch_budget_consumed"):
-                        if getattr(self, "round_rematches", 0) >= getattr(self, "max_rematches", 3):
-                            report["rematch_limit_reached"] = True
-                            if getattr(self, "room_search_guard", False):
-                                self.runtime_terminal(report, "当前演出的三次重匹配预算已耗尽，已停止任务")
-                            self.recovery_state(report, directory, "waiting_room", "当前演出的三次重匹配已耗尽")
-                            self.pause(2.)
-                            continue
                     # 环境仍不合格时留在同一恢复等待，避免不断创建失败报告。
                     self.device.preflight()
-                    if report.get("joined_room") and not report.get("rematch_budget_consumed"):
+                    if report.get("joined_room") and not report.get("rematch_number"):
                         self.round_rematches = getattr(self, "round_rematches", 0) + 1
-                        report["rematch_budget_consumed"] = True
+                        report["rematch_number"] = self.round_rematches
+                        self.resume_selection, self.resume_stage = False, None
+                        self.room_progress = {}
                     if getattr(self, "recovery_sample_frames", None):
                         self.persist_runtime_report(report, directory)
                     self.recovery_state(report, directory, "ready", destination=("room" if self.room_destination(frame)
@@ -1156,13 +1372,15 @@ class CooperativeLive(SoloLive):
                 and self.navigator.match(frame, "life_hud", LIFE_HUD_AREA)[0] < self.navigator.threshold)
 
     def make_report_directory(self, directory):
+        wait = {}
         while True:
             self.check_runtime_stop()
             try:
                 make_directory(directory, parents=True, exist_ok=True)
                 return
-            except OSError:
+            except OSError as error:
                 # 日志目录不可写时保留同一目录重试，不开始任何设备或页面操作。
+                self.check_operation_wait(wait, "directory", "创建本局报告目录", error)
                 self.pause(1.)
 
     def observe_recovery_death(self, frame, directory, *, captured_at=None):
@@ -1247,6 +1465,7 @@ class CooperativeLive(SoloLive):
             except InterruptedError:
                 raise
             except Exception as error:
+                self.check_operation_wait(report, "home", "死亡后返回模拟器主页", error)
                 self.recovery_state(report, directory, "waiting_connection", error)
                 self.pause(2.)
 
@@ -1305,6 +1524,7 @@ class CooperativeLive(SoloLive):
             raise
         self.persist_runtime_report(report, directory)
         self.round_rematches = self.entry_request_count = self.menu_request_count = self.join_request_count = 0
+        self.entry_navigation = {}
         self.entry_deadline = self.join_deadline = None
         self.resume_selection, self.resume_stage, self.matched = False, None, False
         self.room_progress = {}
@@ -1351,19 +1571,23 @@ class CooperativeLive(SoloLive):
                 if report.get("runtime_recovery", {}).get("state") == "waiting_persistence":
                     report["runtime_recovery"]["state"] = "persisted"
                 _write_json(directory / "report.json", report)
+                report.get("operation_waits", {}).pop("persistence", None)
                 return
             except (OSError, UnicodeError, csv.Error, ValueError) as error:
                 report["completed"] = False
+                report["persistence_confirmed"] = False
                 report["persistence_error"] = f"{type(error).__name__}: {error}"
                 if report.get("cancelled"):
                     return
-                if report.get("error") and (self.entry_notice_scope(report) or getattr(self, "room_search_guard", False)):
-                    try:
+                try:
+                    if report.get("error"):
                         self.check_entry_recovery_deadline(report, error)
                         self.check_runtime_recovery_deadline(report, error)
-                    except RuntimeRecoveryExhausted:
-                        self.persist_recovery_terminal_report(report, directory)
-                        raise
+                    self.check_operation_wait(report, "persistence", "写入协力报告或成绩", error,
+                                              seconds=RUNTIME_RECOVERY_WAIT_SECONDS)
+                except RuntimeRecoveryExhausted:
+                    self.persist_recovery_terminal_report(report, directory)
+                    raise
                 self.recovery_state(report, directory, "waiting_persistence", error)
                 self.check_runtime_stop()
                 self.pause(1.)
@@ -1396,6 +1620,13 @@ class CooperativeLive(SoloLive):
                  "shuffle": "cooperative_shuffle", "ready": "cooperative_ready", "cancel": "cooperative_cancel"}
         observed = [stage for stage, page in pages.items() if page in self.navigator.templates
                     and self.score(frame, page) >= (max(.90, self.navigator.threshold) if stage == "shuffle" else self.navigator.threshold)]
+        if self.five_vs_five is not None:
+            # 两种公房共用准备页。没有本任务的入房请求，或出现普通协力投票页时，不接管现有房间。
+            if not self.join_request_count or any(stage in {"matching", "select", "shuffle"} for stage in observed):
+                return None
+            stage = self.five_vs_five.matching_stage(frame)
+            if stage is not None:
+                observed.append(stage)
         return observed[0] if len(observed) == 1 else None
 
     def observe_room_progress(self, frame, *, enforce=True):
@@ -1403,8 +1634,7 @@ class CooperativeLive(SoloLive):
         progress = getattr(self, "room_progress", None)
         if progress is None:
             progress = self.room_progress = {}
-        ranks = {"matching": 0, "select": 1, "shuffle": 2, "ready": 3, "cancel": 4}
-        if stage is not None and (not progress or ranks[stage] > ranks.get(progress.get("stage"), -1)):
+        if stage is not None and (not progress or ROOM_STAGE_RANK[stage] > ROOM_STAGE_RANK.get(progress.get("stage"), -1)):
             progress.update(stage=stage, observed_at=time.monotonic(), deadline=time.monotonic() + ROOM_WAIT_SECONDS)
         report = getattr(self, "current_report", None)
         if isinstance(report, dict):
@@ -1415,6 +1645,8 @@ class CooperativeLive(SoloLive):
 
     def wait_room_stage(self, target_stages, *, first_frame=None):
         frame = first_frame
+        initial_deadline = time.monotonic() + ROOM_WAIT_SECONDS
+        notice = time.monotonic() + 30
         while True:
             self.check_runtime_stop()
             if frame is None:
@@ -1425,6 +1657,11 @@ class CooperativeLive(SoloLive):
                 return frame, stage
             if not self.recovery_hud_absent(frame):
                 raise RuntimeError("房内等待已出现演奏 HUD，拒绝从歌曲中途开始")
+            if not self.room_progress and time.monotonic() >= initial_deadline:
+                raise TimeoutError("房内连续 180 秒未确认初始阶段，复查安全页面")
+            if time.monotonic() >= notice:
+                self.safe_log(f"仍在等待房间推进，当前阶段 {stage or '待确认'}，连续 180 秒无进展将复查")
+                notice = time.monotonic() + 30
             self.pause(.15)
             frame = None
 
@@ -1437,7 +1674,7 @@ class CooperativeLive(SoloLive):
         recovery.setdefault("exit_requests", recovery.get("exit_clicks", 0))
         recovery.setdefault("exit_deadline", time.monotonic() + 20)
         recovery.update(reason="room_idle_timeout", exit_method="android_back", exit_limit=3)
-        rank = {"matching": 0, "select": 1, "shuffle": 2, "ready": 3, "cancel": 4}
+        rank = ROOM_STAGE_RANK
         original = getattr(self, "room_progress", {}).get("stage")
         while time.monotonic() < recovery["exit_deadline"]:
             self.check_runtime_stop()
@@ -1510,12 +1747,38 @@ class CooperativeLive(SoloLive):
             self.pause(.15)
         raise TimeoutError("点击房间后 60 秒未确认实际入房，保留本局等待安全恢复")
 
-    def choose(self, room, difficulty, song_mode, report, directory):
+    def tap_preparation(self, point, reason, report):
+        # 倒计时不会等设备回执，回执丢失也可能已切页。保留错误，读下一张新帧，绝不原位补点取消。
+        self.check_runtime_stop()
+        try:
+            self.navigator.tap(*point, reason)
+        except InterruptedError:
+            raise
+        except (OSError, RuntimeError) as error:
+            self.check_runtime_stop()
+            report.setdefault("preparation_input_errors", []).append({"action": reason, "error": str(error)})
+
+    def request_difficulty(self, difficulty, report):
+        point = (FIVE_VS_FIVE_POINTS[difficulty] if self.five_vs_five is not None
+                 else COOPERATIVE_DIFFICULTIES[difficulty][0])
+        self.tap_preparation(point, f"选择 {difficulty.upper()} 难度", report)
+        report["difficulty_requested"] = True
+
+    def choose(self, room, difficulty, song_mode, report, directory, *, on_matching=None):
         attempt = report["attempts"][-1] if report.get("attempts") else report.setdefault("runtime_attempt", {})
         if getattr(self, "resume_selection", False) or getattr(self, "resume_stage", None):
             frame = self.screenshot()
+            self.guard_room(frame)
             stage = self.observe_room_progress(frame)
             if stage is None:
+                if (getattr(self, "resume_stage", None) in {"ready", "cancel"}
+                        and getattr(self, "join_request_count", 0) > 0
+                        and self.room_progress.get("stage") in {"ready", "cancel"}):
+                    self.matched = True
+                    self.resume_selection = False
+                    self.resume_stage = None
+                    report["ready_auto_advanced"] = True
+                    return None, frame
                 raise RuntimeError("原房间恢复页面未确认，保留沿袭，不重新入房")
             if getattr(self, "resume_stage", None) == "cancel" and stage != "cancel":
                 raise RuntimeError("已准备房间的当前状态未确认，禁止重复投票或准备")
@@ -1524,10 +1787,6 @@ class CooperativeLive(SoloLive):
             self.wait_page("cooperative_room", ENTRY_WAIT_SECONDS, guard=False)
             if getattr(self, "join_deadline", None) is not None and time.monotonic() >= self.join_deadline:
                 raise TimeoutError("同次入房确认 60 秒已耗尽，不重复加入")
-            if getattr(self, "join_request_count", 0) >= 1 + getattr(self, "max_rematches", 3):
-                if getattr(self, "room_search_guard", False):
-                    self.runtime_terminal(report, "当前目标的入房请求总预算已耗尽，已停止任务")
-                raise TimeoutError("当前目标的入房请求预算已耗尽，等待用户处理")
             if getattr(self, "join_deadline", None) is None:
                 self.join_deadline = time.monotonic() + ENTRY_WAIT_SECONDS
             attempt.setdefault("join_deadline", self.join_deadline)
@@ -1539,7 +1798,18 @@ class CooperativeLive(SoloLive):
             frame, _ = self.confirm_room_join(attempt)
             stage = self.room_stage(frame)
         self.matched = True
-        if stage == "matching":
+        if song_mode == "system":
+            # 系统抽歌动画期间不提名、不操作。只由实际准备页或已准备页接续。
+            if stage in MATCHING_STAGES:
+                if on_matching is not None:
+                    # 5V5 准备倒计时短。已确认组队后先建立无触点连接，随后丢弃旧的匹配帧。
+                    report["joined_room"] = True
+                    on_matching()
+                    frame = None
+                frame, stage = self.wait_room_stage({"ready", "cancel"}, first_frame=frame)
+            if stage not in {"ready", "cancel"}:
+                raise RuntimeError("5V5 尚未确认系统选曲后的准备页，拒绝投票")
+        elif stage == "matching":
             frame, stage = self.wait_room_stage({"select", "shuffle", "ready", "cancel"}, first_frame=frame)
         if stage == "select":
             write_image(directory / "song-vote.png", frame)
@@ -1568,12 +1838,21 @@ class CooperativeLive(SoloLive):
             frame = self.wait_page("cooperative_ready", 8)
         else:
             raise RuntimeError("协力轻量背景未确认，拒绝使用未知背景开演")
-        point = COOPERATIVE_DIFFICULTIES[difficulty][0]
-        self.tap_page("cooperative_ready", *point, f"选择 {difficulty.upper()} 难度")
+        frame = self.screenshot()
+        self.guard_room(frame)
+        if self.room_stage(frame) != "ready":
+            report["ready_auto_advanced"] = True
+            return None, frame
+        self.request_difficulty(difficulty, report)
         last_error = ""
         previous = None
         for _ in range(2):
-            frame = self.wait_page("cooperative_ready", 8)
+            frame = self.screenshot()
+            self.guard_room(frame)
+            if self.room_stage(frame) != "ready":
+                # 难度点击与倒计时归零可能落在同一帧。不能再等八秒已消失的准备按钮。
+                report["ready_auto_advanced"] = True
+                return None, frame
             try:
                 identity = self.matcher.match(frame, difficulty, "cooperative_prepare")
                 self.record_identity_check(report, "preparation")
@@ -1587,43 +1866,63 @@ class CooperativeLive(SoloLive):
                 previous = identity
             self.pause(.08)
         report["preparation_identity_error"] = last_error or "准备页歌曲未取得两帧一致确认"
-        self.safe_log("准备页身份未确认，保留开场封面和标题的第二阶段判断机会")
+        # 倒计时期间不调用会同步等待 MFA 的嵌套日志任务。
+        print("准备页身份未确认，等待开场封面、标题和实际难度", flush=True)
         return None, frame
 
     def submit_ready(self, identity, report):
         frame = self.screenshot()
         self.guard_room(frame)
-        self.observe_room_progress(frame)
-        if self.score(frame, "cooperative_ready") < self.navigator.threshold:
-            raise RuntimeError("准备按钮已消失，拒绝在未知页面重复提交准备")
+        stage = self.observe_room_progress(frame)
+        if stage != "ready":
+            # 已自动准备或进入加载时，沿原房间等待最终封面，不补点取消、不退房。
+            if stage == "cancel":
+                report["ready_confirmed"] = True
+            report["ready_auto_advanced"] = True
+            return frame
         difficulty = identity.difficulty if identity is not None else report["requested_difficulty"]
+        if report.get("ready_auto_advanced") and not report.get("difficulty_requested"):
+            # 倒计时动画短暂遮住按钮后又恢复时，补做尚未发出的难度选择。
+            self.request_difficulty(difficulty, report)
+            self.pause(.08)
+            frame = self.screenshot()
+            self.guard_room(frame)
+            if self.observe_room_progress(frame) != "ready":
+                return frame
         try:
             actual = self.matcher.match(frame, difficulty, "cooperative_prepare")
             self.record_identity_check(report, "preparation")
         except ValueError as error:
             self.record_identity_check(report, "preparation", error=str(error))
             report["ready_identity_error"] = str(error)
-            if not cooperative_difficulty_selected(frame, difficulty):
-                raise RuntimeError("提交准备前实际难度未确认，拒绝开演") from error
+            report["ready_difficulty_confirmed"] = cooperative_difficulty_selected(frame, difficulty)
             actual = None
         if identity is not None and actual is not None and actual.song_id != identity.song_id:
             raise RuntimeError("提交准备前歌曲已改变，未派发谱面触控")
         if actual is not None:
             report["ready_identity"] = actual.to_dict()
-        self.navigator.tap(1027, 591, "协力准备完成")
+        # 识别标题可能跨过倒计时。点击前复查最新画面，按钮消失则进入只读开场识别。
+        fresh = self.screenshot()
+        self.guard_room(fresh)
+        stage = self.observe_room_progress(fresh)
+        if stage != "ready":
+            report["ready_auto_advanced"] = True
+            if stage == "cancel":
+                report["ready_confirmed"] = True
+            return fresh
+        self.tap_preparation((1027, 591), "协力准备完成", report)
         return actual
 
     def start(self, chart, identity, report, directory, *, on_final_identity=None):
         def ready_action():
             if getattr(self, "resume_stage", None) == "cancel":
                 frame = self.screenshot()
-                if self.room_stage(frame) != "cancel":
-                    raise RuntimeError("恢复已准备房间时状态改变，禁止重复准备或投票")
+                self.guard_room(frame)
                 self.observe_room_progress(frame)
                 report["ready_confirmed"] = True
                 self.resume_stage = None
                 self.resume_selection = False
-                return identity
+                return frame
             return self.submit_ready(identity, report)
 
         def loading_guard(frame):
@@ -1696,6 +1995,8 @@ class CooperativeLive(SoloLive):
 
     def settlement_page(self, frame):
         threshold = max(.90, self.navigator.threshold)
+        if self.five_vs_five is not None and self.five_vs_five.team_result(frame):
+            return "team_result"
         if ("cooperative_result_banner" in self.navigator.templates
                 and "cooperative_total_score" in self.navigator.templates
                 and self.score(frame, "cooperative_result_banner") >= threshold
@@ -1784,8 +2085,8 @@ class CooperativeLive(SoloLive):
         if report is None:
             raise RuntimeError("协力结算缺少本局身份，拒绝读取旧成绩")
         try:
-            identity = self.matcher.match(frame, report["requested_difficulty"], "cooperative_result")
             expected = report.get("resolved_identity") or report["preparation_identity"]
+            identity = self.matcher.match(frame, expected.get("difficulty", report["requested_difficulty"]), "cooperative_result")
             if identity.song_id != expected["song_id"]:
                 raise ValueError("个人成绩页歌曲与本局歌曲不一致")
         except ValueError as error:
@@ -1965,23 +2266,27 @@ class CooperativeLive(SoloLive):
             raise RuntimeError("协力输入派发、设备执行或本轮释放不完整，不能计入完成")
 
     def run(self, count, difficulty, song_mode, offset_ms=0, *, room="free", bonus_consumption="current",
-            recovery_mode="off", recovery_count=1, engine="legacy", max_rematches=3,
+            recovery_mode="off", recovery_count=1, engine="legacy",
             play_failure_retry_count=0, tap_feedback_initial_step_ms=None):
         self.failure_retry_budget = FailureRetryBudget(
             play_failure_retry_count, on_change=getattr(self, 'failure_retry_changed', None))
         if (type(count) is not int or not 1 <= count <= 999 or difficulty not in COOPERATIVE_DIFFICULTIES
-                or song_mode not in {"current", "random"} or room not in {"free", "veteran"}
+                or song_mode not in {"current", "random", "system"} or room not in {"free", "veteran"}
                 or type(offset_ms) is not int or not -300 <= offset_ms <= 300
-                or engine not in {"legacy", "native"} or type(max_rematches) is not int or not 0 <= max_rematches <= 3):
+                or engine not in {"legacy", "native"}):
             raise ValueError("协力任务选项无效")
         if bonus_consumption != "current" and (type(bonus_consumption) is not int or not 0 <= bonus_consumption <= 10):
             raise ValueError("体力消耗只能沿用游戏设置或指定 0 到 10")
         if recovery_mode not in {"off", "small", "large"} or type(recovery_count) is not int or not 1 <= recovery_count <= 99:
             raise ValueError("协力回复选项无效")
+        self.five_vs_five = FiveVsFivePages(self.ocr) if song_mode == "system" else None
+        self.navigator.five_vs_five = self.five_vs_five
+        task_label = "5V5 协力演出" if self.five_vs_five is not None else "协力谱面演出"
         self.completed_rounds = 0
         self.performed_rounds = 0
         self.round_rematches = 0
         self.entry_request_count = self.menu_request_count = 0
+        self.entry_navigation = {}
         self.entry_deadline = None
         self.join_deadline = None
         self.resume_selection = False
@@ -1992,11 +2297,10 @@ class CooperativeLive(SoloLive):
         self.entry_notice_disqualified = False
         self.room_search_recovery = None
         self.runtime_recovery_episode = None
-        self.max_rematches = max_rematches
         bonus_snapshot = {}
         login_completed = False
         reports = []
-        self.safe_log(f"协力谱面演出：已完成 0 / 总数 {count}；{'自由' if room == 'free' else '资深'}公房；{difficulty.upper()}")
+        self.safe_log(f"{task_label}：已完成 0 / 总数 {count}；{'自由' if room == 'free' else '资深'}公房；{difficulty.upper()}")
         while self.performed_rounds < count:
             self.check_runtime_stop()
             self._failure_retry_event_id = uuid4().hex
@@ -2032,21 +2336,37 @@ class CooperativeLive(SoloLive):
                 if bonus_snapshot or not (self.resume_selection or self.resume_stage):
                     self.prepare_task_bonus(bonus_consumption, report, directory, bonus_snapshot,
                                             return_page="cooperative_room")
-                for attempt in range(max_rematches - self.round_rematches + 1):
+                while True:
+                    self.check_runtime_stop()
+                    attempt = len(report["attempts"]) + 1
                     native_player = None
                     self.life_guard, self.life_frames = LifeGuard(bar_area=COOPERATIVE_LIFE_BAR), []
                     self.life_recent_frames, self.life_sample_images = deque(maxlen=8), deque(maxlen=240)
                     self.anchor_frames = []
-                    attempt_dir = directory / f"attempt-{attempt + 1}"
+                    attempt_dir = directory / f"attempt-{attempt}"
                     make_directory(attempt_dir, )
                     self.current_directory = attempt_dir
                     self.begin_performance_trace()
-                    attempt_report = {"attempt": attempt + 1, "status": "preparing"}
+                    attempt_report = {"attempt": attempt, "status": "preparing"}
                     report["attempts"].append(attempt_report)
                     try:
                         if not (self.resume_selection or self.resume_stage):
                             self.ensure_bonus_available(recovery_mode, recovery_count, report, directory)
-                        identity, frame = self.choose(room, difficulty, song_mode, report, attempt_dir)
+                        def prepare_native(initial_events=None, initial_chart=None):
+                            nonlocal native_player
+                            from .native_player import NativePlayer
+                            feedback = (self.tap_feedback_options(attempt_report, initial_chart, tap_feedback_initial_step_ms)
+                                        if initial_chart is not None else {})
+                            native_player = NativePlayer(self.device.controller, initial_events, attempt_dir, self.stop_requested,
+                                                         idle_observer=lambda: self.observe_play_state(attempt_dir),
+                                                         observation_interval=PLAY_OBSERVATION_INTERVAL,
+                                                         observation_budget=.30,
+                                                         **self.native_observation_options(attempt_dir), **feedback)
+                            report["playback"] = native_player.report
+                            native_player.prepare()
+
+                        warmup = {"on_matching": prepare_native} if engine == "native" and song_mode == "system" else {}
+                        identity, frame = self.choose(room, difficulty, song_mode, report, attempt_dir, **warmup)
                         report["joined_room"] = bool(getattr(self, "matched", False))
                         if identity is not None:
                             report["preparation_identity"] = identity.to_dict()
@@ -2055,40 +2375,38 @@ class CooperativeLive(SoloLive):
 
                         def prepare_chart(actual):
                             nonlocal chart, events, native_player
-                            if chart is not None:
+                            if (chart is not None and report["chart"]["music_id"] == actual.song_id
+                                    and report["chart"]["difficulty"] == actual.difficulty):
                                 return chart
                             try:
-                                entry = self.repository.songs[actual.song_id]["charts"][difficulty]
-                                report["chart"] = {key: entry[key] for key in ("music_id", "difficulty", "sha256", "path", "total_note_count")}
-                                chart = parse_sus(self.repository.load_chart(actual.song_id, difficulty))
+                                entry = self.repository.songs[actual.song_id]["charts"][actual.difficulty]
+                                chart = parse_sus(self.repository.load_chart(actual.song_id, actual.difficulty))
                                 events = compile_touches(chart)
+                                report["chart"] = {key: entry[key] for key in ("music_id", "difficulty", "sha256", "path", "total_note_count")}
                                 self.set_performance_trace_plan(events)
                             except (KeyError, FileNotFoundError, ValueError) as error:
                                 report["chart_error"] = f"{type(error).__name__}: {error}"
                                 raise MissingCooperativeChart(f"实际抽选歌曲的本地谱面缺失或校验失败：{error}") from error
                             report["chart"].update(duration=chart.duration, planned_actions=len(events))
-                            if engine == "native":
-                                from .native_player import NativePlayer
-                                native_player = NativePlayer(self.device.controller, events, attempt_dir, self.stop_requested,
-                                                             idle_observer=lambda: self.observe_play_state(attempt_dir),
-                                                             observation_interval=PLAY_OBSERVATION_INTERVAL,
-                                                             observation_budget=.30,
-                                                             **self.native_observation_options(attempt_dir),
-                                                             **self.tap_feedback_options(attempt_report, chart, tap_feedback_initial_step_ms))
-                                report["playback"] = native_player.report
-                                native_player.prepare()
+                            if native_player is not None:
+                                native_player.bind_plan(events, **self.tap_feedback_options(
+                                    attempt_report, chart, tap_feedback_initial_step_ms))
                             return chart
 
                         def prepare_final(actual):
+                            if identity is not None and actual.song_id != identity.song_id:
+                                raise RuntimeError("准备页与最终封面的歌曲不同，拒绝触控")
                             report["resolved_identity"] = actual.to_dict()
                             return prepare_chart(actual)
 
-                        # 准备页已确认时预热 Native；否则只提交准备，等开场确认身份后才加载本地谱面。
+                        # 即使准备页歌曲不明也先建立无触点连接，避免开场确认后才启动设备进程而错过首音。
                         if identity is not None:
                             prepare_chart(identity)
+                        if engine == "native" and native_player is None:
+                            prepare_native(events, chart)
                         _write_json(directory / "report.json", report)
                         if identity is not None:
-                            self.safe_log(f"抽选结果：{identity.song_id} {identity.title} {difficulty.upper()}；准备后等待实际开场")
+                            print(f"抽选结果：{identity.song_id} {identity.title} {difficulty.upper()}，等待实际开场", flush=True)
                         epoch = self.start(chart, identity, report, attempt_dir, on_final_identity=prepare_final)
                         fit = report.get("start_anchor", {}).get("fit") or {}
                         opening_checks = report.get("identity_checks", {}).get("opening", ())
@@ -2141,19 +2459,31 @@ class CooperativeLive(SoloLive):
                             self.close_pending_player(closing_player, report, directory)
                             native_player = None
                             attempt_report["playback"] = dict(closing_player.report)
-                        if (report.get("playback") or {}).get("sent_actions", 0):
-                            raise RuntimeError("已有谱面输入后房间异常，禁止重匹配并重放") from error
+                        playback = report.get("playback")
+                        if (getattr(self, "pending_native_player", None) is not None
+                                or report.get("phase") in {"playing", "settlement"}
+                                or playback is not None and (playback.get("sent_actions", 0)
+                                    or playback.get("executed_actions", 0) or not release_finished(report))):
+                            raise RuntimeError("已进入演奏或触点释放未确认，禁止重匹配并重放") from error
+                        self.check_runtime_stop()
                         self.save_evidence(report, attempt_dir)
                         _write_json(directory / "report.json", report)
                         self.return_after_disbanded(attempt_report, attempt_dir)
-                        self.matched = False
-                        if self.round_rematches >= max_rematches:
-                            report["rematch_limit_reached"] = True
-                            raise RuntimeError("房间恢复重匹配次数已达上限") from error
+                        self.check_runtime_stop()
+                        # 已经退回选房页。下一次搜索只沿用任务设置，不接续旧房的准备状态和计时。
+                        self.matched, self.resume_selection, self.resume_stage = False, False, None
+                        self.join_deadline = self.room_search_recovery = None
+                        self.room_progress = {}
                         self.round_rematches += 1
-                        self.safe_log(f"{'成员匹配超时' if matching_timeout else '房间解散'}：已返回房间选择页，重匹配 {attempt + 1}/{max_rematches}")
-                        for key in ("preparation_identity", "preparation_identity_error", "ready_identity", "ready_identity_error",
-                                    "ready_confirmed", "final_identity", "resolved_identity", "identity_checks", "chart", "playback"):
+                        self.safe_log(f"{'成员匹配超时' if matching_timeout else '房间解散'}，已返回选房页，"
+                                      f"继续匹配{'自由' if room == 'free' else '资深'}房间（第 {self.round_rematches} 次重匹配）")
+                        for key in ("joined_room", "room_progress", "room_search_recovery", "entry_search_observed",
+                                    "preparation_identity", "preparation_identity_error", "ready_identity", "ready_identity_error",
+                                    "ready_confirmed", "ready_auto_advanced", "ready_difficulty_confirmed", "difficulty_requested",
+                                    "opening_difficulty_change", "preparation_input_errors",
+                                    "preplay_life_monitor", "life_monitor", "ready_wait_frames", "final_identity_attempts",
+                                    "unconfirmed_identity", "opening_evidence", "song_vote", "background",
+                                    "final_identity", "resolved_identity", "identity_checks", "chart", "playback"):
                             if key in report:
                                 attempt_report[key] = report.pop(key)
                     except Exception as error:
@@ -2227,6 +2557,7 @@ class CooperativeLive(SoloLive):
                 self.performed_rounds += 1
                 self.round_rematches = 0
                 self.entry_request_count = self.menu_request_count = 0
+                self.entry_navigation = {}
                 self.entry_deadline = None
                 self.join_deadline = None
                 self.join_request_count = 0
@@ -2235,7 +2566,7 @@ class CooperativeLive(SoloLive):
                 self.entry_notice_disqualified = False
                 self.room_search_recovery = None
                 self.runtime_recovery_episode = None
-            self.safe_log(f"协力谱面演出：已完成 {self.performed_rounds} / 总数 {count}；完整成绩 {self.completed_rounds}；{("报告 " + directory.name) if enabled() else "本局未写入日志"}")
+            self.safe_log(f"{task_label}：已完成 {self.performed_rounds} / 总数 {count}；完整成绩 {self.completed_rounds}；{("报告 " + directory.name) if enabled() else "本局未写入日志"}")
             if report.get("settlement_warning"):
                 self.safe_log(f"{report['settlement_warning']}；已演出 {round_index}/{count}，完整记录 {self.completed_rounds}")
             if report.get("judgements"):

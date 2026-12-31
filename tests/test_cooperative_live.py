@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agent"))
 import cooperative_live as agent
 import solo_live as solo_agent
 from project_sekai.cooperative_live import PAGE_AREAS, CooperativeLive, MissingCooperativeChart, RoomDisbanded, RoomMatchingTimeout
+from project_sekai.five_vs_five import FiveVsFivePages
 from project_sekai.maa_device import MaaDevice
 from project_sekai.live_end import LIFE_HUD_AREA
 from project_sekai.life_monitor import LifeDepleted, LifeGuard, ZeroLifeTemplate
@@ -72,6 +73,56 @@ class CooperativeTests(unittest.TestCase):
                          if "cases" in specification else [specification["pipeline_override"]])
             for override in overrides:
                 self.assertTrue(set(override) <= pipeline.keys())
+
+    def test_five_vs_five_pipeline_skips_nomination_and_forwards_cooperative_settings(self):
+        interface = json.loads((ROOT / "interface.json").read_text(encoding="utf-8"))
+        task = next(item for item in interface["task"] if item["name"] == "FiveVsFiveChartLive")
+        self.assertFalse(task["default_check"])
+        self.assertEqual(task["option"], ["FiveVsFiveChartLiveRoom", "CooperativeChartLiveDifficulty",
+                                           "CooperativeChartLiveCount", "CooperativeChartLiveRecoveryMode"])
+        pipeline = {}
+        for name in ("five_vs_five_chart_live", "cooperative_chart_live"):
+            pipeline.update(json.loads((ROOT / f"resource/pipeline/{name}.json").read_text(encoding="utf-8")))
+        self.assertEqual(pipeline["FiveVsFiveChartLiveRoomConfig"]["custom_action_param"], {"five_vs_five_room": "free"})
+        for option, case in zip(task["option"], ("Veteran", "MASTER", None, "Small")):
+            spec = interface["option"][option]
+            if case:
+                spec = next(item for item in spec["cases"] if item["name"] == case)
+            for node, override in spec["pipeline_override"].items():
+                pipeline[node].update(override)
+        context, argv = self.configuration(17)
+        argv.task_detail.task_id = 18
+        node = task["entry"]
+        while node != "CooperativeChartLiveRun":
+            self.assertNotEqual(node, "CooperativeChartLiveSongConfig")
+            action = pipeline[node]
+            if action["action"] == "Custom":
+                self.assertEqual(action["custom_action"], "ProjectSekaiCooperativeLiveConfig")
+                params = action["custom_action_param"]
+                argv.custom_action_param = json.dumps({"count": "3"} if "count" in params else params)
+                self.assertTrue(agent.ProjectSekaiCooperativeLiveConfig().run(context, argv))
+            node, = action["next"]
+        self.assertEqual(agent._SETTINGS[17]["song_mode"], "current")
+        self.assertEqual(agent._SETTINGS[18]["song_mode"], "system")
+        argv.custom_action_param = "{}"
+        performance = SimpleNamespace(engine="native", use_calibration_profile=False, touch_offset_ms=-25,
+                                      bonus_consumption=4, tap_feedback_enabled=False)
+        with patch.object(agent, "load_performance", return_value=performance), \
+                patch.object(agent, "create_workflow") as create, patch.object(agent, "visible_log"):
+            self.assertTrue(agent.ProjectSekaiCooperativeLive().run(context, argv))
+        create.return_value.run.assert_called_once_with(3, "master", "system", -25, room="veteran", bonus_consumption=4,
+                recovery_mode="small", recovery_count=1, engine="native", play_failure_retry_count=0)
+        self.assertNotIn(18, agent._SETTINGS)
+        self.assertIn(17, agent._SETTINGS)
+
+    def test_five_vs_five_config_cannot_inherit_or_accept_song_vote(self):
+        context, argv = self.configuration()
+        argv.custom_action_param = '{"five_vs_five_room":"free"}'
+        self.assertTrue(agent.ProjectSekaiCooperativeLiveConfig().run(context, argv))
+        self.assertEqual(agent._SETTINGS[41], {"room": "free", "song_mode": "system"})
+        argv.custom_action_param = '{"song_mode":"random"}'
+        self.assertFalse(agent.ProjectSekaiCooperativeLiveConfig().run(context, argv))
+        self.assertNotIn(41, agent._SETTINGS)
 
     def test_task_configuration_does_not_leak_into_solo_or_other_task(self):
         self.configuration(41)
@@ -174,10 +225,10 @@ class CooperativeTests(unittest.TestCase):
 
     def test_android_home_checks_controller_ack_and_uses_home_key(self):
         controller = Mock()
-        controller.post_click_key.return_value.wait.return_value.succeeded = True
+        controller.post_click_key.return_value.succeeded = True
         MaaDevice(controller).home()
         controller.post_click_key.assert_called_once_with(3)
-        controller.post_click_key.return_value.wait.return_value.succeeded = False
+        controller.post_click_key.return_value.succeeded = False
         with self.assertRaisesRegex(RuntimeError, "HOME"):
             MaaDevice(controller).home()
 
@@ -709,6 +760,71 @@ class CooperativeTests(unittest.TestCase):
                 self.assertEqual(points.count(vote), 1)
                 self.assertNotIn((1013, 563), points)
 
+    def test_five_vs_five_waits_for_system_and_only_taps_room_difficulty_ready(self):
+        states = ["room", "room", "forming", "team", "opponent", "animation"] + ["ready"] * 5
+        w, clock, frames = self.ui_workflow(states)
+        w.five_vs_five = Mock()
+        stages = {id(frames[key]): value for key, value in
+                  (("forming", "matching"), ("team", "team"), ("opponent", "opponent"))}
+        w.five_vs_five.matching_stage.side_effect = lambda image: stages.get(id(image))
+        w.ocr.read.return_value = Reading("軽量", .99)
+        w.matcher.match.return_value = identity()
+        report = w.current_report = {"requested_difficulty": "easy"}
+        with patch("project_sekai.cooperative_live.time.monotonic", side_effect=lambda: clock.now):
+            actual, _ = w.choose("veteran", "easy", "system", report, Path("unused"))
+            w.submit_ready(actual, report)
+        self.assertEqual([call.args[:2] for call in w.navigator.tap.call_args_list],
+                         [(920, 431), (873, 468), (1027, 591)])
+        self.assertNotIn("song_vote", report)
+        self.assertEqual(report["room_progress"]["stage"], "ready")
+        self.assertEqual(w.join_request_count, 1)
+
+    def test_five_vs_five_recovery_never_adopts_an_unrelated_vote_or_resubmits_ready(self):
+        w, _, frames = self.ui_workflow(["cancel", "select", "shuffle", "ready", "matching"])
+        w.five_vs_five = Mock()
+        w.five_vs_five.matching_stage.return_value = None
+        w.join_request_count = 0
+        self.assertIsNone(w.room_stage(frames["ready"]))
+        w.join_request_count = 1
+        for name in ("select", "shuffle", "matching"):
+            self.assertIsNone(w.room_stage(frames[name]))
+        w.resume_stage = "cancel"
+        report = {}
+        self.assertIsNone(w.choose("free", "easy", "system", report, Path("unused"))[0])
+        self.assertTrue(report["ready_confirmed"])
+        w.navigator.tap.assert_not_called()
+
+    def test_five_vs_five_prepares_transport_during_matching_and_rechecks_ready(self):
+        w, _, frames = self.ui_workflow(["room", "room", "team", "ready", "ready", "loading"])
+        w.five_vs_five = Mock()
+        w.five_vs_five.matching_stage.side_effect = lambda f: "team" if f is frames["team"] else None
+        w.ocr.read.return_value = Reading("軽量", .99)
+        report = w.current_report = {"requested_difficulty": "expert"}
+        def warm():
+            self.assertTrue(w.matched)
+            self.assertTrue(report["joined_room"])
+            self.assertEqual(w.navigator.tap.call_count, 1)
+        warmup = Mock(side_effect=warm)
+        result, frame = w.choose("free", "expert", "system", report, Path("unused"), on_matching=warmup)
+        self.assertIsNone(result)
+        self.assertIs(frame, frames["loading"])
+        self.assertTrue(report["ready_auto_advanced"])
+        self.assertEqual([c.args[:2] for c in w.navigator.tap.call_args_list], [(920, 245), (1113, 480)])
+        warmup.assert_called_once()
+
+    def test_five_vs_five_only_forward_matching_progress_renews_timeout(self):
+        w, clock, frames = self.ui_workflow(["waiting"])
+        w.five_vs_five = Mock()
+        w.join_request_count = 1
+        w.five_vs_five.matching_stage.side_effect = ["matching", "team", "opponent", "opponent", "team", None]
+        deadlines = []
+        with patch("project_sekai.cooperative_live.time.monotonic", side_effect=lambda: clock.now):
+            for _ in range(6):
+                w.observe_room_progress(frames["waiting"])
+                deadlines.append(w.room_progress["deadline"])
+                clock.advance(10)
+        self.assertEqual(deadlines, [181, 191, 201, 201, 201, 201])
+
     def test_wrong_song_at_last_ready_check_prevents_submitting(self):
         workflow, _, _ = self.ui_workflow(["ready"])
         workflow.matcher.match.return_value = identity(90)
@@ -718,9 +834,143 @@ class CooperativeTests(unittest.TestCase):
 
     def test_ready_disappearance_does_not_retry_on_cancel_button(self):
         workflow, _, _ = self.ui_workflow(["cancel"])
-        with self.assertRaisesRegex(RuntimeError, "重复"):
-            workflow.submit_ready(identity(), {})
+        report = {"joined_room": True}
+        workflow.submit_ready(identity(), report)
+        self.assertTrue(report["ready_confirmed"])
         workflow.navigator.tap.assert_not_called()
+
+    def test_ready_receipt_loss_continues_to_opening_without_second_tap(self):
+        w, _, _ = self.ui_workflow(["ready", "ready", "final", "playing"])
+        w.matcher.match.return_value = identity()
+        w.navigator.tap.side_effect = OSError("准备回执丢失")
+        chart = SimpleNamespace(first=SimpleNamespace(start=1.), gestures=[])
+        report = {"joined_room": True, "requested_difficulty": "easy"}
+        with tempfile.TemporaryDirectory() as directory, patch("project_sekai.solo_live.StartAnchor") as anchor:
+            anchor.return_value.observe.return_value = 123
+            anchor.return_value.samples = []
+            anchor.return_value.fit = {}
+            self.assertEqual(w.start(chart, identity(), report, Path(directory)), 123)
+        self.assertEqual(report["preparation_input_errors"][0]["error"], "准备回执丢失")
+        w.navigator.tap.assert_called_once()
+        self.assertEqual(report["final_identity"]["song_id"], 520)
+
+    def test_five_vs_five_difficulty_disk_is_higher_than_old_tap_position(self):
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        cv2.circle(frame, (1113, 480), 28, (94, 54, 255), -1)
+        cv2.putText(frame, "26", (1096, 488), cv2.FONT_HERSHEY_SIMPLEX, .75, (0, 0, 0), 3)
+        self.assertTrue(cooperative_difficulty_selected(frame, "expert"))
+        self.assertFalse(cooperative_difficulty_selected(frame, "master"))
+
+    def test_joined_room_unreadable_difficulty_or_auto_advance_still_reaches_final(self):
+        for state in ("ready", "loading", "cancel"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as directory:
+                w, _, frames = self.ui_workflow(([state] * (2 if state == "ready" else 1)) + ["final", "playing"])
+                w.matched = True
+                w.join_request_count = 1
+                def match(frame, difficulty, phase):
+                    if frame is frames["final"] and phase == "cooperative_final":
+                        return identity()
+                    raise ValueError("按钮和曲名暂时不可读")
+                w.matcher.match.side_effect = match
+                report = {"requested_difficulty": "easy", "joined_room": True}
+                prepare = Mock(return_value=SimpleNamespace(first=SimpleNamespace(start=1), gestures=[]))
+                with patch("project_sekai.solo_live.StartAnchor") as anchor:
+                    anchor.return_value.observe.return_value = 123
+                    anchor.return_value.samples = []
+                    anchor.return_value.fit = {}
+                    self.assertEqual(w.start(None, None, report, Path(directory), on_final_identity=prepare), 123)
+                self.assertEqual(report["final_identity"]["difficulty"], "easy")
+                self.assertEqual(w.navigator.tap.call_count, int(state == "ready"))
+                prepare.assert_called_once()
+                w.device.home.assert_not_called()
+
+    def test_actual_opening_difficulty_replaces_prepared_chart_and_anchor_before_play(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("project_sekai.cooperative_live.parse_sus", side_effect=lambda data: data), \
+                patch("project_sekai.cooperative_live.compile_touches", side_effect=lambda chart: (chart.first.name,) * 2), \
+                patch("project_sekai.solo_live.StartAnchor") as anchor:
+            w = self.run_workflow(Path(directory))
+            ui, _, frames = self.ui_workflow(["ready", "ready", "first", "second", "playing"])
+            w.screenshot, w.pause, w.navigator, w.matcher = ui.screenshot, ui.pause, ui.navigator, ui.matcher
+            def unexpected_recovery(report, path, error):
+                raise error
+            w.recover_runtime_failure.side_effect = unexpected_recovery
+            del w.start
+            w.matched = True
+            w.repository.songs[520]["charts"]["hard"] = dict(w.repository.songs[520]["charts"]["easy"], difficulty="hard")
+            w.repository.load_chart.side_effect = lambda song, diff: SimpleNamespace(
+                first=SimpleNamespace(start=1., name=diff), gestures=[], duration=3)
+            actual = SimpleNamespace(song_id=520, difficulty="hard", title="测试歌曲",
+                                     to_dict=lambda: dict(song_id=520, difficulty="hard", title="测试歌曲"))
+            w.matcher.match.side_effect = [identity(), actual, actual]
+            anchor.return_value.observe.return_value = 123
+            anchor.return_value.samples = []
+            anchor.return_value.fit = {}
+            report = w.run(1, "easy", "current")[0]
+            self.assertEqual(w.matcher.match.call_count, 3)
+            self.assertEqual(w.repository.load_chart.call_args.args, (520, "hard"))
+            self.assertEqual(w.play.call_args.args[0], ("hard", "hard"))
+            self.assertEqual(anchor.call_args.args[0].name, "hard")
+            self.assertEqual(report["requested_difficulty"], "easy")
+            self.assertEqual(report["chart"]["difficulty"], "hard")
+            self.assertEqual(report["resolved_identity"]["difficulty"], "hard")
+            with (Path(directory) / "results.csv").open(encoding="utf-8-sig") as stream:
+                self.assertEqual(next(csv.DictReader(stream))["difficulty"], "hard")
+
+    def test_one_wrong_opening_badge_cannot_replace_task_chart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            w, _, frames = self.ui_workflow(["loading", "final", "playing"])
+            wrong = SimpleNamespace(song_id=520, difficulty="hard")
+            w.matcher.match.side_effect = [wrong, identity()]
+            prepared = SimpleNamespace(first=SimpleNamespace(start=1.), gestures=[])
+            prepare = Mock(return_value=prepared)
+            report = {"requested_difficulty": "easy", "joined_room": True}
+            with patch("project_sekai.solo_live.StartAnchor") as anchor:
+                anchor.return_value.observe.return_value = 123
+                anchor.return_value.samples = []
+                anchor.return_value.fit = {}
+                self.assertEqual(w.start(prepared, identity(), report, Path(directory), on_final_identity=prepare), 123)
+            prepare.assert_called_once()
+            self.assertEqual(prepare.call_args.args[0].difficulty, "easy")
+            self.assertNotIn("opening_difficulty_change", report)
+            w.navigator.tap.assert_not_called()
+
+    def test_five_vs_five_native_reuses_one_connection_for_corrected_difficulty(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("project_sekai.cooperative_live.parse_sus", side_effect=lambda diff: SimpleNamespace(
+                    duration=3, difficulty=diff)), \
+                patch("project_sekai.cooperative_live.compile_touches", side_effect=lambda chart: (chart.difficulty,) * 2), \
+                patch("project_sekai.native_player.NativePlayer") as create:
+            w = self.run_workflow(Path(directory))
+            w.ocr = Mock()
+            w.repository.songs[520]["charts"]["hard"] = dict(w.repository.songs[520]["charts"]["easy"], difficulty="hard")
+            w.repository.load_chart.side_effect = lambda song, diff: diff
+            player = create.return_value
+            player.report = {"planned_actions": 2, "sent_actions": 0, "executed_actions": 0}
+            def choose(*args, on_matching):
+                on_matching()
+                player.prepare.assert_called_once()
+                player.play.assert_not_called()
+                return identity(), np.zeros((720, 1280, 3), np.uint8)
+            def opening(*args, on_final_identity):
+                player.bind_plan.assert_called_once_with(("easy", "easy"))
+                player.play.assert_not_called()
+                actual = SimpleNamespace(song_id=520, difficulty="hard",
+                                         to_dict=lambda: {"song_id": 520, "difficulty": "hard"})
+                self.assertEqual(on_final_identity(actual).difficulty, "hard")
+                self.assertEqual(player.bind_plan.call_args.args[0], ("hard", "hard"))
+                return 0.
+            w.choose.side_effect = choose
+            w.start.side_effect = opening
+            player.play.side_effect = lambda *args: player.report.update(sent_actions=2, executed_actions=2)
+            player.close.side_effect = lambda: player.report.update(release_confirmed=True,
+                release={"reset_executed": True, "release_proof": "current-reset-jlog-and-cleanup"})
+            w.run(1, "easy", "system", engine="native")
+            create.assert_called_once()
+            player.prepare.assert_called_once()
+            player.play.assert_called_once()
+            player.close.assert_called_once()
+            self.assertEqual(w.performed_rounds, 1)
 
     def test_unknown_title_missing_from_library_requires_two_readings_before_home_policy(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -783,7 +1033,7 @@ class CooperativeTests(unittest.TestCase):
 
     def test_real_two_stage_flow_preserves_both_channels_until_the_opening_succeeds(self):
         with tempfile.TemporaryDirectory() as directory:
-            states = ["room", "room", "select", "select"] + ["ready"] * 5 + ["final", "playing"]
+            states = ["room", "room", "select", "select"] + ["ready"] * 6 + ["final", "playing"]
             workflow, clock, _ = self.ui_workflow(states)
             workflow.current_directory = Path(directory)
             workflow.ocr.read.return_value = Reading("軽量", .99)
@@ -855,7 +1105,7 @@ class CooperativeTests(unittest.TestCase):
     def test_loading_disband_and_wrong_final_song_fail_before_gameplay(self):
         with tempfile.TemporaryDirectory() as directory:
             for destination in ["disbanded", "final"]:
-                workflow, clock, _ = self.ui_workflow(["ready", destination])
+                workflow, clock, _ = self.ui_workflow(["ready", "ready", destination])
                 workflow.matcher.match.side_effect = [identity(), identity(90)]
                 chart = SimpleNamespace(first=Gesture((Point(1., 2, 2),), 'tap'), gestures=[])
                 expected = RoomDisbanded if destination == "disbanded" else RuntimeError
@@ -1254,6 +1504,82 @@ class CooperativeTests(unittest.TestCase):
                 patch("project_sekai.cooperative_live.compile_touches", return_value=(1, 2)):
             return workflow.run(count, "easy", "current", **kwargs)
 
+    def test_five_vs_five_reuses_stamina_snapshot_recovery_and_completed_round_count(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("project_sekai.cooperative_live.parse_sus", return_value=SimpleNamespace(duration=1)), \
+                patch("project_sekai.cooperative_live.compile_touches", return_value=(1, 2)):
+            w = self.run_workflow(Path(directory))
+            w.ocr = Mock()
+            w.choose.side_effect = [RoomDisbanded(), w.choose.return_value, w.choose.return_value]
+            reports = w.run(2, "easy", "system", room="free", bonus_consumption=5)
+        self.assertIsInstance(w.navigator.five_vs_five, FiveVsFivePages)
+        self.assertEqual(w.prepare_bonus.call_count, 1)
+        self.assertEqual(w.ensure_bonus_available.call_count, 3)
+        self.assertEqual(w.return_after_disbanded.call_count, 1)
+        self.assertEqual([r["song_mode"] for r in reports], ["system", "system"])
+        self.assertEqual((w.play.call_count, w.collect.call_count, w.performed_rounds, w.completed_rounds), (2, 2, 2, 2))
+
+    def test_five_vs_five_second_round_opens_rooms_after_story_notices_or_restart(self):
+        for blocked in (3, 8):
+            clock = Clock()
+            with self.subTest(blocked=blocked), tempfile.TemporaryDirectory() as directory, \
+                    patch("project_sekai.cooperative_live.time.monotonic", side_effect=lambda: clock.now), \
+                    patch("project_sekai.cooperative_live.parse_sus", return_value=SimpleNamespace(duration=1)), \
+                    patch("project_sekai.cooperative_live.compile_touches", return_value=(1, 2)):
+                w = self.run_workflow(Path(directory))
+                del w.open_rooms
+                w.ocr = Mock()
+                w.pause = clock.advance
+                w.entry_notice_guard = w.room_search_guard = True
+                w.navigator.templates = {"home", "live_menu", "life_hud", "playing"}
+                w.ocr.read.return_value = SimpleNamespace(text="", confidence=0.)
+                def unexpected_recovery(report, path, error):
+                    raise error
+                w.recover_runtime_failure.side_effect = unexpected_recovery
+                frames = {name: np.full((720, 1280, 3), 70 + i, np.uint8)
+                          for i, name in enumerate(("home", "live_menu", "cooperative_room"))}
+                state = "home"
+                w.screenshot = lambda: frames[state]
+                w.navigator.match.side_effect = lambda f, name, *args: (float(f is frames.get(name)), (0, 0))
+                def tap(x, y, reason):
+                    nonlocal state
+                    if (x, y) == (1194, 649):
+                        if w.performed_rounds == 0 or w.entry_request_count > blocked:
+                            state = "live_menu"
+                    elif (x, y) == (907, 235) and state == "live_menu":
+                        state = "cooperative_room"
+                    else:
+                        self.fail(reason)
+                collect = w.collect.side_effect
+                def settle(report, run):
+                    nonlocal state
+                    collect(report, run)
+                    state = "home"
+                w.collect.side_effect = settle
+                w.navigator.tap.side_effect = tap
+                w.navigator.restart_stalled_entry.return_value = True
+                reports = w.run(2, "easy", "system", bonus_consumption=5)
+                self.assertEqual([r["entry_navigation"]["home_requests"] for r in reports], [1, blocked + 1])
+                self.assertEqual(w.navigator.restart_stalled_entry.call_count, int(blocked == 8))
+                self.assertEqual((w.prepare_bonus.call_count, w.ensure_bonus_available.call_count), (1, 2))
+                self.assertEqual((w.play.call_count, w.collect.call_count, w.performed_rounds), (2, 2, 2))
+                w.recover_runtime_failure.assert_not_called()
+
+    def test_no_drinks_shortfall_reaches_matching_and_next_round_without_resource_wait(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workflow = self.run_workflow(Path(directory))
+            del workflow.ensure_bonus_available
+            workflow.wait_available_bonus = Mock(side_effect=[(None, value, []) for value in (2, 0, 6)])
+            reports = self.execute(workflow, count=3, bonus_consumption=5, recovery_mode="off")
+            self.assertEqual([r["bonus"]["availability"] for r in reports],
+                             ["insufficient_continue", "insufficient_continue", "sufficient"])
+            self.assertEqual([r["bonus"]["consumption"] for r in reports], [5, 5, 5])
+            self.assertEqual(workflow.choose.call_count, 3)
+            self.assertEqual(workflow.play.call_count, 3)
+            self.assertEqual(workflow.prepare_bonus.call_count, 1)
+            workflow.navigator._recover_and_verify.assert_not_called()
+            workflow.recover_runtime_failure.assert_not_called()
+
     def test_settlement_title_recovery_counts_four_performances_without_fifth_play(self):
         for complete_result in (True, False):
             with self.subTest(complete_result=complete_result), tempfile.TemporaryDirectory() as directory:
@@ -1285,7 +1611,7 @@ class CooperativeTests(unittest.TestCase):
                 self.assertTrue(reports[0]["performance_completed"])
                 self.assertTrue(reports[0]["returned_home"])
                 self.assertIn("标题页", reports[0]["error"])
-                self.assertNotIn("rematch_budget_consumed", reports[0])
+                self.assertNotIn("rematch_number", reports[0])
                 with (Path(directory) / "results.csv").open(encoding="utf-8-sig") as stream:
                     rows = list(csv.DictReader(stream))
                 self.assertEqual(len(rows), 4)
@@ -1391,15 +1717,15 @@ class CooperativeTests(unittest.TestCase):
             with (Path(directory) / "results.csv").open(encoding="utf-8-sig") as stream:
                 self.assertEqual(len(list(csv.DictReader(stream))), 2)
 
-    def test_repeated_stalled_matching_shares_three_rematches_and_never_counts_progress(self):
+    def test_stalled_rooms_each_get_their_own_timeout_until_user_stop(self):
         with tempfile.TemporaryDirectory() as directory:
             workflow, clock = self.stalled_run_workflow(Path(directory), first_only=False)
             with patch("project_sekai.cooperative_live.time.monotonic", side_effect=lambda: clock.now):
                 with self.assertRaises(InterruptedError):
                     self.execute(workflow)
-            self.assertEqual(workflow.choose.call_count, 4)
+            self.assertEqual(workflow.choose.call_count, 6)
             workflow.device.tap.assert_not_called()
-            self.assertEqual(workflow.device.back.call_count, 4)
+            self.assertEqual(workflow.device.back.call_count, 5)
             self.assertEqual(workflow.completed_rounds, 0)
             workflow.play.assert_not_called()
             workflow.repository.load_chart.assert_not_called()
@@ -1578,11 +1904,10 @@ class CooperativeTests(unittest.TestCase):
             self.assertTrue(any('登录截图连接中断' in report.get('error', '')
                                 and report['runtime_recovery']['state'] == 'ready' for report in errors))
 
-    def test_runtime_matching_exit_reaches_room_and_consumes_only_one_rematch(self):
+    def test_runtime_matching_exit_reaches_room_and_records_one_rematch(self):
         workflow, clock, frames = self.ui_workflow(['matching_decided', 'matching_decided', 'matching_decided', 'room', 'room'])
         workflow.device.screenshot.side_effect = workflow.screenshot
         workflow.round_rematches = 0
-        workflow.max_rematches = 3
         workflow.persist_runtime_report = Mock()
         report = {'joined_room': True, 'attempts': [{'member_wait_deadline': clock.now - 1.}]}
         workflow.current_report = report
@@ -1593,7 +1918,7 @@ class CooperativeTests(unittest.TestCase):
         workflow.device.tap.assert_not_called()
         workflow.device.back.assert_called_once()
         self.assertEqual(workflow.round_rematches, 1)
-        self.assertTrue(report['rematch_budget_consumed'])
+        self.assertEqual(report['rematch_number'], 1)
         self.assertEqual(report['task_state'], 'ready')
 
     def test_matching_recovery_selection_resumes_same_room_without_new_join(self):
@@ -1634,7 +1959,7 @@ class CooperativeTests(unittest.TestCase):
                 reports = self.execute(workflow)
             self.assertEqual(workflow.performed_rounds, 1)
             self.assertEqual(len(reports), 2)
-            self.assertTrue(reports[0]['rematch_budget_consumed'])
+            self.assertEqual(reports[0]['rematch_number'], 1)
             self.assertIn('输入回执', reports[0]['error'])
             self.assertEqual(workflow.play.call_count, 2)
             workflow.device.home.assert_not_called()
@@ -1678,7 +2003,7 @@ class CooperativeTests(unittest.TestCase):
         workflow.persist_runtime_report = Mock()
         workflow.current_report = workflow.last_report = report = {'attempts': [{}]}
         workflow.room_progress = {'stage': 'matching', 'deadline': 0.}
-        workflow.round_rematches, workflow.max_rematches = 0, 3
+        workflow.round_rematches = 0
         with tempfile.TemporaryDirectory() as directory, patch('project_sekai.cooperative_live.time.monotonic', side_effect=lambda: clock.now):
             workflow.recover_runtime_failure(report, Path(directory), OSError('入房请求回执失败'))
         self.assertTrue(workflow.matched)
@@ -1916,7 +2241,7 @@ class CooperativeTests(unittest.TestCase):
         self.assertIsNone(workflow.entry_deadline)
         self.assertEqual((workflow.entry_request_count, workflow.menu_request_count), (2, 1))
 
-    def test_expired_entry_without_actual_room_keeps_deadline_and_waits(self):
+    def test_expired_entry_keeps_deadline_and_retries_only_fresh_home(self):
         workflow, clock, frames = self.ui_workflow(['home'])
         workflow.entry_deadline = -1.
         workflow.entry_request_count, workflow.menu_request_count = 1, 1
@@ -1926,7 +2251,10 @@ class CooperativeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch('project_sekai.cooperative_live.time.monotonic', side_effect=lambda: clock.now), self.assertRaises(InterruptedError):
             workflow.recover_runtime_failure(report, Path(directory), TimeoutError('未进入房间的入口超时'))
         self.assertEqual(workflow.entry_deadline, -1.)
-        self.assertEqual((workflow.entry_request_count, workflow.menu_request_count), (1, 1))
+        self.assertGreater(workflow.entry_request_count, 1)
+        self.assertEqual(workflow.menu_request_count, 1)
+        self.assertEqual(workflow.navigator.tap.call_count, workflow.entry_request_count - 1)
+        self.assertTrue(all(c.args[:2] == (1194, 649) for c in workflow.navigator.tap.call_args_list))
         for method in ('tap', 'back', 'home'): getattr(workflow.device, method).assert_not_called()
 
     def test_member_exit_rejects_conflicting_known_preparation_pages(self):
@@ -1975,11 +2303,15 @@ class CooperativeTests(unittest.TestCase):
         workflow.navigator.match.side_effect = lambda frame, name, *args: ((1., (0, 0)) if frame is frames['menu'] and name == 'live_menu' else original(frame, name, *args))
         workflow.screenshot = lambda: (clock.advance(.04) or frames['home'] if clock.now < 25 else clock.advance(.04) or frames['menu'])
         workflow.tap_page = Mock(return_value=None)
+        workflow.navigator.restart_stalled_entry.return_value = False
         with tempfile.TemporaryDirectory() as directory, patch('project_sekai.cooperative_live.time.monotonic', side_effect=lambda: clock.now), self.assertRaises(TimeoutError):
             workflow.current_directory = Path(directory)
             workflow.open_rooms()
         self.assertLess(clock.now, 61.5)
-        self.assertLessEqual(workflow.tap_page.call_count, 6)
+        self.assertGreater(workflow.entry_request_count, 3)
+        self.assertGreater(workflow.menu_request_count, 3)
+        self.assertLessEqual(workflow.tap_page.call_count, 60)
+        workflow.navigator.restart_stalled_entry.assert_called_once()
 
     def test_matching_exit_failed_ack_consumes_persistent_request_budget(self):
         workflow, clock, frames = self.ui_workflow(['matching'])
@@ -2099,15 +2431,18 @@ class CooperativeTests(unittest.TestCase):
             if call.args[1] == 'life_hud':
                 self.assertEqual(call.args[2], LIFE_HUD_AREA)
 
-    def test_recovery_exhausted_rematches_waits_on_home_without_resetting_budget(self):
+    def test_previous_rematch_count_does_not_block_recovery_on_home(self):
         workflow, clock, frames = self.ui_workflow(['home'])
         workflow.device.screenshot.side_effect = workflow.screenshot
+        workflow.observe_recovery_death = Mock(return_value=False)
+        workflow.persist_runtime_report = Mock()
         workflow.stop_requested = lambda: clock.now >= 5.
-        report = {'rematch_limit_reached': True}
-        with tempfile.TemporaryDirectory() as directory, self.assertRaises(InterruptedError):
-            workflow.recover_runtime_failure(report, Path(directory), RuntimeError('三次重匹配耗尽'))
-        self.assertTrue(report['rematch_limit_reached'])
-        self.assertEqual(report['task_state'], 'waiting_room')
+        workflow.join_request_count = workflow.round_rematches = 100
+        report = {'joined_room': True}
+        with tempfile.TemporaryDirectory() as directory:
+            workflow.recover_runtime_failure(report, Path(directory), RuntimeError('匹配中断'))
+        self.assertEqual(report['rematch_number'], 101)
+        self.assertEqual(report['task_state'], 'ready')
         for method in ('tap', 'back', 'home'): getattr(workflow.device, method).assert_not_called()
 
     def test_recovery_insufficient_resource_waits_without_another_batch(self):
@@ -2123,17 +2458,17 @@ class CooperativeTests(unittest.TestCase):
         self.assertEqual(report['task_state'], 'waiting_resource')
         for method in ('tap', 'back', 'home'): getattr(workflow.device, method).assert_not_called()
 
-    def test_recovery_exhausted_entry_requests_do_not_retry_same_home(self):
+    def test_recovery_can_resume_visible_home_after_three_popups(self):
         workflow, clock, frames = self.ui_workflow(['home'])
         workflow.entry_request_count = 3
         workflow.device.screenshot.side_effect = workflow.screenshot
         workflow.stop_requested = lambda: clock.now >= 5.
         report = {}
-        with tempfile.TemporaryDirectory() as directory, self.assertRaises(InterruptedError):
+        with tempfile.TemporaryDirectory() as directory:
             workflow.recover_runtime_failure(report, Path(directory), TimeoutError('Live入口失效'))
         self.assertEqual(workflow.entry_request_count, 3)
-        self.assertEqual(report['task_state'], 'waiting_page')
-        workflow.device.preflight.assert_not_called()
+        self.assertEqual(report['task_state'], 'ready')
+        workflow.device.preflight.assert_called_once()
         for method in ('tap', 'back', 'home'): getattr(workflow.device, method).assert_not_called()
 
     def test_recovery_confirms_death_in_two_normal_samples_before_exit(self):
@@ -2338,16 +2673,54 @@ class CooperativeTests(unittest.TestCase):
                 workflow.device.home.assert_not_called()
                 self.assertIn("MissingCooperativeChart", workflow.last_report["error"])
 
-    def test_disbanded_room_retries_have_a_bound_and_do_not_increase_progress(self):
+    def test_confirmed_disbands_keep_original_public_room_until_one_performance(self):
+        for mode, room, y in (("system", "free", 245), ("system", "veteran", 431), ("random", "free", 245)):
+            with self.subTest(mode=mode, room=room), tempfile.TemporaryDirectory() as directory, \
+                    patch("project_sekai.cooperative_live.parse_sus", return_value=SimpleNamespace(duration=1)), \
+                    patch("project_sekai.cooperative_live.compile_touches", return_value=(1, 2)):
+                w = self.run_workflow(Path(directory))
+                ui, _, frames = self.ui_workflow(["room", "cancel", "dialog"])
+                w.device, w.navigator, w.ocr, w.pause = ui.device, ui.navigator, ui.ocr, ui.pause
+                w.room_search_guard = True
+                w.room_search_visible = Mock(return_value=False)
+                w.choose = CooperativeLive.choose.__get__(w)
+                w.return_after_disbanded = CooperativeLive.return_after_disbanded.__get__(w)
+                # 前四次在准备完成后收到解散提示，第五次才开演。旧房间的已准备状态不能带去新房。
+                def screenshot():
+                    if w.matched:
+                        return frames["room" if w.device.tap.call_count == w.join_request_count else "dialog"]
+                    return frames["cancel" if w.join_deadline and w.navigator.tap.call_count == w.join_request_count else "room"]
+
+                def start(chart, selected, report, path, *, on_final_identity):
+                    self.assertEqual(w.performed_rounds, 0)
+                    if w.join_request_count <= 4:
+                        raise RoomDisbanded("房间已解散")
+                    on_final_identity(identity())
+                    return 0
+
+                w.screenshot = screenshot
+                w.start.side_effect = start
+                w.recover_runtime_failure.side_effect = lambda report, path, error: self.fail(str(error))
+                reports = w.run(1, "easy", mode, room=room)
+                self.assertEqual([call.args[:2] for call in w.navigator.tap.call_args_list], [(920, y)] * 5)
+                self.assertEqual([call.args for call in w.device.tap.call_args_list], [(640, 425)] * 4)
+                self.assertEqual((w.prepare_bonus.call_count, w.play.call_count, w.collect.call_count), (1, 1, 1))
+                self.assertEqual((w.performed_rounds, w.completed_rounds), (1, 1))
+                self.assertEqual([a["status"] for a in reports[-1]["attempts"]], ["disbanded"] * 4 + ["cleared"])
+                w.recover_runtime_failure.assert_not_called()
+
+    def test_repeated_disbands_stop_immediately_on_user_request_without_counting_a_play(self):
         with tempfile.TemporaryDirectory() as directory:
             workflow = self.run_workflow(Path(directory))
             workflow.choose.side_effect = RoomDisbanded("解散")
+            workflow.stop_requested = lambda: workflow.return_after_disbanded.call_count >= 8
             with self.assertRaises(InterruptedError):
                 self.execute(workflow)
-            self.assertEqual(workflow.choose.call_count, 4)
+            self.assertEqual(workflow.choose.call_count, 8)
             self.assertEqual(workflow.completed_rounds, 0)
             workflow.play.assert_not_called()
-            self.assertEqual(len(workflow.last_report["attempts"]), 4)
+            self.assertEqual(len(workflow.last_report["attempts"]), 8)
+            workflow.recover_runtime_failure.assert_not_called()
 
     def test_rematch_after_native_prepare_confirms_release_before_joining_again(self):
         with tempfile.TemporaryDirectory() as directory:

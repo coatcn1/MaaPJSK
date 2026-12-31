@@ -102,6 +102,19 @@
       ]
     },
     {
+      "name": "FiveVsFiveChartLive",
+      "label": "⚔️ 5V5 协力演出",
+      "entry": "FiveVsFiveChartLive",
+      "default_check": false,
+      "description": "用于日服 5V5 活动公房。请先在游戏内选好阵营。自动等待组队、匹配对手和系统选歌，再切换到指定难度。演奏设置、体力和结算沿用协力流程。",
+      "option": [
+        "FiveVsFiveChartLiveRoom",
+        "CooperativeChartLiveDifficulty",
+        "CooperativeChartLiveCount",
+        "CooperativeChartLiveRecoveryMode"
+      ]
+    },
+    {
       "name": "OneShotChartLive",
       "label": "▶️ 一键演出",
       "entry": "OneShotChartLive",
@@ -1435,6 +1448,35 @@
             "CooperativeChartLiveRoomConfig": {
               "custom_action_param": {
                 "room": "veteran"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "FiveVsFiveChartLiveRoom": {
+      "type": "select",
+      "label": "公房类型",
+      "default_case": "Free",
+      "cases": [
+        {
+          "name": "Free",
+          "label": "自由房间",
+          "pipeline_override": {
+            "FiveVsFiveChartLiveRoomConfig": {
+              "custom_action_param": {
+                "five_vs_five_room": "free"
+              }
+            }
+          }
+        },
+        {
+          "name": "Veteran",
+          "label": "资深房间",
+          "pipeline_override": {
+            "FiveVsFiveChartLiveRoomConfig": {
+              "custom_action_param": {
+                "five_vs_five_room": "veteran"
               }
             }
           }

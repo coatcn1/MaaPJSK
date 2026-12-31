@@ -844,12 +844,16 @@ class SoloLive:
         if native_start_target is not None:
             report["native_startup_hud_fastpath"] = {"enabled": startup_fastpath, "accepted_frames": 0, "fallback_frames": 0}
         self.preplay_life_frames = deque(maxlen=8)
+        initial_opening_frame = None
         if ready_action is None:
             self.navigator.tap(1013, 563, "开始单人谱面演出")
         else:
             # 准备页不足以确认时仍保留开场机会；确认之前只能操作准备按钮，不能派发谱面触控。
             ready_identity = ready_action()
-            if identity is None and ready_identity is not None:
+            if isinstance(ready_identity, np.ndarray):
+                # 协力倒计时自动推进时，复查准备按钮的这一帧可能已经是最终封面。
+                initial_opening_frame = ready_identity
+            elif identity is None and ready_identity is not None:
                 identity = ready_identity
         clicked_at = time.perf_counter()
         deadline = time.monotonic() + opening_timeout
@@ -864,6 +868,7 @@ class SoloLive:
                   if chart is not None else None)
         loading_saved = False
         last_error = ""
+        different_badge = None
         problem_priority = (-1, -1.0)
         samples = []
         captured_frames = []
@@ -917,10 +922,16 @@ class SoloLive:
 
         frame = None
         previous_opening_request = None
+        notice_at = time.monotonic() + 30 if wait_for_opening else None
         while time.monotonic() < (opening_deadline_provider() if final is None and opening_deadline_provider is not None else deadline):
+            if notice_at is not None and final is None and time.monotonic() >= notice_at:
+                self.log(f"仍在等待最终封面，剩余约 {max(0, int(deadline-time.monotonic()))} 秒，未发送输入")
+                notice_at = time.monotonic() + 30
             before = time.perf_counter()
             hud_playing = False
-            if startup_fastpath and final is not None:
+            if initial_opening_frame is not None:
+                frame, initial_opening_frame = initial_opening_frame, None
+            elif startup_fastpath and final is not None:
                 self.navigator._check_stop()
                 frame = self.device.screenshot()
                 self.navigator._check_stop()
@@ -957,9 +968,11 @@ class SoloLive:
                 loading_saved = True
             if final is None:
                 try:
-                    difficulty = identity.difficulty if identity is not None else report["requested_difficulty"]
+                    difficulty = (None if identity_phase == "cooperative_final" else
+                                  identity.difficulty if identity is not None else report["requested_difficulty"])
                     candidate = self.matcher.match(frame, difficulty, identity_phase)
                 except ValueError as error:
+                    different_badge = None
                     last_error = str(error)
                     self.record_identity_check(report, "opening", captured_at=captured_at, error=last_error)
                     attempts = report.setdefault("final_identity_attempts", [])
@@ -978,12 +991,27 @@ class SoloLive:
                     self.record_identity_check(report, "opening", captured_at=captured_at)
                     if identity is not None and candidate.song_id != identity.song_id:
                         raise RuntimeError("准备页与最终封面的歌曲不同，拒绝触控")
+                    if identity_phase == "cooperative_final":
+                        if (report.get("ready_identity") or {}).get("song_id", candidate.song_id) != candidate.song_id:
+                            raise RuntimeError("准备确认与最终封面的歌曲不同，拒绝触控")
+                        requested = report.get("requested_difficulty", identity.difficulty if identity else None)
+                        if requested and candidate.difficulty != requested:
+                            # 不用单帧误读替换任务难度。再次读取同一首歌和实际难度后才允许换谱。
+                            key = candidate.song_id, candidate.difficulty
+                            if different_badge != key:
+                                different_badge = key
+                                self.pause(.03)
+                                continue
+                            report["opening_difficulty_change"] = {"requested": requested,
+                                "actual": candidate.difficulty, "confirmed_frames": 2}
+                            print(f"开场两次确认实际难度为 {candidate.difficulty.upper()}，按游戏难度演奏", flush=True)
                     report["final_identity"] = candidate.to_dict()
                     self.final_frame = frame.copy()
                     # 资源及 Native 初始化异常必须向外传播，不能作为动画中的 OCR 失败重试。
                     if on_final_identity is not None:
+                        prepared_chart = chart
                         chart = on_final_identity(candidate)
-                        if anchor is None:
+                        if anchor is None or prepared_chart is not chart:
                             anchor = StartAnchor(chart.first, minimum_samples=minimum_samples,
                                                  simultaneous_gestures=first_note_context(chart) if getattr(chart, "gestures", None) else (),
                                                  dense_following_gestures=dense_first_note_context(chart) if getattr(chart, "gestures", None) else (),
