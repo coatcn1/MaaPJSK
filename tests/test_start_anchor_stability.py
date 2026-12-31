@@ -6,7 +6,7 @@ from unittest.mock import patch
 import numpy as np
 
 from project_sekai.chart_player import StartAnchor
-from project_sekai.sus_chart import Gesture, Point
+from project_sekai.sus_chart import Chart, Gesture, Point
 
 
 # 实际 EARLY 局的首音轨迹，仅保留相对时间与像素；尾部五帧会把起点提前约 60 ms。
@@ -32,7 +32,94 @@ AMBIGUOUS_TRAJECTORY = (
 )
 
 
+# 挑战演出的实测位置。末点来自下一张独立截图，原窗口在倒数第二点就取了较早的指数解。
+SLOW_TRAJECTORY = (
+    (0., 46.5), (.0310546, 49.5), (.0772013, 53.5), (.1260333, 58.), (.1712798, 62.5),
+    (.2033268, 65.5), (.2512318, 68.5), (.2973582, 74.), (.3438485, 79.5), (.3756961, 83.),
+    (.4062618, 87.5), (.4382654, 91.5), (.4996557, 97.5), (.5301981, 102.), (.5625902, 106.),
+    (.5946809, 111.), (.6252473, 115.5), (.6574726, 121.), (.6863714, 126.), (.7500588, 133.5),
+    (.7812490, 139.5), (.8131435, 145.), (.8427584, 151.), (.8756032, 157.5), (.9054817, 163.5),
+    (.9371644, 170.), (.9677809, 173.), (1.0002854, 180.5), (1.0307395, 187.5), (1.0619986, 195.),
+    (1.0955422, 202.5), (1.1409549, 214.5), (1.1706415, 222.5), (1.2041901, 231.), (1.2454646, 240.),
+)
+
+
 class AnchorStabilityTests(unittest.TestCase):
+    def test_late_perspective_waits_for_confirming_frame_inside_the_normal_window(self):
+        with patch("project_sekai.chart_player.ANCHOR_HORIZON_GUARD", False):
+            old, early = self.replay(SLOW_TRAJECTORY)
+        self.assertEqual(old.fit["model"], "exponential")
+        self.assertAlmostEqual(early, 11.892138, places=5)
+        with patch("project_sekai.chart_player.ANCHOR_HORIZON_GUARD", True):
+            waiting, epoch = self.replay(SLOW_TRAJECTORY[:-1])
+            new, corrected = self.replay(SLOW_TRAJECTORY)
+            legacy, previous = self.replay(SLOW_TRAJECTORY, minimum_samples=2)
+        self.assertIsNone(epoch)
+        self.assertIsNone(waiting.fit)
+        wait = waiting.horizon_wait
+        self.assertGreater(wait["first_hit"] - wait["captured_at"], .8)
+        self.assertEqual(wait["early_hit"], early)
+        self.assertEqual(new.fit["model"], "perspective")
+        self.assertAlmostEqual(corrected - early, .145215, delta=.00001)
+        self.assertAlmostEqual(new.fit["horizon_wait"]["waited_s"], .0412745)
+        self.assertLessEqual(corrected - new.samples[-1][0], .8)
+        self.assertIsNone(legacy.horizon_wait)
+        self.assertEqual(previous, early)
+
+    def test_late_perspective_cannot_start_from_repeated_missing_or_overdue_evidence(self):
+        with patch("project_sekai.chart_player.ANCHOR_HORIZON_GUARD", True):
+            anchor, _ = self.replay(SLOW_TRAJECTORY[:-1])
+            slow, epoch = self.replay(SLOW_TRAJECTORY, capture_seconds=.74)
+        self.assertIsNone(epoch)
+        self.assertIsNone(slow.fit)
+        t, y = anchor.samples[-1]
+        with patch("project_sekai.chart_player.first_note_y", side_effect=[240., y, None, 210.]):
+            for dt in (0., .04, .08, .12):
+                self.assertIsNone(anchor.observe(anchor.baseline, t + dt, capture_seconds=.022))
+        self.assertEqual(len(anchor.samples), len(SLOW_TRAJECTORY) - 1)
+        self.assertIsNone(anchor.fit)
+        with self.assertRaisesRegex(RuntimeError, "轨迹未通过"):
+            anchor.observe(anchor.baseline, 12.01)
+
+    def test_merged_flick_chord_uses_mature_head_without_moving_clean_or_single_heads(self):
+        times = (0., .0771, .15435, .18605, .23328, .26414, .29595, .32821, .37434, .40461,
+                 .45316, .50020, .63940, .66986, .71724, .76524, .81207, .85978, .90480)
+        heights = (44., 47., 69., 73.5, 80.5, 85.5, 91., 97., 102.5, 108.5,
+                   117.5, 128.5, 159., 166.5, 181., 194., 211., 228., 239.5)
+        notes = tuple(Gesture((Point(0., lane, 3, 2),), 'tap', flick=1, critical=True) for lane in (5, 8))
+
+        def run(enabled, heads=notes, ys=heights, stamps=times):
+            chart = Chart(heads, 480, ((0., 180.),))
+            with patch('project_sekai.chart_player.FLICK_CHORD_FIT_GUARD', enabled), \
+                    patch('project_sekai.chart_player.first_note_y', side_effect=ys):
+                a = StartAnchor(chart.first, minimum_samples=4, gold_tap_context_chart=chart)
+                a.baseline = np.zeros((1, 1, 3), np.uint8)
+                for t in stamps:
+                    epoch = a.observe(a.baseline, t + 10, capture_seconds=.025)
+                return a, epoch
+
+        old, early = run(False)
+        new, corrected = run(True)
+        self.assertAlmostEqual(corrected - early, .0435, delta=.001)
+        self.assertEqual(old.samples, new.samples)
+        self.assertLess(new.fit['residual_pixels'], 3.)
+        self.assertEqual(run(True, notes[:1])[1], early)
+        clean = (50.5, 60.5, *heights[2:])
+        self.assertEqual(run(True, ys=clean)[1], run(False, ys=clean)[1])
+        stamps = (0., .0938893, .1393985, .1855306, .2344101, .280326, .3289708, .3738437,
+                  .4202404, .6090882, .6541909, .701595, .7494239, .7955996, .8417843, .888827)
+        one = (45.5, 69., 75.5, 84., 92., 97.5, 105., 115.5, 126., 168.5, 180.5, 191., 207.5, 223.5, 241., 257.5)
+        before = run(False, ys=one, stamps=stamps)[1]
+        fixed, after = run(True, ys=one, stamps=stamps)
+        self.assertAlmostEqual(after - before, .0328, delta=.001)
+        self.assertEqual(fixed.fit['tap_outlier_refit']['excluded_samples'], [(10., 45.5)])
+        self.assertEqual(fixed.fit['ambiguity_guard']['status'], 'resolved')
+        self.assertIsNone(run(True, ys=one[:-1], stamps=stamps[:-1])[1])
+        self.assertEqual(len(new.fit['tap_outlier_refit']['excluded_samples']), 2)
+        self.assertGreater(corrected - times[-1] - 10 - .025 - .051 - .018, .080)
+        middle = (*heights[:5], heights[5] + 6, *heights[6:])
+        self.assertEqual(run(True, ys=middle)[1], run(False, ys=middle)[1])
+
     def test_fast_tap_refits_one_early_point_without_replacing_the_tracked_head(self):
         times = (0., .20, *(index / 20 for index in range(5, 22)))
         samples = [(when, 52. if when == .20 else 79 * math.exp(1.48 * when) - 30)

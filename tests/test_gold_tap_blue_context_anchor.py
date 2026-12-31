@@ -54,7 +54,7 @@ class GoldTapBlueContextTests(unittest.TestCase):
                        MAAPJSK_GOLD_TAP_SINGLE_FOLLOWER_GUARD=single,
                        MAAPJSK_TAP_FIT_OUTLIER_GUARD='0')
             results.append(subprocess.check_output([sys.executable, '-c', script], env=env, text=True).strip())
-        self.assertEqual([result.split()[0] for result in results], ['28', '31', '32', '33', '30', '28'])
+        self.assertEqual([result.split()[0] for result in results], ['28', '49', '50', '51', '30', '28'])
         self.assertEqual(len(set(results[:5])), 5)
 
     def test_running_process_uses_same_import_snapshot_as_version(self):

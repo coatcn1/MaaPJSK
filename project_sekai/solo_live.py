@@ -41,6 +41,10 @@ SEARCH_QUERY_BOXES = (SEARCH_QUERY_BOX, (151, 20, 580, 65), (151, 27, 580, 57))
 SEARCH_NATIVE_QUERY_BOX = (12, 642, 460, 696)
 
 
+def _requires_native_handoff(fit):
+    return bool(fit.get("tap_outlier_refit") or fit.get("gold_tap_timing") or fit.get("horizon_wait"))
+
+
 def confirm_native_startup_margin(epoch, first_time, offset_ms, report):
     # 按实际首条触控和当前时钟检查交接，计入首 Flick 提前量和冻结的手动偏移。
     first_target = float(epoch + first_time + offset_ms / 1000)
@@ -196,8 +200,8 @@ class SoloLive:
         return {"tap_feedback_initial_step_ms": initial_step_ms, "tap_feedback_chart": chart}
 
     def play_native(self, player, epoch, offset_ms, *, report=None):
-        if report is not None and (report.get("start_anchor", {}).get("fit") or {}).get("tap_outlier_refit"):
-            # 重拟合数值通过后，在真实首条指令的偏移及当前时钟上再次确认可交接。
+        if report is not None and _requires_native_handoff(report.get("start_anchor", {}).get("fit") or {}):
+            # 重拟合或多芯时差核验通过后，在实际派发前再检查首条指令的偏移和当前时钟。
             from .native_player import NativeStartupRejected
             try:
                 confirm_native_startup_margin(epoch, player.events[0].time, offset_ms, report)
@@ -901,6 +905,8 @@ class SoloLive:
                        "gold_tap_pair_guard": getattr(anchor, "gold_tap_pair_guard", False) is True,
                        "gold_tap_single_follower_guard": getattr(anchor, "gold_tap_single_follower_guard", False) is True,
                        "legacy_first_head_seed": getattr(anchor, "legacy_first_head_seed", False) is True}
+            if isinstance(getattr(anchor, "horizon_wait", None), dict):
+                attempt["horizon_wait"] = dict(anchor.horizon_wait)
             tracker_status = getattr(getattr(anchor, 'chart_bound_tracker', None), 'status', None)
             if (attempt['chart_bound_head_guard'] or attempt['trace_opening_head_guard']
                     or attempt['gold_tap_mixed_context_guard'] or attempt['gold_tap_pair_guard']) and isinstance(tracker_status, str):
@@ -2017,7 +2023,7 @@ class SoloLive:
                     raise
                 self.life_epoch = epoch
                 start_fit = report.get("start_anchor", {}).get("fit") or {}
-                native_start_guard = getattr(self, "native_startup_guard", False) or bool(start_fit.get("tap_outlier_refit"))
+                native_start_guard = getattr(self, "native_startup_guard", False) or _requires_native_handoff(start_fit)
                 if calibration_profile is not None:
                     verify_profile_anchor(calibration_profile, report)
                 _write_json(directory / "report.json", report)

@@ -150,9 +150,15 @@ class SoloCaptureRegressionTests(unittest.TestCase):
         workflow.device.screenshot.assert_not_called()
 
     def test_refit_handoff_checks_actual_first_touch_after_offset(self):
+        self.check_native_handoff({"tap_outlier_refit": {"excluded_sample": (1., 50.)}})
+
+    def test_gold_tap_timing_checks_actual_first_touch_after_offset(self):
+        self.check_native_handoff({"gold_tap_timing": {"confirmed_frames": 5}})
+
+    def check_native_handoff(self, fit):
         workflow, _ = self.workflow()
         player = Mock(events=[SimpleNamespace(time=1.)], report={})
-        report = {"start_anchor": {"fit": {"tap_outlier_refit": {"excluded_sample": (1., 50.)}}}}
+        report = {"start_anchor": {"fit": fit}}
         with patch("project_sekai.solo_live.time.perf_counter", return_value=10.92):
             with self.assertRaisesRegex(NativeStartupRejected, "启动余量不足"):
                 workflow.play_native(player, 10., -51, report=report)

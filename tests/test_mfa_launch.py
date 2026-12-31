@@ -137,7 +137,7 @@ runpy.run_path(str(server), run_name="agent_probe")
     def test_normal_launcher_enables_verified_defaults_without_parameters(self):
         self.assertEqual(self.probe_launch_environment(),
                          {"easing": True, "hidden_chain": True, "trace_contacts": True, "title_gray": True,
-                          "shared_cover": True, "start_anchor_version": 39, "version": 178, "flick": 0,
+                          "shared_cover": True, "start_anchor_version": 151, "version": 178, "flick": 0,
                           "gesture_count": 2})
 
     def test_launcher_preserves_explicit_independent_rollbacks(self):
@@ -162,13 +162,15 @@ runpy.run_path(str(server), run_name="agent_probe")
         self.assertFalse(grayscale_off["title_gray"])
         self.assertTrue(grayscale_off["shared_cover"])
         self.assertFalse(self.probe_launch_environment(shared_cover="0")["shared_cover"])
-        self.assertEqual(grayscale_off["start_anchor_version"], 39)
-        self.assertEqual(self.probe_launch_environment(blue_context="0")["start_anchor_version"], 36)
-        self.assertEqual(self.probe_launch_environment(single_follower="0")["start_anchor_version"], 38)
-        self.assertEqual(self.probe_launch_environment(tap_fit="0")["start_anchor_version"], 33)
+        self.assertEqual(grayscale_off["start_anchor_version"], 151)
+        self.assertEqual(self.probe_launch_environment(horizon="0")["start_anchor_version"], 87)
+        self.assertEqual(self.probe_launch_environment(flick_chord="0")["start_anchor_version"], 121)
+        self.assertEqual(self.probe_launch_environment(blue_context="0")["start_anchor_version"], 130)
+        self.assertEqual(self.probe_launch_environment(single_follower="0")["start_anchor_version"], 150)
+        self.assertEqual(self.probe_launch_environment(tap_fit="0")["start_anchor_version"], 145)
         pair_off = self.probe_launch_environment(gold_pair="0")
         self.assertTrue(pair_off["title_gray"])
-        self.assertEqual(pair_off["start_anchor_version"], 37)
+        self.assertEqual(pair_off["start_anchor_version"], 149)
         self.assertEqual((grayscale_off["version"], pair_off["version"]), (178, 178))
 
     def test_direct_agent_matches_verified_plan_before_task_imports(self):
@@ -200,7 +202,8 @@ runpy.run_path(str(server), run_name="agent_probe")
     def test_portable_launcher_matches_development_defaults_and_rollbacks(self):
         self.assertEqual(self.probe_launch_environment(portable=True), self.probe_launch_environment())
         for override in ("easing", "hidden_chain", "trace_contacts", "standalone_flick", "gold_pair",
-                         "single_follower", "blue_context", "title_gray", "shared_cover", "tap_fit"):
+                         "single_follower", "blue_context", "title_gray", "shared_cover", "tap_fit", "flick_chord",
+                         "horizon"):
             with self.subTest(override=override):
                 flags = {override: "0"}
                 expected = self.probe_launch_environment(wait_recovery="0", visual_env="0", **flags)
