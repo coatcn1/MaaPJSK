@@ -62,6 +62,8 @@ public static class MaaPjskMuMuQueue
                 {
                     if (snapshot is null || snapshot != Target(processor, standalone))
                         throw new InvalidOperationException("未找到已选的 MuMu 连接或连接已改变");
+                    if (MaaPjskDeviceGuard.Conflict(snapshot.Serial, snapshot.Config) is string conflict)
+                        throw new InvalidOperationException(conflict);
                     if (!snapshot.Stop(token.ThrowIfCancellationRequested, Log))
                         throw new InvalidOperationException("未能确认后台虚拟机退出");
                     return Task.CompletedTask;

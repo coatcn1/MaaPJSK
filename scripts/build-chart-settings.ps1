@@ -284,6 +284,7 @@ public void StartTask()
 [IO.File]::WriteAllText($taskPath, [regex]::Replace($taskSource, $pattern, $guard), [Text.UTF8Encoding]::new($false))
 
 & (Join-Path $PSScriptRoot 'patch-mfa-diagnostics.ps1') -SourceRoot $sourceRoot -ProjectRoot $projectRoot
+& (Join-Path $PSScriptRoot 'patch-mfa-device-guard.ps1') -SourceRoot $sourceRoot -ProjectRoot $projectRoot
 
 # 暂停任务期间的主动内存回收；.NET 自行触发的 GC 仍由运行时管理。
 $memoryPath = Join-Path $sourceRoot 'MFAAvalonia\Helper\AvaloniaMemoryCracker.cs'
@@ -330,6 +331,7 @@ if ($LASTEXITCODE -ne 0) { throw '谱面管理设置页编译失败' }
 Copy-Item -LiteralPath (Join-Path $buildRoot 'MFAAvalonia.Core.dll') -Destination $outputRoot -Force
 @{
     source_ref = 'v2.12.0'
+    device_guard_core_sha256 = (Get-FileHash -LiteralPath (Join-Path $buildRoot 'MFAAvalonia.Core.dll') -Algorithm SHA256).Hash
     icon_sha256 = (Get-FileHash -LiteralPath $projectIcon -Algorithm SHA256).Hash
     host_sha256 = (Get-FileHash -LiteralPath (Join-Path $buildRoot 'MFAAvalonia.exe') -Algorithm SHA256).Hash
     stock_host_sha256 = (Get-FileHash -LiteralPath (Join-Path $RuntimeSource 'MFAAvalonia.exe') -Algorithm SHA256).Hash

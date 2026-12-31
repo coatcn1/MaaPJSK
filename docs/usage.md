@@ -9,6 +9,8 @@ MaaPJSK 用于日服 Project SEKAI，通过 MFAAvalonia 已连接的 MaaFramewor
 3. 在「谱面管理」同步本地曲库，并在「演奏设置」确认引擎、偏移和体力设置。
 4. 添加所需任务，选择曲目方式、难度与次数，再手动开始。
 
+MaaBanGDream 正在运行时也能打开 MaaPJSK。两个窗口请分别选择不同的模拟器。若提示设备已被占用或无法核实，MaaPJSK 会保持未连接。可以手动刷新列表、选择空闲实例后连接，或等另一个程序退出后重新连接。共存期间不会自动改选设备或重启共享 ADB 服务。
+
 安装、更新和本机数据保留见 [Windows 运行包](release-package.md)。源码运行环境及固定 PowerShell 启动入口见 [开发指南](../CONTRIBUTING.md)。
 
 ## 选择任务

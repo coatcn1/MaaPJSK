@@ -160,10 +160,11 @@ if (PJSK_PORTABLE) {
                 self.assertEqual(self.probe_launch_environment(portable=True, **flags),
                                  self.probe_launch_environment(**flags))
 
-    def check_guard(self, stage_only, processes):
+    def check_guard(self, stage_only, processes, *, guard=None):
         script = r"""[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding
 $ErrorActionPreference = 'Stop'
 $targetRoot = 'D:\TestWorkspace\MaaPJSK\.local\mfa-generic'
+$projectRoot = 'PJSK_PROJECT_ROOT'
 $StageOnly = PJSK_STAGE_ONLY
 $pjskFakeProcesses = ConvertFrom-Json -InputObject 'PJSK_FAKE_PROCESSES'
 function Get-Process { return $pjskFakeProcesses }
@@ -183,8 +184,19 @@ try {
         script = script.replace("PJSK_STAGE_ONLY", "$true" if stage_only else "$false")
         script = script.replace("PJSK_FAKE_PROCESSES", json.dumps(processes).replace("'", "''"))
         script = script.replace("PJSK_SCRIPT_PATH", str(ROOT / "scripts/launch-mfa.ps1").replace("'", "''"))
-        result = subprocess.run(["powershell", "-NoProfile", "-Command", script],
-                                capture_output=True, encoding="utf-8", timeout=20)
+        with tempfile.TemporaryDirectory() as directory:
+            script = script.replace("PJSK_PROJECT_ROOT", directory.replace("'", "''"))
+            if guard:
+                import hashlib
+                root = Path(directory) / ".local/chart-settings"
+                root.mkdir(parents=True)
+                (root / "MFAAvalonia.Core.dll").write_bytes(b"fixture")
+                digest = hashlib.sha256(b"fixture" if guard == "valid" else b"changed").hexdigest()
+                (root / "compatibility.json").write_text(json.dumps({"device_guard_core_sha256": digest}))
+            # Python 可能继承 pwsh 7 的模块搜索路径，Windows PowerShell 需加载自己的 Get-FileHash。
+            env = {k: v for k, v in os.environ.items() if k.lower() != "psmodulepath"}
+            result = subprocess.run(["powershell", "-NoProfile", "-Command", script],
+                                    capture_output=True, encoding="utf-8", timeout=20, env=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout.splitlines()[-1])
 
@@ -210,10 +222,12 @@ try {
         self.assertFalse(result["allowed"])
         self.assertIn("MaaPJSK 的 MFA 已运行", result["error"])
 
-    def test_launch_keeps_the_controller_exclusivity_guard(self):
+    def test_launch_requires_patched_core_for_coexistence(self):
         result = self.check_guard(False, [self.foreign_process()])
         self.assertFalse(result["allowed"])
         self.assertIn("其他 MFA 实例正在运行", result["error"])
+        self.assertFalse(self.check_guard(False, [self.foreign_process()], guard="changed")["allowed"])
+        self.assertTrue(self.check_guard(False, [self.foreign_process()], guard="valid")["allowed"])
 
     def test_closed_runtime_allows_staging_and_launch(self):
         self.assertTrue(self.check_guard(True, [])["allowed"])

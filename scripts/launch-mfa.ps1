@@ -36,23 +36,12 @@ if (-not (Test-Path -LiteralPath $agentBinarySource -PathType Container)) {
 
 # WMI 无响应时也必须核实进程归属。直接读取本机进程表；同名实例路径不可读时拒绝部署。
 $mfaProcesses = @(Get-Process -ErrorAction Stop | Where-Object {
-    $_.ProcessName -in @('MaaBanGDream', 'MFAAvalonia')
+    $_.ProcessName -in @('MaaBanGDream', 'MFAAvalonia', 'MaaPJSK')
 } | ForEach-Object {
     $executable = $_.Path
     if (-not $executable) { throw "无法核实 MFA 实例路径（PID $($_.Id)），已停止部署。" }
     [PSCustomObject]@{ ProcessId = $_.Id; ExecutablePath = $executable }
 })
-if (-not $StageOnly) {
-    # 纯部署不启动控制器；其他项目的运行实例不妨碍更新本项目文件。
-    $otherProcesses = @($mfaProcesses | Where-Object {
-        (Split-Path -Parent $_.ExecutablePath) -ine $targetRoot
-    })
-    if ($otherProcesses.Count -gt 0) {
-        $details = ($otherProcesses | ForEach-Object { "PID $($_.ProcessId): $($_.ExecutablePath)" }) -join '; '
-        throw "其他 MFA 实例正在运行。请先关闭后再启动 MaaPJSK：$details"
-    }
-}
-
 $current = @($mfaProcesses | Where-Object {
     (Split-Path -Parent $_.ExecutablePath) -ieq $targetRoot
 })
@@ -60,6 +49,20 @@ if ($current.Count -gt 0) {
     if ($StageOnly) { throw 'MaaPJSK 的 MFA 已运行；请先停止任务并关闭程序后重新部署。' }
     Write-Host 'MaaPJSK MFA 已在运行，本次未重新部署。应用源码修改请先停止任务并关闭程序，再运行同一启动命令。'
     return
+}
+
+# 窗口可并行，设备在实际连接前核对。旧版 Core 不能拦住自动探测或共享 ADB 重启。
+if (-not $StageOnly -and $mfaProcesses.Count -gt 0) {
+    $guardRoot = Join-Path $projectRoot '.local\chart-settings'
+    $guardCore = Join-Path $guardRoot 'MFAAvalonia.Core.dll'
+    $guardMetadata = Join-Path $guardRoot 'compatibility.json'
+    if (-not (Test-Path -LiteralPath $guardMetadata -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $guardCore -PathType Leaf) -or
+        (Get-Content -LiteralPath $guardMetadata -Encoding UTF8 -Raw | ConvertFrom-Json).device_guard_core_sha256 -ne
+            (Get-FileHash -LiteralPath $guardCore -Algorithm SHA256).Hash) {
+        throw '其他 MFA 实例正在运行，当前 Core 缺少设备互斥保护。请先运行 scripts\build-chart-settings.ps1。'
+    }
+    Write-Host '其他 MFA 正在运行。允许打开窗口，连接前核对模拟器，冲突时保持未连接。'
 }
 
 New-Item -ItemType Directory -Force -Path $targetRoot | Out-Null
@@ -197,7 +200,7 @@ if (Test-Path -LiteralPath $chartSettingsLibrary -PathType Leaf) {
 }
 
 Write-Host "MaaPJSK MFA 已部署：$targetRoot"
-if ($VerifyAdbEndpoint) {
+if ($VerifyAdbEndpoint -and $mfaProcesses.Count -eq 0) {
     # 检查最后使用实例保存的端点，不自动替换设备，也不发送游戏输入。
     $instanceId = $settings.'Instances.LastActive'
     if (-not $instanceId) { $instanceId = 'default' }
