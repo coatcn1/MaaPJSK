@@ -13,7 +13,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "agent"))
 import cooperative_live as agent
 import solo_live as solo_agent
-from project_sekai.cooperative_live import PAGE_AREAS, CooperativeLive, MissingCooperativeChart, RoomDisbanded, RoomMatchingTimeout
+from project_sekai.cooperative_live import (PAGE_AREAS, CooperativeLive, CooperativeNavigator, MissingCooperativeChart,
+                                             RoomDisbanded, RoomMatchingTimeout, RuntimeRecoveryExhausted)
 from project_sekai.five_vs_five import FiveVsFivePages
 from project_sekai.device import DeviceReadError
 from project_sekai.maa_device import MaaDevice
@@ -1399,6 +1400,18 @@ class CooperativeTests(unittest.TestCase):
         self.assertEqual(report['live_status'],'ended')
         workflow.device.home.assert_not_called()
 
+    def test_settlement_banners_use_bounded_workspace_and_keep_screen_coordinates(self):
+        nav = CooperativeNavigator.__new__(CooperativeNavigator)
+        rng = np.random.default_rng(42)
+        frame = rng.integers(0, 256, (720, 1280, 3), dtype=np.uint8)
+        for name in ("live_clear", "live_failed"):
+            nav.templates = {name: frame[280:395, 137:970].copy()}
+            with patch.object(cv2, "matchTemplate", wraps=cv2.matchTemplate) as match:
+                score, position = nav.match(frame, name)
+            self.assertGreater(score, .99)
+            self.assertEqual(position, (137, 280))
+            self.assertLess(match.call_args.args[0].size, frame.size // 2)
+
     def test_actual_failed_page_requires_two_frames_before_failure_exit(self):
         workflow,clock,_ = self.ui_workflow(['failed','failed'])
         report = {'chart':{'total_note_count':290},
@@ -2385,6 +2398,79 @@ class CooperativeTests(unittest.TestCase):
             self.assertIn('release_error',workflow.last_report)
             for name in ['home','back','tap']:getattr(workflow.device,name).assert_not_called()
             workflow.collect.assert_not_called()
+
+    def test_low_windows_commit_stops_before_next_drink_or_room_and_preserves_progress(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("project_sekai.cooperative_live.available_commit_bytes", side_effect=[None, 86425600]), \
+                patch("project_sekai.cooperative_live.parse_sus", return_value=SimpleNamespace(duration=1)), \
+                patch("project_sekai.cooperative_live.compile_touches", return_value=(1, 2)):
+            w = self.run_workflow(Path(directory))
+            w.ocr = Mock()
+            with self.assertRaisesRegex(RuntimeRecoveryExhausted, "内存不足"):
+                w.run(2, "easy", "system", recovery_mode="small", bonus_consumption=5)
+            self.assertEqual(w.performed_rounds, 1)
+            self.assertEqual(w.last_report["round"], 2)
+            self.assertIn("82 MiB", w.last_report["error"])
+            self.assertEqual(w.ensure_bonus_available.call_count, 1)
+            self.assertEqual(w.choose.call_count, 1)
+            self.assertEqual(w.play.call_count, 1)
+            w.recover_runtime_failure.assert_not_called()
+
+    def test_allocation_failure_after_release_stops_without_extra_screenshots_or_rematch(self):
+        error = cv2.error("(-4:Insufficient memory) Failed to allocate 3276800 bytes")
+        error.code = cv2.Error.StsNoMem
+        for failure in (error, MemoryError("分配失败")):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                workflow = self.run_workflow(Path(directory))
+
+                def collect(report, path):
+                    report["recovery"] = {"status": "confirmed", "completed_bottles": 2}
+                    workflow.device.screenshot.reset_mock()
+                    raise failure
+
+                workflow.collect.side_effect = collect
+                workflow.save_evidence = Mock()
+                with self.assertRaisesRegex(RuntimeRecoveryExhausted, "内存不足"):
+                    self.execute(workflow, count=2)
+                saved = json.loads(Path(workflow.last_report["report_path"]).read_text(encoding="utf-8"))
+                self.assertIn(str(failure), saved["error"])
+                self.assertIn("内存不足", saved["runtime_recovery_error"])
+                self.assertEqual(saved["recovery"]["completed_bottles"], 2)
+                self.assertTrue(saved["playback"]["release_confirmed"])
+                self.assertEqual(workflow.performed_rounds, 0)
+                self.assertFalse(saved["completed"])
+                self.assertFalse(saved["death_confirmed"])
+                self.assertEqual(workflow.choose.call_count, 1)
+                workflow.recover_runtime_failure.assert_not_called()
+                workflow.save_evidence.assert_not_called()
+                for name in ("screenshot", "home", "back", "tap"):
+                    getattr(workflow.device, name).assert_not_called()
+
+    def test_recovery_allocation_failure_preserves_first_error_and_stops_polling(self):
+        workflow, clock, _ = self.ui_workflow(["home"])
+        workflow.device.screenshot.side_effect = MemoryError()
+        workflow.stop_requested = lambda: clock.now >= 5
+        report = {"phase": "settlement", "error": "初始结算异常", "playback": {"release_confirmed": True}}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("project_sekai.cooperative_live.append_cooperative_result_index"), \
+                self.assertRaisesRegex(RuntimeRecoveryExhausted, "内存不足"):
+            workflow.report_root = Path(directory)
+            workflow.recover_runtime_failure(report, Path(directory), OSError("初始结算异常"))
+        self.assertEqual(report["error"], "初始结算异常")
+        self.assertEqual(workflow.device.screenshot.call_count, 1)
+
+    def test_evidence_allocation_failure_still_writes_release_and_original_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            w = self.run_workflow(Path(directory))
+            w.collect.side_effect = OSError("结算断连")
+            w.save_evidence = Mock(side_effect=MemoryError("编码内存不足"))
+            with self.assertRaisesRegex(RuntimeRecoveryExhausted, "内存不足"):
+                self.execute(w)
+            saved = json.loads(Path(w.last_report["report_path"]).read_text(encoding="utf-8"))
+            self.assertIn("结算断连", saved["error"])
+            self.assertTrue(saved["playback"]["release_confirmed"])
+            self.assertIn("内存不足", saved["runtime_recovery_error"])
+            w.save_evidence.assert_called_once()
 
     def test_pending_capture_cannot_queue_another_capture_via_progress_or_abort_log(self):
         workflow, clock, _ = self.ui_workflow(["home"])

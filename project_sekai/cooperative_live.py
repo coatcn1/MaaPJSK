@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import asdict
 from datetime import datetime
 import csv
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,10 @@ from .sus_chart import parse_sus
 
 
 JUDGEMENTS = ("perfect", "great", "good", "bad", "miss")
+# 两个横幅模板取自 (137, 280, 970, 395)。保留动画余量，避免每帧为全屏匹配分配多张积分图。
+LIVE_BANNER_AREA = (80, 225, 1180, 480)
+# 仅按开场保留的 32 张 720p BGR 帧估算，不为检查本身预分配内存。
+OPENING_FRAME_BYTES = 32 * 720 * 1280 * 3
 PAGE_AREAS = {
     "home": (1127, 620, 1272, 694),
     "title_screen": (528, 590, 752, 646),
@@ -61,6 +66,24 @@ ROOM_SEARCH_WAIT_SECONDS = 20
 RUNTIME_RECOVERY_WAIT_SECONDS = 120
 BONUS_RECOVERY_WAIT_SECONDS = 60
 COOPERATIVE_LIFE_BAR = (1008, 48, 1177, 56)
+
+
+class _MemoryStatusEx(ctypes.Structure):
+    _fields_ = [("dwLength", ctypes.c_uint32), ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64), ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64), ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64)]
+
+
+def available_commit_bytes():
+    # Windows 可能仍有空闲物理内存却已用尽提交额度。读不到时不推断为零。
+    if os.name == "nt":
+        status = _MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status.ullAvailPageFile
+    return None
 
 
 class CooperativePlaybackInterrupted(RuntimeError):
@@ -147,6 +170,8 @@ class CooperativeNavigator(Navigator):
             name = "cooperative_room"
         if name == "cooperative_room" and self.five_vs_five is not None:
             return float(self.five_vs_five.room_visible(frame)), (0, 0)
+        if area is None and name in {"live_clear", "live_failed"}:
+            area = LIVE_BANNER_AREA
         return super().match(frame, name, area or PAGE_AREAS.get(name))
 
     def live_entry_visible(self, frame, page):
@@ -828,6 +853,14 @@ class CooperativeLive(SoloLive):
         report.update(completed=False, runtime_recovery_error=reason, task_state="runtime_recovery_exhausted")
         raise RuntimeRecoveryExhausted(reason)
 
+    def check_memory_failure(self, report, error):
+        if isinstance(error, MemoryError) or (isinstance(error, cv2.error) and error.code == cv2.Error.StsNoMem):
+            # 系统已拒绝分配内存，继续截图、编码或重匹配会加重压力。停止和未完成的释放仍优先。
+            report.setdefault("error", f"{type(error).__name__}: {error}")
+            stage = "结算" if report.get("phase") == "settlement" else "任务"
+            detail = str(error) if "available_commit_bytes" in report else f"协力{stage}时电脑内存不足"
+            self.runtime_terminal(report, f"{detail}，已停止本批次。请先释放电脑内存并检查模拟器状态")
+
     def check_runtime_recovery_deadline(self, report, error, *, enforce=True):
         waiting_bonus = self.waiting_for_bonus(report)
         self.check_runtime_stop()
@@ -981,6 +1014,7 @@ class CooperativeLive(SoloLive):
             state["next_log"] = now + 10.
 
     def recovery_state(self, report, directory, state, error=None, *, destination=None):
+        self.check_memory_failure(report, error)
         if state == "waiting_release":
             self.check_operation_wait(report, "release", "本轮触点释放",
                                       report.get("release_error", "未取得当前释放证明，禁止页面操作"))
@@ -1017,14 +1051,11 @@ class CooperativeLive(SoloLive):
                   "waiting_room_search": "等待入房前搜索取消", "search_cancel_confirmed": "入房前搜索已确认取消",
                   "ready": "已恢复准备"}
         try:
-            self.safe_log(f"协力恢复：{labels.get(state, '等待恢复')}；{detail or '保留当前状态'}；本局未增加完成次数")
-        except Exception:
-            pass
-        try:
             if enabled():
                 _write_json(directory / "report.json", report)
         except OSError as persistence_error:
             report["persistence_error"] = str(persistence_error)
+        self.safe_log(f"协力恢复：{labels.get(state, '等待恢复')}；{detail or '保留当前状态'}；本局未增加完成次数")
 
     def close_pending_player(self, player, report, directory, *, cancelled=False):
         self.pending_native_player = player
@@ -1573,6 +1604,14 @@ class CooperativeLive(SoloLive):
                 _write_json(directory / "report.json", report)
                 report.get("operation_waits", {}).pop("persistence", None)
                 return
+            except (MemoryError, cv2.error) as error:
+                # 图片编码也可能耗尽内存。只补存数值报告，不再进入截图和编码路径。
+                try:
+                    self.check_memory_failure(report, error)
+                except RuntimeRecoveryExhausted:
+                    self.persist_recovery_terminal_report(report, directory)
+                    raise
+                raise
             except (OSError, UnicodeError, csv.Error, ValueError) as error:
                 report["completed"] = False
                 report["persistence_confirmed"] = False
@@ -1606,7 +1645,7 @@ class CooperativeLive(SoloLive):
                        lambda: append_cooperative_result_index(self.report_root, directory, report)):
             try:
                 action()
-            except (OSError, UnicodeError, csv.Error, ValueError, KeyError, TypeError) as persistence_error:
+            except (OSError, UnicodeError, csv.Error, ValueError, KeyError, TypeError, MemoryError) as persistence_error:
                 report["persistence_error"] = f"{type(persistence_error).__name__}: {persistence_error}"
                 self.safe_log(f"协力恢复已停止；原始错误保留在内存，报告未能完整保存：{persistence_error}")
 
@@ -2171,7 +2210,7 @@ class CooperativeLive(SoloLive):
                     # 已取得本局两帧一致成绩后，后续动画中的漏读不能抹掉已保存的成绩。
             else:
                 previous = None
-            return personal
+            return personal, max(clear_score, failed_score) >= self.navigator.threshold
 
         while time.monotonic() < deadline:
             frame = self.screenshot()
@@ -2179,7 +2218,7 @@ class CooperativeLive(SoloLive):
                 end_guard.observe(frame)
                 self.pause(.3)
                 continue
-            personal = inspect(frame)
+            personal, banner_visible = inspect(frame)
             if self.score(frame, "home") >= self.navigator.threshold:
                 if failed:
                     raise LifeDepleted("游戏判定协力演出失败，释放后切出游戏")
@@ -2195,10 +2234,7 @@ class CooperativeLive(SoloLive):
                 elif not result["total_matches_chart"]:
                     report["settlement_warning"] = "个人音数未匹配本地谱面，保留实际数字并继续下一曲"
                 return
-            if (self.score(frame, "playing") >= self.navigator.threshold
-                    and self.navigator.match(frame, "live_clear")[0] < self.navigator.threshold
-                    and ("live_failed" not in self.navigator.templates
-                         or self.navigator.match(frame, "live_failed")[0] < self.navigator.threshold)):
+            if self.score(frame, "playing") >= self.navigator.threshold and not banner_visible:
                 # 全部输入结束后仍等实际页面切换，演奏画面内不发送 BACK。
                 self.pause(.3)
                 continue
@@ -2224,7 +2260,7 @@ class CooperativeLive(SoloLive):
                 end_guard.observe(confirmation)
                 self.pause(.3)
                 continue
-            personal = inspect(confirmation)
+            personal, _ = inspect(confirmation)
             if self.score(confirmation, "home") >= self.navigator.threshold:
                 continue
             if personal and result is None and not result_skipped:
@@ -2351,6 +2387,10 @@ class CooperativeLive(SoloLive):
                     report["attempts"].append(attempt_report)
                     try:
                         if not (self.resume_selection or self.resume_stage):
+                            available = available_commit_bytes()
+                            if available is not None and available < OPENING_FRAME_BYTES:
+                                report["available_commit_bytes"] = available
+                                raise MemoryError(f"入房前电脑内存不足，Windows 仅剩 {available // 2**20} MiB 可提交，未用药或入房")
                             self.ensure_bonus_available(recovery_mode, recovery_count, report, directory)
                         def prepare_native(initial_events=None, initial_chart=None):
                             nonlocal native_player
@@ -2509,22 +2549,24 @@ class CooperativeLive(SoloLive):
                                              or self.life_guard.zero_confirmed)
                 if report['death_confirmed']:
                     self.record_retry_death(report)
+                report["joined_room"] = report.get("joined_room", False) or bool(getattr(self, "matched", False))
+                if not report["cancelled"] and not report["death_confirmed"]:
+                    report["skipped_after_input"] = (report.get("playback") or {}).get("sent_actions", 0) > 0
+                    self.check_memory_failure(report, error)
                 if not report["cancelled"]:
                     try:
                         # 先保存实际失败页；HOME 后另存桌面，避免把退出后的截图当作识别失败证据。
                         write_image(directory / "failure.png", self.device.screenshot())
+                    except (MemoryError, cv2.error) as image_error:
+                        self.check_memory_failure(report, image_error)
                     except Exception:
                         pass
-                report["joined_room"] = report.get("joined_room", False) or bool(getattr(self, "matched", False))
                 if report["death_confirmed"] and not report["cancelled"]:
                     self.record_retry_death(report)
                     self.finish_death(report, directory)
                     runtime_error = LifeDepleted(report.get("failure_reason", str(error)))
-                elif report["cancelled"]:
-                    runtime_error = error
                 else:
                     runtime_error = error
-                    report["skipped_after_input"] = (report.get("playback") or {}).get("sent_actions", 0) > 0
             finally:
                 report["finished_at"] = datetime.now().astimezone().isoformat()
                 self.persist_runtime_report(report, directory)
