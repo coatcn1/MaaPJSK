@@ -48,8 +48,8 @@ class FailureRetryBudgetTests(unittest.TestCase):
 
 
 class FailureRetryRunTests(unittest.TestCase):
-    def solo(self, root, outcomes):
-        live = SoloLive.__new__(SoloLive)
+    def solo(self, root, outcomes, workflow=SoloLive):
+        live = workflow.__new__(workflow)
         live.report_root = root
         live.device = Mock()
         live.stop_requested = lambda: False
@@ -83,6 +83,73 @@ class FailureRetryRunTests(unittest.TestCase):
         with patch('project_sekai.solo_live.parse_sus', return_value=SimpleNamespace(duration=1)), \
                 patch('project_sekai.solo_live.compile_touches', return_value=[]):
             return live.run(count, 'easy', 'current', bonus_consumption=0, play_failure_retry_count=limit)
+
+    def failed_opening(self, live, reason='anchor'):
+        def start(chart, identity, report, directory, **options):
+            if live.start.call_count == 1:
+                report['startup_failure'] = reason
+                raise RuntimeError('unseeded_late_head')
+            return 2.
+        live.start.side_effect = start
+        live.abort_failed_startup = Mock(side_effect=lambda report, directory: report.update(
+            live_status='startup_aborted', startup_abort={'confirmed': True, 'page': 'home'}))
+
+    def test_safe_opening_abort_and_death_share_a_single_retry(self):
+        for reason in ('identity', 'anchor', 'handoff'):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                live = self.solo(Path(directory), [LifeDepleted('second')])
+                self.failed_opening(live, reason)
+                with self.assertRaises(LifeDepleted):
+                    self.run_solo(live, 1, 1)
+                self.assertEqual((live.start.call_count, live.play.call_count, live.performed_rounds), (2, 1, 0))
+                self.assertEqual((live.failure_retry_budget.failure_count, live.failure_retry_budget.retries_used), (2, 1))
+                self.assertEqual(live.prepare_bonus.call_count, 1)
+                live.exit_depleted_live.assert_called_once()
+
+    def test_unsafe_or_unrelated_start_failure_does_not_retry(self):
+        for condition in ('home', 'release', 'sent', 'executed', 'stop', 'disabled', 'unclassified', 'finished'):
+            with self.subTest(condition=condition), tempfile.TemporaryDirectory() as directory:
+                live = self.solo(Path(directory), [])
+                self.failed_opening(live)
+                def abort(report, directory):
+                    report.update(live_status='startup_aborted', startup_abort={'confirmed': True, 'page': 'home'})
+                    if condition == 'home':
+                        report['startup_abort']['page'] = 'unknown'
+                    elif condition == 'release':
+                        report['playback']['release_confirmed'] = False
+                    elif condition in ('sent', 'executed'):
+                        report['playback'][condition + '_actions'] = 1
+                    elif condition == 'stop':
+                        live.stop_requested = lambda: True
+                    elif condition == 'unclassified':
+                        del report['startup_failure']
+                    elif condition == 'finished':
+                        report['performance_completed'] = True
+                live.abort_failed_startup.side_effect = abort
+                with self.assertRaisesRegex(RuntimeError, 'unseeded_late_head'):
+                    self.run_solo(live, 1, 0 if condition == 'disabled' else 1)
+                self.assertEqual(live.start.call_count, 1)
+                self.assertEqual(live.failure_retry_budget.retries_used, 0)
+
+    def test_challenge_rechecks_daily_before_retry_and_keeps_only_one_success(self):
+        from project_sekai.challenge_live import ChallengeLive
+        for death in (True, False):
+            for available in (True, False):
+                with self.subTest(death=death, available=available), tempfile.TemporaryDirectory() as directory:
+                    live = self.solo(Path(directory), [LifeDepleted('zero'), None] if death else [None], ChallengeLive)
+                    live.enter_challenge = Mock(side_effect=[True, available])
+                    live.prepare_round = Mock()
+                    if not death:
+                        self.failed_opening(live)
+                    reports = self.run_solo(live, 1, 1)
+                    self.assertEqual(live.enter_challenge.call_count, 2)
+                    self.assertEqual(live.select.call_count, 1 + available)
+                    self.assertEqual(len(reports), 1 + available)
+                    self.assertEqual(reports[0]['death_confirmed'], death)
+                    self.assertEqual(reports[0]['failure_retry'], dict(retry_limit=1, failure_count=1, retries_used=int(available)))
+                    self.assertEqual(live.performed_rounds, int(available))
+                    self.assertEqual(live.collect.call_count, int(available))
+                    live.prepare_bonus.assert_not_called()
 
     def test_actual_solo_run_keeps_one_budget_across_success_and_reports(self):
         with tempfile.TemporaryDirectory() as directory:
