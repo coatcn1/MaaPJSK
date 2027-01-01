@@ -30,13 +30,15 @@ GUI 更新器使用 MFA 中已保存的代理和 GitHub 设置。命令行更新
 
 本版改动和升级方法见 [v0.9.4 发行说明](release-notes-v0.9.4.md)。上面的包探测记载 v0.8.0 历史验证。
 
-构建入口：
+将便携 Python 压缩包放在 `.local/maapjsk-python.zip`，在仓库根目录运行以下命令。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-chart-settings.ps1 -ReleasePackage -PublishOutput .local/release-v0.9.4/mfa-self-contained
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-release.ps1 -Version 0.9.4 -MfaPublish .local/release-v0.9.4/mfa-self-contained -PythonArchive .local/release-v0.9.4/maapjsk-python.zip -Output .local/release
-python scripts/check_release_package.py .local/release/MaaPJSK-v0.9.4-win-x64
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-windows-release.ps1 -Version 0.9.4 -PythonArchive .local/maapjsk-python.zip -Output .local/release
 ```
+
+脚本默认在独立临时目录导出上游工程、发布 MFA、组装并校验发行内容，成功或失败后清理临时文件。打包不会改写开发版工程和部署用的文件。也可用 `-MfaPublish` 指向已有的自包含发布目录。外部传入的目录和 Python 压缩包均会保留。
+
+输出目录只新增完整包、更新包及各自的 SHA256 文件。同名资产不会被覆盖。验收时在独立临时目录解压完整包，首次启动前可用固定 Python 运行 `scripts/check_release_package.py <解压目录>`。验收结束清理临时副本。发布后核实远端四项资产均匹配，再清理不再需要的本地副本。
 
 正式构建要求干净工作树，`-AllowDirty` 只用于本地探测，不能上传该资产。构建记录仅含版本、提交及哈希，不记录私有绝对路径。模板仅复制四份本机模板 JSON 显式引用的小裁剪，模型使用固定已校验 SHA256；构建器拒绝不符内容。固定 MFA 导出在项目 `.local` 内应用 overlay，不修改邻仓。
 
