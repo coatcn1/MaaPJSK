@@ -169,8 +169,111 @@ class StartTests(unittest.TestCase):
     def test_start_from_launcher_waits_for_real_home(self):
         self.assertTrue(self.workflow.run()["completed"])
         self.assertEqual([c.args for c in self.device.tap.call_args_list], [(988, 221), (951, 659)])
-        self.login.run.assert_called_once_with(wait_for_home=True)
+        self.login.run.assert_called_once_with(wait_for_home=True, uu_start=self.workflow)
         self.device.back.assert_not_called()
+
+    def interrupted_start(self, directory, *, reason="stop com.google.android.gms due to installPackageLI",
+                          exit_pid=4419, running=False, lost_ack=False, stuck=False):
+        self.clock = 0.
+        self.device.reset_mock()
+        self.package, self.activity, self.service = UU, DETAIL, SERVICE
+        self.launches = 0
+        self.login = GameLogin(self.device, SimpleNamespace(templates={"home": None}), directory,
+                               startup=True, clock=lambda: self.clock, sleeper=self.advance, log_message=Mock())
+        self.login.popup = Mock(return_value=None)
+        self.login.known_tips = Mock(return_value=False)
+        self.login.matches = lambda frame, name: name == "home" and self.launches and not stuck
+        self.workflow = UuGameStart(self.login)
+        self.workflow.pages.inspect = Mock(return_value=("open", 951, 659))
+        self.device.screenshot.return_value = active_game()
+
+        def shell(command):
+            if self.clock >= 16 and not self.launches:
+                self.package, self.activity = UU, DETAIL
+            if command == "pidof com.sega.pjsekai":
+                return "4419"
+            if command.startswith("pidof "):
+                return "0" if running else "1"
+            if command.startswith("dumpsys activity exit-info "):
+                return (f"ApplicationExitInfo #0:\n  pid=5118\n  process=com.android.webview\n"
+                        f"  description=stop com.google.android.gms due to installPackageLI\n"
+                        f"ApplicationExitInfo #1:\n  pid={exit_pid}\n  process={GAME}\n"
+                        f"  reason=10 (USER REQUESTED)\n  description={reason}\n")
+            if command == "monkey -p com.sega.pjsekai -c android.intent.category.LAUNCHER 1":
+                self.launches += 1
+                if not stuck:
+                    self.package, self.activity = GAME, "UnityPlayerActivity"
+                if lost_ack:
+                    raise DeviceReadError("启动回执丢失")
+                return "Events injected: 1"
+            return self.shell(command)
+
+        self.device.shell.side_effect = self.device.checked_shell.side_effect = shell
+
+    def test_android_update_killed_this_launch_returns_to_verified_uu_then_home(self):
+        for lost_ack in (False, True):
+            with self.subTest(lost_ack=lost_ack), tempfile.TemporaryDirectory() as directory:
+                self.interrupted_start(directory, lost_ack=lost_ack)
+                report = self.workflow.run()
+                self.assertEqual((report["phase"], report["restart_requests"]), ("home_confirmed", 1))
+                self.assertEqual(self.launches, 1)
+                self.device.tap.assert_called_once_with(951, 659)
+                self.device.preflight.assert_called_once()
+                self.assertLess(self.clock, 25)
+
+    def test_verified_system_exit_allows_one_full_cold_login_without_repeating_uu(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.interrupted_start(directory)
+            self.login.matches = lambda _, name: name == "home" and self.launches and self.clock >= 70.
+            report = self.workflow.run()
+            self.assertEqual((report["phase"], report["restart_requests"]), ("home_confirmed", 1))
+            self.assertEqual(self.launches, 1)
+            self.assertLess(self.clock, 77.)
+            self.device.tap.assert_called_once_with(951, 659)
+
+    def test_background_without_matching_exit_and_uu_proof_never_starts_again(self):
+        for case, options in (("manual", {"reason": "remove task"}), ("stale", {"exit_pid": 99}),
+                              ("alive", {"running": True}), ("vpn", {}), ("changed", {})):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                self.interrupted_start(directory, **options)
+                if case == "vpn":
+                    self.service = ""
+                if case == "changed":
+                    self.workflow.pages.inspect.side_effect = lambda *_: (
+                        ("open", 951, 659) if self.workflow.pages.inspect.call_count <= 3 else None)
+                with self.assertRaises(TimeoutError):
+                    self.workflow.run()
+                self.assertEqual(self.launches, 0)
+                self.assertLess(self.clock, 61.)
+                self.device.tap.assert_called_once_with(951, 659)
+
+    def test_update_relaunch_cannot_loop_on_missing_ack_or_bypass_cancellation(self):
+        for stop in (False, True):
+            with self.subTest(stop=stop), tempfile.TemporaryDirectory() as directory:
+                self.interrupted_start(directory, lost_ack=True, stuck=True)
+                self.login.stop_requested = lambda: stop and self.workflow.pages.inspect.call_count >= 4
+                with self.assertRaises(InterruptedError if stop else TimeoutError):
+                    self.workflow.run()
+                self.assertEqual(self.launches, 0 if stop else 1)
+                if not stop:
+                    self.assertLess(self.clock, 78.)
+                self.device.tap.assert_called_once_with(951, 659)
+
+    def test_unavailable_process_probe_does_not_block_a_normal_uu_login(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.interrupted_start(directory)
+            shell = self.device.shell.side_effect
+
+            def unavailable(command):
+                if command.startswith("pidof "):
+                    raise DeviceReadError("无法查询进程")
+                return shell(command)
+
+            self.device.shell.side_effect = self.device.checked_shell.side_effect = unavailable
+            self.login.matches = lambda _, name: name == "home"
+            self.assertEqual(self.workflow.run()["phase"], "home_confirmed")
+            self.assertEqual(self.launches, 0)
+            self.device.tap.assert_called_once_with(951, 659)
 
     def test_already_boosted_only_opens_game(self):
         self.package, self.activity = UU, DETAIL

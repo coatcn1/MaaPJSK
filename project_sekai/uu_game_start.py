@@ -241,6 +241,42 @@ class UuGameStart:
             return action
         return None
 
+    def launched_game_pid(self):
+        # 进程号只用于关联这一次异常退出。缺少它时，仍可照常检查标题和主页。
+        try:
+            pid = self.login.query("pidof com.sega.pjsekai").strip()
+        except InterruptedError:
+            raise
+        except (OSError, RuntimeError):
+            return None
+        return pid if re.fullmatch(r"[1-9]\d*", pid) else None
+
+    def confirmed_update_exit(self, pid):
+        # Android 更新依赖包时也会把退出标成 USER REQUESTED。只认本次主进程的安装中断，
+        # 不把旧记录、WebView 退出、用户关闭游戏或短暂失焦当成重启许可。
+        if self.focus() != (UU, "BoostDetailActivity2"):
+            return False
+        query = self.login.query
+        exited = 'pidof com.sega.pjsekai >/dev/null 2>&1; echo $?'
+        if query(exited).strip() != "1":
+            return False
+        history = query("dumpsys activity exit-info com.sega.pjsekai | head -c 16384")
+        for record in history.split("ApplicationExitInfo #")[1:]:
+            fields = dict(line.strip().split("=", 1) for line in record.splitlines() if "=" in line)
+            if fields.get("process") == GAME:
+                if (fields.get("pid") != pid or not re.fullmatch(
+                        r"stop [\w.]+ due to installPackageLI", fields.get("description", ""))):
+                    return False
+                break
+        else:
+            return False
+        action = self.observe()
+        if not action or action[0] != "open" or not self.acceleration_active():
+            return False
+        self.login.pause(.35)
+        return (self.observe() == action and query(exited).strip() == "1"
+                and self.focus() == (UU, "BoostDetailActivity2"))
+
     def check_start(self):
         self.login.check_stop()
         density = re.findall(r"(?:Physical|Override) density: (\d+)", self._read(lambda: self.device.checked_shell("wm density")))
@@ -310,6 +346,6 @@ class UuGameStart:
         while login.clock() < deadline:
             if self.focus()[0] == GAME:
                 login.check_stop()
-                return login.run(wait_for_home=True)
+                return login.run(wait_for_home=True, uu_start=self)
             login.pause(.4)
         raise TimeoutError("UU 已打开游戏，但未确认日服游戏进入前台")
