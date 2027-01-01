@@ -365,7 +365,7 @@ Replace-Once $processor 'TryRunTasksAsync\(MaaTasker, task.Entry, task.Param, to
 Replace-Once $processor 'async private Task TryRunTasksAsync\(MaaTasker\? maa, string\? task, string\? param, CancellationToken token\)' 'async private Task TryRunTasksAsync(MaaTasker? maa, string? task, string? param, CancellationToken token, MaaPjskFailureSummary? failureSummary)'
 Replace-Once $processor '(var job = maa.AppendTask\(task, param \?\? "\{\}"\);)' @'
 token.ThrowIfCancellationRequested();
-        if (task is "SoloChartLive" or "CooperativeChartLive" or "FiveVsFiveChartLive")
+        if (MaaPjskFailureSummary.ModeFor(task) is not null)
         {
             if (failureSummary is null) throw new InvalidOperationException("谱面任务缺少本次执行身份，拒绝开始。");
             param = failureSummary.Prepare(task, param);

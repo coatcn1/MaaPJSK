@@ -70,11 +70,11 @@
                             </ComboBox>
                         </Grid>
                         <Grid ColumnDefinitions="*,Auto">
-                            <TextBlock Text="生命归零后重试（次）" />
+                            <TextBlock Text="演出失败重试（次）" />
                             <TextBox Grid.Column="1" Text="{Binding RetryCountText, Mode=TwoWay}"
                                      AutomationProperties.Name="重试次数" Watermark="0 至 99" />
                         </Grid>
-                        <TextBlock Classes="hint" Text="仅单人和协力，整次任务共用次数。填 0 关闭。" />
+                        <TextBlock Classes="hint" Text="单人和挑战在开场失败或生命归零后重试，协力仅限生命归零。每项任务共用次数，填 0 关闭。" />
                     </StackPanel>
                 </TabItem>
                 <TabItem Header="校准与微调">

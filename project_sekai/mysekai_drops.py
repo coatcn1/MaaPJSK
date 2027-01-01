@@ -155,6 +155,9 @@ def _gold_core(middle, coverage):
     # 木桥缝隙、崖边和沙滩光斑也会呈现金边白芯。按芯内各通道的相对差值找蓝色图案，
     # 彩虹天气下亮芯的绿色可强于蓝色，这时改看青色图案和完整的金色光晕。
     blue, green, red = middle.T
+    # 夕照沙地能给方向箭头围出一圈金边，箭头内部整片偏粉，缺少物品的蓝芯。
+    if np.mean(red-green > 24) > .75:
+        return False
     if np.mean((blue-red > 30) & (blue-green > 9)) >= .35:
         return True
     return coverage >= .75 and np.mean(blue-red > 19) >= .45
@@ -201,6 +204,38 @@ def _solid_items(scene, blue, green, red):
         cx, cy = int(x+w//2), int(y+h//2)
         if _clear_item_position(cx, cy) and _item_ring(scene, cx, cy, solid=True):
             yield Target(cx*2, cy*2+7, .89)
+
+
+def _dim_orbs(scene, *, loose):
+    # 雨夜的蓝芯和金边会同时变暗。按相对色差找内外两层，再沿圆周复核，
+    # 避免把成片蓝花、空心采集堆和短暂出现的金色粒子当成已经掉落的物品。
+    b, g, r = cv2.split(scene)
+    core = ((cv2.inRange(scene, (149, 80, 62), (226, 173, 178)) > 0)
+            & (cv2.subtract(b, g) > 32) & (cv2.subtract(b, r) > 32))
+    mass = cv2.blur(core.astype(np.float32), (15, 15))
+    if mass.max() < .39:
+        return
+    weight = cv2.GaussianBlur(mass, (9, 9), 2.)
+    peaks = (mass > .39) & (weight == cv2.dilate(weight, np.ones((19, 19), np.uint8)))
+    for x0, y0, w, h, _ in cv2.connectedComponentsWithStats(peaks.astype(np.uint8))[2][1:]:
+        x, y = int(x0+w//2), int(y0+h//2)
+        # 松杆后的局部拾取可以看帽檐旁边，巡路中的遗留物仍须避开人物。
+        if not _clear_item_position(x, y) and (loose or not (278 <= x <= 362 and 122 <= y <= 222)):
+            continue
+        dy, dx = _arcs(.94 if y < 150 else .985)
+        blue, green, red = scene[y+dy, x+dx].astype(np.int16).transpose(2, 0, 1)
+        # 金圈随动画向外扩散，内侧蓝芯的边界基本不动。
+        gold = (red-blue > 10) & (red-green > 7) & (red > 108)
+        contrast = blue[3:10].max(axis=0) - blue[11:18].min(axis=0)
+        edge = red[10:26].max(axis=0) - red[26:33].min(axis=0)
+        small = (gold[10:26].sum(axis=0) >= 2) & (contrast > 54) & (edge > 17)
+        # 大光圈的蓝芯与外弧之间有一道暗带。取整段平均亮度，排除树冠透过帽顶的斑点。
+        outer = blue[22:32].max(axis=0)
+        band = blue[3:10].mean(axis=0) - blue[11:19].mean(axis=0)
+        large = ((outer > 158) & (outer-blue[32:].min(axis=0) > 29) & (red[2:10].max(axis=0) > 135)
+                 & (band > 19) & (green[32:].min(axis=0) < 132))
+        if small.mean() > .45 or large.mean() > .60:
+            yield Target(x*2, y*2+7, .90)
 
 
 def _gold_orbs(scene, *, companions=()):
@@ -292,6 +327,7 @@ def loose_drops(frame):
         if contrast > 36:
             result.append(Target(cx*2, cy*2+7, .9))
     result.extend(_gold_orbs(scene))
+    result.extend(_dim_orbs(scene, loose=True))
     result.extend(_bubbles(scene))
     return _distinct(result)
 
@@ -322,5 +358,6 @@ def overhead_drops(frame):
             result.append(Target(cx, cy+7, float(score[j, i])))
     bubbles = list(_bubbles(scene))
     result.extend(_gold_orbs(scene, companions=bubbles))
+    result.extend(_dim_orbs(scene, loose=False))
     result.extend(bubbles)
     return _distinct(result)

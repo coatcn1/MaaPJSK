@@ -350,10 +350,12 @@ class VisionTests(unittest.TestCase):
 
     def test_weather_changes_priority_without_disabling_any_site(self):
         sites = set(SITES) - {"garden"}
-        for weather in ("流星群", "曇り", "雨", "雨の夜", None):
+        for weather, first in (("流星群", "flowers"), ("水中", "flowers"), ("雷", "flowers"),
+                               ("晴れ", "ruins"), ("夕焼け", "ruins"), ("曇り", "beach"), ("雨", "meadow"),
+                               ("雨の夜", "meadow"), (None, "beach")):
             order = field_order(weather)
             self.assertEqual(set(order), sites)
-            self.assertEqual(order[0], "meadow" if weather in ("雨", "雨の夜") else "beach")
+            self.assertEqual(order[0], first)
 
     def test_weather_icon_noise_does_not_create_a_new_forecast(self):
         pages = MySekaiPages(None, Mock())
@@ -370,6 +372,12 @@ class VisionTests(unittest.TestCase):
         ]:
             pages = MySekaiPages(None, Mock())
             pages.ocr.read.side_effect = [Reading("雨", .64), second, third]
+            self.assertEqual(pages.weather(None), expected)
+
+    def test_evening_icon_needs_an_independent_english_reading_when_uncertain(self):
+        for label, expected in (("EVENING", "夕焼け"), ("EVENINO", None), ("RAIN", None)):
+            pages = MySekaiPages(None, Mock())
+            pages.ocr.read.side_effect = [Reading("😊夕焼け", .82), Reading("夕焼け", .96), Reading(label, .97)]
             self.assertEqual(pages.weather(None), expected)
 
     def test_empty_ring_requires_cyan_ellipse_and_clear_interior(self):

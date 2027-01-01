@@ -9,13 +9,24 @@ from project_sekai.failure_summary import FailureSummary, attach_failure_summary
 
 
 class FailureSummaryTests(unittest.TestCase):
-    def seed(self, root, summary_id='b' * 32, execution_id='a' * 32):
+    def seed(self, root, summary_id='b' * 32, execution_id='a' * 32, mode='solo'):
         parameters = {'execution_id': execution_id, 'summary_id': summary_id}
         path = root / 'config/play-failure-summaries' / (summary_id + '.json')
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({'schema_version': 1, **parameters, 'mode': 'solo',
+        path.write_text(json.dumps({'schema_version': 1, **parameters, 'mode': mode,
             'agent_attached': False, 'finalized': False, 'failure_count': 0, 'retries_used': 0}), encoding='utf-8')
         return parameters, path
+
+    def test_challenge_summary_is_scoped_to_its_own_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parameters, path = self.seed(root, mode='challenge')
+            with self.assertRaises(ValueError):
+                FailureSummary(root, parameters, 'solo', 1)
+            summary = attach_failure_summary(root, json.dumps(parameters), 'challenge', 1)
+            summary.finish('succeeded', counters={'failure_count': 1, 'retries_used': 1})
+            saved = json.loads(path.read_text(encoding='utf-8'))
+            self.assertEqual((saved['mode'], saved['failure_count'], saved['retries_used']), ('challenge', 1, 1))
 
     def test_disabled_diagnostics_still_persist_failure_and_stop_finalization(self):
         with tempfile.TemporaryDirectory() as directory:

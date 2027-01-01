@@ -681,6 +681,25 @@ class SettingsCalibrationTests(unittest.TestCase):
             self.assertEqual(profiles.load({'engine':'native'},'normal')['offset_ms'],-12)
             self.assertIsNone(profiles.load({'engine':'another-device'},'normal'))
 
+    def test_calibration_compares_both_openings_when_preparation_was_unreadable(self):
+        for actual in (730, 115):
+            with self.subTest(actual=actual), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                reports = [good_report(), good_report()]
+                for report, number in zip(reports, (730, actual)):
+                    report["final_identity"] = {"song_id": number}
+                    del report["preparation_identity"]
+                workflow = SimpleNamespace(log=lambda _: None, run=lambda *args, **kwargs: [reports.pop(0)],
+                                           stop_requested=lambda: False)
+                profiles = CalibrationProfiles(root / "profiles")
+                runner = CalibrationRunner(workflow, profiles, {}, PerformanceSettings(), root / "sessions")
+                if actual == 730:
+                    self.assertEqual(runner.run("normal", "random")["status"], "accepted")
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "歌曲不同"):
+                        runner.run("normal", "random")
+                    self.assertIsNone(profiles.load({}, "normal"))
+
     def test_new_environment_calibration_keeps_negative_manual_offset(self):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory); calls=[]

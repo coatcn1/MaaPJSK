@@ -86,10 +86,11 @@ class ChallengeConfigTests(unittest.TestCase):
             self.assertTrue(self.action.run(self.context, argument({})))
         self.assertEqual(create.call_args.kwargs["challenge"], {
             "team": "VirtualSinger", "character": "初音ミク", "reward": "crystal"})
-        attach.assert_not_called()
+        self.assertEqual(attach.call_args.args[-2:], ("challenge", 7))
+        self.assertEqual(create.return_value.failure_retry_changed, attach.return_value.update)
         args, kwargs = create.return_value.run.call_args
         self.assertEqual(args, (1, "append", "specified", -51))
-        self.assertEqual(kwargs["play_failure_retry_count"], 0)
+        self.assertEqual(kwargs["play_failure_retry_count"], 7)
         self.assertEqual(kwargs["recovery_mode"], "off")
         self.assertEqual(kwargs["bonus_consumption"], 0)
         self.assertEqual(kwargs["tap_feedback_initial_step_ms"], 45)
@@ -113,7 +114,8 @@ class ChallengeConfigTests(unittest.TestCase):
         def cancel():
             self.context.tasker.stopping = True
             return False
-        with patch.object(agent, "load_performance"), patch.object(agent, "create_workflow") as create:
+        with patch.object(agent, "load_performance", return_value=SimpleNamespace(play_failure_retry_count=0)), \
+                patch.object(agent, "create_workflow") as create:
             create.return_value.check_daily.side_effect = cancel
             self.assertFalse(self.action.run(self.context, argument({})))
         create.return_value.run.assert_not_called()
@@ -167,6 +169,21 @@ class ChallengeNavigationTests(unittest.TestCase):
         live.navigator.tap.assert_called_once_with(1194, 649, "主页 Live")
         self.assertEqual(live.navigator.return_to_home.call_count, 2)
         self.assertIn("跳过", live.log.call_args.args[0])
+
+    def test_retry_ignores_stale_daily_check_and_reads_new_menu_before_another_entry(self):
+        live = self.live
+        live._daily_ready = True
+        live.navigator.wait_stable_live_menu.return_value = live.screenshot.return_value = self.frame
+        live.ocr.read.return_value = Reading("チャレンジライブ", .99)
+        self.assertFalse(live.prepare_retry())
+        live.navigator.tap.assert_called_once_with(1194, 649, "主页 Live")
+        self.assertEqual(live.navigator.return_to_home.call_count, 2)
+        self.assertFalse(live._daily_ready)
+        self.frame[343:368, 886:911] = (143, 90, 250)
+        self.assertTrue(live.prepare_retry())
+        self.assertEqual(live.navigator.wait_stable_live_menu.call_count, 2)
+        self.assertEqual(live.screenshot.call_count, 2)
+        self.assertEqual(live.navigator.tap.call_args.args, (756, 390, "挑战演出"))
 
     def test_changing_daily_marker_or_menu_conflict_never_enters(self):
         live = self.live
@@ -235,10 +252,10 @@ class ChallengeNavigationTests(unittest.TestCase):
             live.check_daily()
         live.navigator.return_to_home.assert_called_with(max_backs=0)
 
-    def test_refuse_extra_rounds_consumption_retry_and_bad_song_before_input(self):
+    def test_refuse_extra_rounds_consumption_invalid_retry_and_bad_song_before_input(self):
         live = self.live
         for count, options in [(2, {}), (1, {"bonus_consumption": 1}), (1, {"recovery_mode": "small"}),
-                               (1, {"play_failure_retry_count": 1})]:
+                               (1, {"play_failure_retry_count": 100}), (1, {"play_failure_retry_count": True})]:
             with self.assertRaises(ValueError):
                 live.run(count, "easy", "current", **options)
         live.repository = SimpleNamespace(songs={})

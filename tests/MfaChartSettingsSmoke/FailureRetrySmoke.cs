@@ -101,8 +101,13 @@ internal static class FailureRetrySmoke
             var two = Seed(first);
             require(one != two, "同一 closure 重复 AppendTask 必须每次生成新的 summary 身份");
             require(first.Prepare("SoloChartLiveLog", "{}") == "{}", "嵌套日志不能覆盖真实演出身份");
-            foreach (var entry in new[] { "SoloChartCalibration", "ChallengeChartLive", "OneShotChartLive", "AutoLive" })
-                require(first.Prepare(entry, "{}") == "{}", "挑战、校准、一键和 AUTO 不接入死亡重试汇总");
+            var challenge = new MaaPjskFailureSummary(root);
+            require(MaaPjskFailureSummary.ModeFor("ChallengeChartLive") == "challenge", "实际任务队列必须识别挑战演出");
+            var run = JObject.Parse(challenge.Prepare("ChallengeChartLive", "{}")!)["ChallengeChartLiveRun"]!["custom_action_param"]!;
+            require(run.Value<string>("execution_id") == challenge.ExecutionId
+                && challenge.Claim("STOPPED").Single().Content.Contains("挑战演出"), "挑战应向独立节点传入执行身份并单独汇总");
+            foreach (var entry in new[] { "SoloChartCalibration", "OneShotChartLive", "AutoLive" })
+                require(first.Prepare(entry, "{}") == "{}", "校准、一键和 AUTO 不接入失败重试汇总");
             var notices = first.Claim("STOPPED");
             require(notices.Count == 2 && notices.All(notice => notice.Content.Contains("累计失败：2 次")), "两个真实 run 应各保留累计失败");
             require(!File.Exists(Path.Combine(root, "config", "play-failure-summaries", one + ".json"))

@@ -8,6 +8,7 @@ import numpy as np
 from .live_end import LIFE_HUD_AREA, blank_transition
 from .challenge_rewards import ChallengeRewards, REWARD_MODES
 from .device import navigation_read
+from .failure_retry import validate_retry_count
 from .navigator import ENTRY_RESTART_AFTER, request_live_entry
 from .solo_live import DIFFICULTY_POINTS, SoloLive, is_light_mode
 from .song_identity import normalize_title
@@ -273,14 +274,21 @@ class ChallengeLive(SoloLive):
         frame = self.wait_preparation()
         if self._auto_state(frame) or not is_light_mode(self.ocr.read(frame, (43, 647, 153, 685))):
             raise RuntimeError("挑战演出开演前 AUTO 或背景状态发生变化")
-        actual = self.matcher.match(frame, identity.difficulty, "prepare")
-        if actual.song_id != identity.song_id:
+        difficulty = identity.difficulty if identity is not None else self.last_report["requested_difficulty"]
+        actual = self.match_before_opening(frame, difficulty, "prepare", "ready")
+        if actual is not None and identity is not None and actual.song_id != identity.song_id:
             raise RuntimeError("挑战演出开演前歌曲发生变化")
+        return actual
 
     def start(self, chart, identity, report, directory, **kwargs):
         def ready():
-            self.confirm_ready(identity)
+            actual = self.confirm_ready(identity)
+            if identity is None and actual is not None:
+                # 此时才确认的歌曲也在开演前校验本地谱面，后续最终封面仍须与其一致。
+                report["ready_identity"] = actual.to_dict()
+                kwargs["on_final_identity"](actual)
             self.navigator.tap(1013, 563, "开始挑战演出")
+            return actual
 
         return super().start(chart, identity, report, directory, ready_action=ready, **kwargs)
 
@@ -288,10 +296,16 @@ class ChallengeLive(SoloLive):
         rewards = ChallengeRewards(self, report, directory, self.reward)
         return super().collect(report, directory, handle_overlay=rewards.handle)
 
+    def prepare_retry(self):
+        # 失败退出后仍以游戏当前的提示为准，不能继承首次进入时的可用状态。
+        self._daily_ready = False
+        return self.enter_challenge()
+
     def run(self, count, difficulty, song_mode, offset_ms=0, *, bonus_consumption=0, recovery_mode="off",
             play_failure_retry_count=0, song_name=None, **kwargs):
-        if count != 1 or play_failure_retry_count != 0 or recovery_mode != "off" or bonus_consumption != 0:
-            raise ValueError("挑战演出仅限一曲，不设置体力、不用药、不自动重试")
+        validate_retry_count(play_failure_retry_count)
+        if count != 1 or recovery_mode != "off" or bonus_consumption != 0:
+            raise ValueError("挑战演出每日完成一曲，不设置体力、不用药")
         if difficulty not in {*DIFFICULTY_POINTS, "append"} or song_mode not in {"current", "random", "specified"}:
             raise ValueError("挑战演出选曲或难度无效")
         if song_mode == "specified":
@@ -299,4 +313,5 @@ class ChallengeLive(SoloLive):
         self.performed_rounds = self.completed_rounds = 0
         if not self.enter_challenge():
             return []
-        return super().run(1, difficulty, song_mode, offset_ms, bonus_consumption=0, song_name=song_name, **kwargs)
+        return super().run(1, difficulty, song_mode, offset_ms, bonus_consumption=0, song_name=song_name,
+                           play_failure_retry_count=play_failure_retry_count, **kwargs)

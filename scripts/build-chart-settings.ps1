@@ -306,6 +306,7 @@ var result = default(GcResult);
 # 真实队列和停止回调都必须连到同一作用域桥，不能只编译出一个未被调用的弹窗工具。
 $patchedProcessor = [IO.File]::ReadAllText($processorPath)
 foreach ($contract in @(
+    'if (MaaPjskFailureSummary.ModeFor(task) is not null)',
     'failureSummary.Prepare(task, param)',
     'HandleStopResult(status, stopResult, onlyStart, action, isUpdateRelated, failureSummary)',
     'private void ExecuteStopCore(bool finished, Func<Task> stopAction, MaaPjskFailureSummary? failureSummary)',

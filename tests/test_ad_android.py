@@ -2,9 +2,10 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import test_ad_rewards as fixtures
+from project_sekai import ad_android
 from project_sekai.ad_android import APPLOVIN, Activity, ad_focus, read_native_layer, return_command, task_pair
 from project_sekai.ad_controls import read_window, web_overlay_control
 from project_sekai.ad_playback import MIN_PLAYBACK, PLAYER_ACTIVITIES, SWITCH_AFTER, WATCH_LIMIT, is_player
@@ -98,6 +99,87 @@ class AndroidAdTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "不会接管"):
                 task.run()
             self.assertEqual((device.screenshots, device.events), (0, []))
+
+    def test_unity_busy_webview_rechecks_the_same_active_window_before_close(self):
+        for case in ("close", "timer", "unavailable", "broken", "focus", "stop", "late", "unbuilt", "other"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                task, device, clock = self.setup_task(directory)
+                if case != "other":
+                    device.live_activity = "FullScreenWebViewDisplay"
+                shell, tap = device.checked_shell, device.tap
+                full, active, clicks = [], [], []
+                close = fixtures._window(fixtures._node("Close"))
+
+                def hierarchy():
+                    full.append(clock.now)
+                    if len(full) == 1:
+                        return unity_card(progress="50")
+                    if case == "timer" and len(full) > 3:
+                        return fixtures._window(fixtures._node("5s", clickable="false"))
+                    if len(full) <= 3:
+                        clock.now += 4.
+                        return None
+                    return close
+
+                def request(command):
+                    if command == "dumpsys window":
+                        return shell(command).replace(GAME + "/.FullScreenWebViewDisplay", GAME + "/" + UNITY_WEB)
+                    self.assertEqual(command, "active")
+                    self.assertEqual(len(full), 3)
+                    self.assertGreaterEqual(clock.now, MIN_PLAYBACK)
+                    active.append(clock.now)
+                    if len(active) == 2:
+                        if case == "unavailable":
+                            return "MAAPJSK_UI_PENDING\n"
+                        if case == "broken":
+                            return "<hierarchy>"
+                        if case == "timer":
+                            return fixtures._window(fixtures._node("5s", clickable="false"))
+                    if len(active) == 3:
+                        if case == "focus":
+                            device.window = "other.app/.OtherActivity"
+                        if case == "stop":
+                            task.stop_requested = lambda: True
+                        if case == "late":
+                            clock.now += WATCH_LIMIT
+                    return close
+
+                def send(x, y):
+                    if device.state == "unknown":
+                        clicks.append((len(full), len(active)))
+                    tap(x, y)
+
+                device.ad_hierarchy, device.checked_shell, device.tap = hierarchy, request, send
+                with patch("project_sekai.ad_playback.active_window_command",
+                           return_value=None if case == "unbuilt" else "active"):
+                    if case in ("timer", "focus", "stop", "late"):
+                        with self.assertRaises((TimeoutError, RuntimeError, InterruptedError)):
+                            task.run()
+                        self.assertFalse(clicks)
+                    else:
+                        report = task.run()
+                        self.assertEqual(report["normal_returns"], 1)
+                        self.assertEqual(report["ads"][0]["controls"][0]["method"],
+                                         "active_window" if case == "close" else "uiautomator")
+                        self.assertEqual(clicks, [(3, 3)] if case == "close" else
+                                         [(6, 0 if case in ("unbuilt", "other") else 2)])
+                self.assertEqual(device.starts, 1)
+                self.assertFalse(any(event[0] == "back" for event in device.events))
+
+    def test_active_window_reader_requires_pinned_code_and_cleans_up_each_dump(self):
+        import hashlib
+        with patch.object(Path, "read_bytes", side_effect=FileNotFoundError):
+            self.assertIsNone(ad_android.active_window_command())
+        with patch.object(Path, "read_bytes", return_value=b"invalid"):
+            self.assertIsNone(ad_android.active_window_command())
+            with patch.object(ad_android, "AD_WINDOW_SHA256", hashlib.sha256(b"invalid").hexdigest()):
+                first, second = ad_android.active_window_command(), ad_android.active_window_command()
+        self.assertNotEqual(first, second)
+        self.assertRegex(first, r"umask 077; d=/data/local/tmp/maapjsk_ad_[a-f0-9]{32};")
+        self.assertIn('rm -f "$d/window.dex" "$d/view.xml"; rmdir "$d"', first)
+        self.assertIn("timeout 4 app_process /system/bin AdWindowDump", first)
+        self.assertIn('head -c 262145 "$d/view.xml"', first)
+        self.assertNotRegex(first, r"input |setprop |screencap|am start|force-stop|pm install")
 
     def test_unity_store_requires_completed_progress_and_the_original_full_layout(self):
         player = "sdk:" + UNITY_WEB
@@ -512,6 +594,41 @@ class AndroidAdTests(unittest.TestCase):
                     self.assertEqual(report["ads"][0]["status"], "returned_via_activity")
                     self.assertTrue(report["activity_return"]["rewards_confirmed"])
                     self.assertEqual(report["recovered_returns"], 1)
+
+    def test_stalled_player_returns_to_incomplete_notice_then_checks_list_without_replaying(self):
+        with tempfile.TemporaryDirectory() as directory:
+            task, device, commands = self.stalled_task(directory, "busy")
+            shell, tap = device.checked_shell, device.tap
+            clicks = []
+
+            def request(command):
+                result = shell(command)
+                if command != "dumpsys window":
+                    device.state = "watch_incomplete"
+                return result
+
+            def send(x, y):
+                if (x, y) == (640, 424):
+                    self.assertTrue(task.report["activity_return"]["original_game_confirmed"])
+                    self.assertEqual(task.report["recovered_returns"], 0)
+                    self.assertEqual(device.state, "watch_incomplete")
+                    clicks.append(task.clock())
+                    device.state = "rewards"
+                    return
+                tap(x, y)
+
+            device.checked_shell, device.tap = request, send
+            report = task.run()
+            attempt = report["ads"][0]
+            self.assertEqual((len(commands), len(clicks), device.starts), (1, 1, 1))
+            self.assertEqual((report["normal_returns"], report["recovered_returns"]), (0, 1))
+            self.assertEqual((attempt["status"], attempt["game_return_state"]), ("returned_via_activity", "rewards"))
+            self.assertTrue(attempt["reward_denied"])
+            self.assertEqual(attempt["incomplete_notice_requests"], 1)
+            self.assertIsNone(report["rewards_claimed"])
+            self.assertIsNone(report["daily_exhausted"])
+            self.assertFalse(attempt["controls"])
+            self.assertFalse(any(event[0] == "back" for event in device.events))
 
     def test_return_command_rejects_incomplete_evidence_and_never_repeats_on_failure_or_second_ad(self):
         for mode in ("no_owner", "countdown", "compressed_timer", "ambiguous", "foreign", "changed", "stop", "late", "dialog",
