@@ -18,9 +18,11 @@ public static class MaaPjskFirstLiveSync
     public static bool NeedsSync(IEnumerable<string?> entries)
     {
         lock (MaaPjskMaintenance.Sync)
-            return !_completed && System.Linq.Enumerable.Any(entries, IsLiveEntry);
+            return !_completed && System.Linq.Enumerable.Any(entries, IsChartEntry);
     }
-    public static bool IsLiveEntry(string? entry) => entry is "AutoLive" or "SoloChartLive" or "ChallengeChartLive"
+    // 游戏内 AUTO 仍须检查任务结果，但不使用本地谱面，也不消耗首次同步机会。
+    public static bool IsLiveEntry(string? entry) => entry is "AutoLive" || IsChartEntry(entry);
+    private static bool IsChartEntry(string? entry) => entry is "SoloChartLive" or "ChallengeChartLive"
         or "CooperativeChartLive" or "FiveVsFiveChartLive" or "OneShotChartLive" or "SoloChartCalibration";
     public static async Task PrepareAsync(CancellationToken token, MaaProcessor? owner = null)
     {

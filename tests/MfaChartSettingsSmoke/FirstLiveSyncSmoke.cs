@@ -35,9 +35,12 @@ internal static partial class Program
     private static void CheckFirstLiveSync(string python, string fixture, string modePath,
         List<ISukiDialog> dialogs, ISukiDialogManager manager, Action capturePrompt)
     {
-        string[] entries = ["AutoLive", "SoloChartLive", "ChallengeChartLive", "CooperativeChartLive", "FiveVsFiveChartLive", "OneShotChartLive", "SoloChartCalibration"];
-        Require(entries.All(entry => MaaPjskFirstLiveSync.NeedsSync([entry])), "所有演出入口均须首次同步");
-        Require(!MaaPjskFirstLiveSync.NeedsSync(["UuGameStart", "ReturnHome", "VirtualLive", "MySekai", "AdRewards", "MuMuShutdown", "Connection", "CheckUpdate", null])
+        string[] entries = ["SoloChartLive", "ChallengeChartLive", "CooperativeChartLive", "FiveVsFiveChartLive", "OneShotChartLive", "SoloChartCalibration"];
+        Require(MaaPjskFirstLiveSync.IsLiveEntry("AutoLive") && !MaaPjskFirstLiveSync.NeedsSync(["AutoLive"]),
+            "游戏内 AUTO 保留任务结果检查，不依赖曲库");
+        Require(entries.All(entry => MaaPjskFirstLiveSync.NeedsSync([entry])
+            && MaaPjskFirstLiveSync.NeedsSync(["AutoLive", entry])), "队列包含任一谱面任务才需要首次同步");
+        Require(!MaaPjskFirstLiveSync.NeedsSync(["UuGameStart", "ReturnHome", "AutoLive", "VirtualLive", "MySekai", "AdRewards", "MuMuShutdown", "Connection", "CheckUpdate", null])
             && !MaaPjskFirstLiveSync.NeedsSync([]), "广告、连接、更新和空队列不触发首次同步");
         var queue = new List<MaaProcessor.NodeAndParam>
         {

@@ -27,7 +27,7 @@
 
 1. 从 [Releases](https://github.com/coatcn1/MaaPJSK/releases) 下载完整 Windows x64 ZIP，完整解压。
 2. 双击 `MaaPJSK.cmd`，等待首次运行环境准备完成。
-3. 在 MFA 中连接自己的 MuMu，在「谱面管理」同步曲库。
+3. 在 MFA 中连接自己的 MuMu。游戏内 AUTO 无需曲库，首次启动谱面任务时会自动同步。
 4. 在「演奏设置」确认引擎、偏移和体力，再选择任务、难度与次数，手动开始。
 
 完整包包含运行环境，无需额外安装 Python 或 .NET。安装与更新见 [Windows 运行包](docs/release-package.md)，任务配置见[使用指南](docs/usage.md)。
