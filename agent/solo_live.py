@@ -178,10 +178,15 @@ class ProjectSekaiSoloLive(CustomAction):
                 raise ValueError(f"{self.label}任务配置不完整")
             root = Path(__file__).resolve().parents[1]
             performance = load_performance(root)
+            retry_limit = getattr(performance, 'play_failure_retry_count', 0)
             if self.challenge:
                 validate_character(settings["team"], settings["character"])
                 settings.update(count=1, recovery_mode="off")
-                retry_limit = 0
+            summary = attach_failure_summary(root, getattr(argv, 'custom_action_param', ''),
+                                             'challenge' if self.challenge else 'solo', retry_limit)
+            if summary is not None:
+                summary.update({'target_rounds': settings['count']})
+            if self.challenge:
                 workflow = create_workflow(context, root, challenge={
                     "team": settings["team"], "character": settings["character"], "reward": settings["reward"]})
                 # 当天没有挑战机会时无需校准配置或指定曲目，不应让这些检查阻断后面的任务。
@@ -189,13 +194,9 @@ class ProjectSekaiSoloLive(CustomAction):
                     outcome = 'stopped' if context.tasker.stopping else 'succeeded'
                     return outcome == 'succeeded'
             else:
-                retry_limit = getattr(performance, 'play_failure_retry_count', 0)
-                summary = attach_failure_summary(root, getattr(argv, 'custom_action_param', ''), 'solo', retry_limit)
-                if summary is not None:
-                    summary.update({'target_rounds': settings['count']})
                 workflow = create_workflow(context, root)
-                if summary is not None:
-                    workflow.failure_retry_changed = summary.update
+            if summary is not None:
+                workflow.failure_retry_changed = summary.update
             profile = None
             if performance.engine == "native" and performance.use_calibration_profile:
                 environment = environment_signature(workflow.device)
@@ -206,7 +207,8 @@ class ProjectSekaiSoloLive(CustomAction):
             tap_options = tap_feedback_options(performance)
             feedback_status = f"开（首次 {tap_options['tap_feedback_initial_step_ms']} ms）" if tap_options else "关"
             visible_log(context, f"演奏设置：{performance.engine}；实际触控偏移 {offset} ms；"
-                        f"{'已加载校准配置' if profile else '使用手动偏移'}；判定反馈微调：{feedback_status}")
+                        f"{'已加载校准配置' if profile else '使用手动偏移'}；判定反馈微调：{feedback_status}；"
+                        f"演出失败重试 {retry_limit} 次")
             workflow.run(settings["count"], settings["difficulty"], settings["song_mode"], offset,
                          bonus_consumption=0 if self.challenge else performance.bonus_consumption,
                          recovery_mode=settings["recovery_mode"],

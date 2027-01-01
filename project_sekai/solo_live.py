@@ -1056,7 +1056,9 @@ class SoloLive:
                     print(f"开场身份已确认：{candidate.song_id} {candidate.title} {candidate.difficulty.upper()}", flush=True)
                 if final is None:
                     if not wait_for_opening and self.navigator.match(frame, "playing")[0] >= self.navigator.threshold:
-                        raise RuntimeError(f"两个识别阶段均未确认歌曲，未派发谱面输入：{last_error}")
+                        reason = "两个识别阶段均未确认歌曲" if identity is None else "未确认开场歌曲和难度"
+                        report["startup_failure"] = "identity"
+                        raise RuntimeError(f"{reason}，未派发谱面输入：{last_error}")
                     self.pause(.02)
                     continue
             if hud_playing or self.navigator.match(frame, "playing")[0] >= self.navigator.threshold:
@@ -1066,7 +1068,9 @@ class SoloLive:
                     del captured_frames[1]
                 try:
                     epoch = anchor.observe(frame, captured_at, capture_seconds=time.perf_counter() - before)
-                except Exception:
+                except Exception as error:
+                    if isinstance(error, RuntimeError):
+                        report["startup_failure"] = "anchor"
                     update_anchor_attempt(failed=True)
                     save_anchor_frames()
                     raise
@@ -1094,6 +1098,7 @@ class SoloLive:
                         try:
                             confirm_native_startup_margin(epoch, first_time, frozen_offset_ms, report)
                         except RuntimeError:
+                            report["startup_failure"] = "handoff"
                             anchor.failure_reason = "native_start_handoff_margin"
                             update_anchor_attempt(failed=True)
                             raise
@@ -1108,6 +1113,7 @@ class SoloLive:
         save_anchor_frames()
         if wait_for_opening and final is None:
             raise TimeoutError(f"等待最终歌曲封面超过 {opening_timeout} 秒，未派发谱面输入：{last_error}")
+        report["startup_failure"] = "identity" if final is None else "anchor"
         raise RuntimeError(f"开场封面或第一音锚点未确认，未派发谱面输入：{last_error}")
 
     def save_opening_evidence(self, report, directory):
@@ -1948,6 +1954,10 @@ class SoloLive:
             self.pause(.8)
         raise TimeoutError("结算返回超时")
 
+    def prepare_retry(self):
+        # 普通单人从主页照常选曲，挑战须先回到选人页并复核每日资格。
+        return True
+
     def run(self, count: int, difficulty: str, song_mode: str, offset_ms: int = 0, *,
             bonus_consumption: str | int = "current", recovery_mode: str = "off", recovery_count: int = 1,
             engine: str = "legacy", latency_offsets: dict | None = None, calibration_profile: dict | None = None,
@@ -2082,6 +2092,7 @@ class SoloLive:
                                     and report["playback"].get("executed_actions") == 0):
                                 # 清理也可能抛错，须在清理前冻结原零派发拒绝，禁止转入结算。
                                 startup_failed = True
+                                report["startup_failure"] = "handoff"
                                 report["playback_error"] = f"{type(startup_error).__name__}: {startup_error}"
                             raise
                         except LifeDepleted:
@@ -2204,6 +2215,13 @@ class SoloLive:
                         abort = report.setdefault("startup_abort", {})
                         abort.update(confirmed=False, status="cancelled" if report.get("cancelled") else "failed",
                                      error=f"{type(abort_error).__name__}: {abort_error}")
+                # 只处理本次明确的开场拒绝。设备异常、曲库错误或结算异常不能凭零输入推断可重试。
+                playback = report.get("playback", {})
+                opening_failed = (startup_failed and not report.get("death_confirmed")
+                                  and report.get("startup_failure") in {"identity", "anchor", "handoff"}
+                                  and playback.get("sent_actions") == 0 and playback.get("executed_actions") == 0)
+                if opening_failed and not report.get("cancelled") and release_finished(report):
+                    retry_budget.record_failure(attempt_id)
                 self.save_evidence(report, directory)
                 report["finished_at"] = datetime.now().astimezone().isoformat()
                 report['failure_retry'] = retry_budget.snapshot()
@@ -2222,17 +2240,26 @@ class SoloLive:
                 if runtime_error is not None:
                     raise runtime_error
                 raise InterruptedError('用户已停止单人演出')
-            if report.get('death_confirmed'):
-                exited = report.get('life_exit', {})
+            if report.get('death_confirmed') or opening_failed:
+                exited = report.get('startup_abort' if opening_failed else 'life_exit', {})
                 if (release_finished(report) and not report.get('release_error') and not report.get('exit_error')
+                        and not report.get('performance_completed') and not report.get('completed')
                         and exited.get('confirmed') is True and exited.get('page') == 'home'
-                        and retry_budget.reserve_retry(attempt_id)):
+                        and retry_budget.retries_used < retry_budget.limit):
+                    available = self.prepare_retry()
+                    if self.stop_requested():
+                        raise InterruptedError('用户已停止演出')
+                    if not available:
+                        return reports
+                    if not retry_budget.reserve_retry(attempt_id):
+                        raise runtime_error or RuntimeError('本局已经重试')
                     report['failure_retry'] = retry_budget.snapshot()
                     _write_json(directory / 'report.json', report)
-                    self.log(f'单人真实死亡已退出主页；累计失败 {retry_budget.failure_count} 次，'
+                    reason = '开场失败，未派发输入' if opening_failed else '生命归零'
+                    self.log(f'{self.task_label}{reason}，已安全退出；累计失败 {retry_budget.failure_count} 次，'
                              f'重试 {retry_budget.retries_used}/{retry_budget.limit}，继续剩余演出')
                     continue
-                raise runtime_error or LifeDepleted('单人真实死亡，本次不再重试')
+                raise runtime_error or LifeDepleted('生命归零，本次不再重试')
             if runtime_error is not None:
                 raise runtime_error
             self.performed_rounds += 1

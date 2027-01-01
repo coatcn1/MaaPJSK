@@ -123,6 +123,48 @@ class SoloTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, expected_error or ("原最终封面识别失败" if failure == "identity" else "原首音轨迹拒绝")):
                 workflow.run(8, "master", "random", engine=engine)
 
+    def test_two_native_opening_refusals_rebuild_player_only_after_confirmed_home(self):
+        for failure in ("identity", "anchor"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                workflow, state, frames, chart, first = self._startup_abort_workflow(failure)
+                workflow.report_root = Path(directory)
+                second = Mock()
+                second.report = dict(first.report)
+                def second_close():
+                    state.order.append("release")
+                    second.report.update(release_confirmed=True, release={"release_proof": "no-touch-possible-and-cleanup"})
+                second.close.side_effect = second_close
+                selected = workflow.select.return_value
+                def select(*args, **kwargs):
+                    if workflow.select.call_count > 1:
+                        self.assertEqual(state.page, "home")
+                        self.assertEqual(state.order, ["start", "release", "pause", "retire", "confirm"])
+                        state.page = "playing"
+                    return selected
+                workflow.select.side_effect = select
+                changes = []
+                workflow.failure_retry_changed = changes.append
+                with (patch.dict(os.environ, {"MAAPJSK_SOLO_STARTUP_ABORT_GUARD": "1"}),
+                      patch("project_sekai.diagnostics._disabled", True),
+                      patch("project_sekai.solo_live.time.perf_counter", side_effect=lambda: state.now),
+                      patch("project_sekai.solo_live.time.monotonic", side_effect=lambda: state.now),
+                      patch("project_sekai.solo_live.parse_sus", return_value=chart),
+                      patch("project_sekai.solo_live.compile_touches", return_value=[]),
+                      patch("project_sekai.native_player.NativePlayer", side_effect=[first, second]),
+                      patch("project_sekai.solo_live.StartAnchor.observe", side_effect=RuntimeError("原首音轨迹拒绝")),
+                      self.assertRaisesRegex(RuntimeError, "原最终封面识别失败|原首音轨迹拒绝")):
+                    workflow.run(1, "master", "random", engine="native", play_failure_retry_count=1)
+                self.assertEqual(state.order, ["start", "release", "pause", "retire", "confirm"] * 2)
+                self.assertEqual(changes[-1], {"retry_limit": 1, "failure_count": 2, "retries_used": 1})
+                self.assertEqual(workflow.last_report["startup_failure"], failure)
+                self.assertFalse(workflow.last_report["death_confirmed"])
+                self.assertEqual(workflow.performed_rounds, 0)
+                for player in (first, second):
+                    player.prepare.assert_called_once()
+                    player.play.assert_not_called()
+                    player.close.assert_called_once()
+                workflow.collect.assert_not_called()
+
     def test_startup_abort_guard_defaults_on_and_only_explicit_zero_disables(self):
         for value in (None, "", "0", "1", "true", "false", "other"):
             with self.subTest(value=value):
