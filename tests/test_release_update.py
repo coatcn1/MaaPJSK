@@ -308,6 +308,25 @@ class ReleaseUpdateTests(unittest.TestCase):
         self.assertNotIn("Get-FileHash", error)
         self.assertFalse((self.root / "runtime/python").exists())
 
+    def test_failed_build_cleans_only_its_staging_and_keeps_existing_assets(self):
+        output = Path(self.folder.name) / "assets"
+        output.mkdir()
+        existing = output / "MaaPJSK-v0.9.0-win-x64-update.zip.sha256"
+        existing.write_bytes(b"previous")
+        runtime = Path(self.folder.name) / "python.zip"
+        runtime.write_bytes(b"runtime")
+        with patch.object(release_package.subprocess, "check_output", side_effect=["", "a" * 40] * 2):
+            with self.assertRaisesRegex(ValueError, "不覆盖"):
+                release_package.build(self.root, self.root, runtime, output, "0.9.0")
+            with patch.object(release_package.subprocess, "run") as publish, self.assertRaisesRegex(ValueError, "自包含"):
+                release_package.build(self.root, None, runtime, output, "0.9.1")
+            publish.assert_called_once()
+            self.assertNotIn("psmodulepath", {k.lower() for k in publish.call_args.kwargs["env"]})
+            self.assertFalse(Path(publish.call_args.args[0][-1]).parent.exists())
+        self.assertEqual(list(output.iterdir()), [existing])
+        self.assertEqual(existing.read_bytes(), b"previous")
+        self.assertEqual(runtime.read_bytes(), b"runtime")
+
     def test_builder_exact_asset_names_and_excludes_supplied_user_state(self):
         source = Path(self.folder.name) / "source"
         mfa = Path(self.folder.name) / "publish"
@@ -367,12 +386,15 @@ class ReleaseUpdateTests(unittest.TestCase):
         with (patch.object(release_package.subprocess, "check_output", side_effect=["", "a" * 40]),
               patch.object(release_package, "MODEL_HASHES", model_hashes),
               patch("project_sekai.ad_android.AD_WINDOW_SHA256", hashlib.sha256(b"window-reader").hexdigest())):
-            target = release_package.build(source, mfa, runtime, output, "0.9.0")
+            full = release_package.build(source, mfa, runtime, output, "0.9.0")
         expected = {"MaaPJSK-v0.9.0-win-x64.zip", "MaaPJSK-v0.9.0-win-x64-update.zip"}
-        self.assertEqual({p.name for p in output.glob("*.zip")}, expected)
+        self.assertEqual({p.name for p in output.iterdir()}, expected | {name + ".sha256" for name in expected})
+        self.assertEqual(full, output / "MaaPJSK-v0.9.0-win-x64.zip")
+        target = Path(self.folder.name) / "extracted"
+        with zipfile.ZipFile(full) as package:
+            package.extractall(target)
         for name in expected:
-            self.assertTrue((output / (name + ".sha256")).is_file())
-        for name in expected:
+            release.verify_sidecar(output / name, output / (name + ".sha256"))
             with zipfile.ZipFile(output / name) as package:
                 self.assertEqual(package.read("resource/ad-window.dex"), b"window-reader")
                 self.assertNotIn("resource/probe.dex", package.namelist())

@@ -71,11 +71,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<项目完整路径>\script
 Python 逻辑先跑受影响测试。涉及任务入口、恢复、持久化、Native 或核心生命周期时执行完整回归；Native 改动先构建，MFA 页面另跑离屏检查。
 
 ```powershell
-& $pjskPython -X utf8 -m unittest discover -s tests -v
-dotnet run --project tests/DeviceGuardSmoke -c Release
-dotnet run --project tests/MuMuShutdownSmoke -c Release
-dotnet run --project tests/MfaChartSettingsSmoke/MfaChartSettingsSmoke.csproj -c Release -r win-x64 -- $pjskPython '.local/chart-settings/settings-offscreen.png'
+& $pjskPython -X utf8 -B -m unittest discover -s tests -v
 git diff --check
+```
+
+在构建设置页后按需运行以下离屏检查。可只保留涉及的测试名。编译输出和测试截图随临时目录自动清除。
+
+```powershell
+@'
+from pathlib import Path
+import subprocess, sys, tempfile
+
+with tempfile.TemporaryDirectory(dir=".local") as work:
+    for name in ("DeviceGuardSmoke", "MuMuShutdownSmoke", "MfaChartSettingsSmoke"):
+        cmd = ["dotnet", "run", "--project", "tests/" + name, "-c", "Release", "--artifacts-path", work]
+        if name == "MfaChartSettingsSmoke":
+            cmd += ["-r", "win-x64", "--", sys.executable, str(Path(work) / "settings-offscreen.png")]
+        subprocess.run(cmd, check=True)
+'@ | & $pjskPython -X utf8 -B -
 ```
 
 修改家园地图或巡路后，在仓库根目录运行 `& $pjskPython -X utf8 scripts/check_mysekai_routes.py`。默认按各区实测的镜头朝向估算地标可见范围。追加 `--yaw 0` 可统一朝向，`--json` 会输出路径和未覆盖点。该估算可用于比较路线，实际定位、碰撞和采集仍需实机验证。

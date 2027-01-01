@@ -14,19 +14,23 @@ $stockLibrary = Join-Path $RuntimeSource 'libs\MFAAvalonia.Core.dll'
 if (-not (Test-Path -LiteralPath $stockLibrary)) { throw "缺少通用 MFA 的 Core 库：$stockLibrary" }
 $outputRoot = Join-Path $projectRoot '.local\chart-settings'
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
-$archive = Join-Path $outputRoot 'source.zip'
-# 在项目忽略目录中构建固定上游版本，保留原许可证，不改动 MaaBanGDream 的 MFA 源码或运行目录。
+# 离屏测试复用开发版工程。发行构建单独导出，让上游工程自行写入的 bin 和 obj 也随临时目录回收。
+$staging = Join-Path $outputRoot ([IO.Path]::GetRandomFileName())
+New-Item -ItemType Directory -Path $staging | Out-Null
+try {
+$archive = Join-Path $staging 'source.zip'
 git -C $MfaSource archive --format=zip "--output=$archive" v2.12.0
 if ($LASTEXITCODE -ne 0) { throw '无法导出 MFA v2.12.0 源码' }
-$sourceRoot = Join-Path $outputRoot 'source'
-$sourceResolved = [IO.Path]::GetFullPath($sourceRoot)
-$expectedSource = [IO.Path]::GetFullPath((Join-Path $projectRoot '.local\chart-settings\source'))
-if ($sourceResolved -ne $expectedSource) { throw '拒绝清理项目导出目录之外的路径' }
-if (Test-Path -LiteralPath $sourceResolved) {
-    if ((Get-Item -LiteralPath $sourceResolved).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '导出源码目录是重解析点' }
-    Remove-Item -LiteralPath $sourceResolved -Recurse -Force
+$sourceRoot = if ($ReleasePackage) { Join-Path $staging 'source' } else { Join-Path $outputRoot 'source' }
+if (Test-Path -LiteralPath $sourceRoot) {
+    $old = Get-Item -LiteralPath $sourceRoot -Force
+    if ($old.FullName -ne (Join-Path $projectRoot '.local\chart-settings\source') -or ($old.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw '拒绝清理项目导出目录之外的路径'
+    }
+    Remove-Item -LiteralPath $old.FullName -Recurse -Force
 }
-Expand-Archive -LiteralPath $archive -DestinationPath $sourceRoot -Force
+Expand-Archive -LiteralPath $archive -DestinationPath $sourceRoot
+
 # 桌面宿主和窗口、托盘共用导出目录中的同一份多尺寸图标。
 $projectIcon = Join-Path $projectRoot 'mfa-chart-ui\MaaPJSK.ico'
 Copy-Item -LiteralPath $projectIcon -Destination (Join-Path $sourceRoot 'MFAAvalonia\Assets\logo.ico') -Force
@@ -325,21 +329,25 @@ if ($patchedProcessor.Contains('Action stopAction') -or $patchedProcessor.Contai
     throw '失败重试停止桥仍有未等待的旧签名、假定成功或缺失异常捕获。'
 }
 
-$buildRoot = Join-Path $outputRoot 'build'
 $desktopProject = Join-Path $sourceRoot 'MFAAvalonia.Desktop\MFAAvalonia.Desktop.csproj'
-dotnet build $desktopProject -c Release -r win-x64 -o $buildRoot --nologo -v quiet
-if ($LASTEXITCODE -ne 0) { throw '谱面管理设置页编译失败' }
-Copy-Item -LiteralPath (Join-Path $buildRoot 'MFAAvalonia.Core.dll') -Destination $outputRoot -Force
-@{
-    source_ref = 'v2.12.0'
-    device_guard_core_sha256 = (Get-FileHash -LiteralPath (Join-Path $buildRoot 'MFAAvalonia.Core.dll') -Algorithm SHA256).Hash
-    icon_sha256 = (Get-FileHash -LiteralPath $projectIcon -Algorithm SHA256).Hash
-    host_sha256 = (Get-FileHash -LiteralPath (Join-Path $buildRoot 'MFAAvalonia.exe') -Algorithm SHA256).Hash
-    stock_host_sha256 = (Get-FileHash -LiteralPath (Join-Path $RuntimeSource 'MFAAvalonia.exe') -Algorithm SHA256).Hash
-    stock_sha256 = (Get-FileHash -LiteralPath $stockLibrary -Algorithm SHA256).Hash
-} | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $outputRoot 'compatibility.json') -Encoding UTF8
-Write-Host '谱面管理设置页已生成，下次部署 MaaPJSK 时自动应用。'
-if ($ReleasePackage) {
+if (-not $ReleasePackage) {
+    $buildRoot = Join-Path $outputRoot 'build'
+    $compiled = Join-Path $staging 'build'
+    dotnet build $desktopProject -c Release -r win-x64 --artifacts-path $staging -o $compiled --nologo -v quiet
+    if ($LASTEXITCODE -ne 0) { throw '谱面管理设置页编译失败' }
+    New-Item -ItemType Directory -Force -Path $buildRoot | Out-Null
+    Copy-Item -LiteralPath (Join-Path $compiled 'MFAAvalonia.exe') -Destination $buildRoot -Force
+    Copy-Item -LiteralPath (Join-Path $compiled 'MFAAvalonia.Core.dll') -Destination $outputRoot -Force
+    @{
+        source_ref = 'v2.12.0'
+        device_guard_core_sha256 = (Get-FileHash -LiteralPath (Join-Path $outputRoot 'MFAAvalonia.Core.dll') -Algorithm SHA256).Hash
+        icon_sha256 = (Get-FileHash -LiteralPath $projectIcon -Algorithm SHA256).Hash
+        host_sha256 = (Get-FileHash -LiteralPath (Join-Path $buildRoot 'MFAAvalonia.exe') -Algorithm SHA256).Hash
+        stock_host_sha256 = (Get-FileHash -LiteralPath (Join-Path $RuntimeSource 'MFAAvalonia.exe') -Algorithm SHA256).Hash
+        stock_sha256 = (Get-FileHash -LiteralPath $stockLibrary -Algorithm SHA256).Hash
+    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $outputRoot 'compatibility.json') -Encoding UTF8
+    Write-Host '谱面管理设置页已生成，下次部署 MaaPJSK 时自动应用。'
+} else {
     if (-not $PublishOutput) { $PublishOutput = Join-Path $projectRoot '.local\release-v0.9.4\mfa-self-contained' }
 
     $desktop = [IO.File]::ReadAllText($desktopProject)
@@ -361,4 +369,11 @@ if ($ReleasePackage) {
         download_sha256 = (Get-FileHash -LiteralPath (Join-Path $projectRoot 'mfa-chart-ui\MaaPjskReleaseDownload.cs') -Algorithm SHA256).Hash.ToLowerInvariant()
         core_sha256 = (Get-FileHash -LiteralPath (Join-Path $PublishOutput 'libs\MFAAvalonia.Core.dll') -Algorithm SHA256).Hash.ToLowerInvariant()
     } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $PublishOutput 'packaging\overlay-build.json') -Encoding UTF8
+}
+} finally {
+    $stage = Get-Item -LiteralPath $staging -Force
+    if ($stage.Parent.FullName -ne $outputRoot -or ($stage.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw '拒绝清理项目设置页目录之外的构建产物'
+    }
+    Remove-Item -LiteralPath $stage.FullName -Recurse -Force
 }

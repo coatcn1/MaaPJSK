@@ -4,12 +4,14 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 import zipfile
 
-from .release_update import MANIFEST, checked_name, digest, validate_live_launch, validate_manifest, write_json
+from .release_update import MANIFEST, VERSION, checked_name, digest, validate_live_launch, validate_manifest, write_json
 
 TEMPLATE_CONFIGS = {
     ".local/config.json": "maapjsk-templates.json",
@@ -104,16 +106,41 @@ def bootstrap(root: Path) -> None:
     write_json(sync_path, previous)
 
 
-def build(source: Path, mfa: Path, python_archive: Path, output: Path, version: str, *, allow_dirty: bool = False) -> Path:
+def build(source: Path, mfa: Path | None, python_archive: Path, output: Path, version: str, *, allow_dirty: bool = False) -> Path:
+    if not VERSION.fullmatch(version):
+        raise ValueError("发行版本须为三段数字")
+    if not python_archive.is_file():
+        raise ValueError("缺少便携 Python 运行库压缩包")
     status = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], cwd=source, text=True)
     if status and not allow_dirty:
         raise ValueError("正式发行构建要求干净工作树；AllowDirty 仅用于本地 probe")
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
     package_name = f"MaaPJSK-v{version}-win-x64"
-    target = output / package_name
-    if target.exists():
-        raise ValueError("构建目录已存在，请选择新的输出目录，不覆盖既有资产")
-    target.mkdir(parents=True)
+    archives = [package_name + suffix for suffix in (".zip", "-update.zip")]
+    assets = [name + ext for name in archives for ext in ("", ".sha256")]
+    if any((output / name).exists() for name in assets):
+        raise ValueError("同名发行资产已存在，不覆盖既有文件")
+    output.mkdir(parents=True, exist_ok=True)
+    # 在输出目录内独立组装，失败时连同半成品一起回收。调用者提供的运行库和旧资产不归构建器清理。
+    with TemporaryDirectory(dir=output, prefix=".maapjsk-build-") as staging:
+        stage = Path(staging)
+        if mfa is None:
+            mfa = stage / "mfa"
+            # 让 Windows PowerShell 加载自己的内置模块，避免继承 PowerShell 7 的不兼容模块路径。
+            env = {k: v for k, v in os.environ.items() if k.lower() != "psmodulepath"}
+            subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                            str(source / "scripts/build-chart-settings.ps1"), "-ReleasePackage",
+                            "-PublishOutput", str(mfa)], check=True, env=env)
+        _assemble(source, mfa, python_archive, stage, version, commit, bool(status), archives)
+        for name in assets:
+            (stage / name).rename(output / name)
+    return output / archives[0]
+
+
+def _assemble(source: Path, mfa: Path, python_archive: Path, stage: Path, version: str,
+              commit: str, dirty: bool, archives: list[str]) -> None:
+    target = stage / "package"
+    target.mkdir()
     for file in mfa.rglob("*"):
         if not file.is_file():
             continue
@@ -187,13 +214,15 @@ def build(source: Path, mfa: Path, python_archive: Path, output: Path, version: 
     if not {"MFAAvalonia-GPL-3.0.txt", "MaaFramework-LGPL-3.0.txt", "PaddleOCR-Apache-2.0.txt"} <= {p.name for p in (target / "licenses").iterdir()}:
         raise ValueError("缺少发行许可证原文")
     copy(python_archive, target / "runtime/maapjsk-python.zip")
-    write_json(target / "BUILD-INFO.json", {"schema": 1, "version": version, "source_commit": commit, "mfa_source_commit": "7cb1e404", "dirty_probe": bool(status), "python_archive_sha256": digest(python_archive)})
+    write_json(target / "BUILD-INFO.json", {"schema": 1, "version": version, "source_commit": commit, "mfa_source_commit": "7cb1e404", "dirty_probe": dirty, "python_archive_sha256": digest(python_archive)})
     files = {p.relative_to(target).as_posix(): digest(p) for p in sorted(target.rglob("*")) if p.is_file() and not p.relative_to(target).as_posix().startswith("runtime/")}
     value = validate_manifest({"schema": 1, "package": "MaaPJSK", "architecture": "win-x64", "version": version, "source_commit": commit, "python_archive_sha256": digest(python_archive), "managed_files": files})
-    validate_live_launch(target, value)
     write_json(target / MANIFEST, value)
-    for suffix, selected in [(".zip", [p for p in target.rglob("*") if p.is_file()]), ("-update.zip", [target / file for file in files] + [target / MANIFEST])]:
-        archive = output / (package_name + suffix)
+    check_package(target)
+    full = [p for p in target.rglob("*") if p.is_file()]
+    update = [target / file for file in files] + [target / MANIFEST]
+    for name, selected in zip(archives, (full, update), strict=True):
+        archive = stage / name
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as package:
             for file in sorted(selected):
                 # 固定 ZIP 时间戳，内容相同即可重复生成相同校验值。
@@ -201,7 +230,6 @@ def build(source: Path, mfa: Path, python_archive: Path, output: Path, version: 
                 item.compress_type = zipfile.ZIP_DEFLATED
                 package.writestr(item, file.read_bytes())
         archive.with_name(archive.name + ".sha256").write_text(f"{digest(archive)}  {archive.name}\n", encoding="ascii")
-    return target
 
 
 def check_package(root: Path) -> dict:
