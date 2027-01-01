@@ -35,7 +35,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/launch-mfa.ps1
 
 - 歌曲和难度目录：[Sekai-World/sekai-master-db-diff](https://github.com/Sekai-World/sekai-master-db-diff)。读取公开 Git 引用，固定同一个提交，再读取该提交的 `musics.json` 和 `musicDifficulties.json`，避免两个目录混用不同版本；不依赖匿名 GitHub API 配额。
 - 原始 SUS：[sekai.best 日服资源镜像](https://storage.sekai.best/sekai-jp-assets/music/music_score/0766_01/master.txt)。资源路径为 `music/music_score/<四位歌曲ID>_01/<difficulty>.txt`，原样保存为 `.sus`。
-- 备用资源源：[Sbuga / SSS](https://sonolus.sbuga.com/)，原始资源根目录为 `https://sbugaisthemostsbuga.sbuga.com/pjsk_data/jp`，使用相同谱面和封面路径。仅主源明确返回 404／410 时按资源尝试备用源；权限、限流、网络、响应格式或内容校验错误不触发换源。自定义 `asset_root` 不自动启用内置备用源。
+- 备用源 [Sbuga / SSS](https://sonolus.sbuga.com/) 使用相同的谱面和封面路径，资源根目录为 `https://sbugaisthemostsbuga.sbuga.com/pjsk_data/jp`。默认主源返回 403、404 或 410 时，按资源尝试备用源并校验内容。401、限流、网络异常、格式或内容校验错误不触发换源。自定义 `asset_root` 不自动启用内置备用源。
 - 封面使用歌曲目录的 `assetbundleName`，路径为 `music/jacket/<封面资源名>/<封面资源名>.png`。这个字段是封面名，不能当作谱面目录名。
 
 默认同步 Easy / Normal / Hard / Expert / Master / Append 中实际存在的谱面，跳过发布时间在未来的歌曲。元数据音符数和等级只用于记录，不等于已经解析了触控时序。

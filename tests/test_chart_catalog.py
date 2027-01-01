@@ -161,10 +161,23 @@ class ChartCatalogTests(unittest.TestCase):
         self.assertIn((primary, ""), self.client.requests)
         self.assertFalse(any(url == fallback for url, _ in self.client.requests))
 
-    def test_fallback_does_not_mask_permission_network_or_format_errors(self) -> None:
+    def test_forbidden_assets_use_validated_fallback_unless_disabled(self) -> None:
+        chart = self.missing_with_fallback(self.client.chart_url(1), code=403)
+        jacket = self.missing_with_fallback(f"{ASSET_ROOT}/music/jacket/jacket_s_009/jacket_s_009.png", code=403)
+        blocked = self.sync(use_fallback=False)
+        self.assertEqual(blocked["summary"]["recoverable_errors"], 2)
+        self.assertFalse(any(url.startswith(FALLBACK_ASSET_ROOT) for url, _ in self.client.requests))
+        manifest = self.sync()
+        self.assertEqual(manifest["summary"]["recoverable_errors"], 0)
+        self.assertEqual(manifest["summary"]["fallback_assets"], 2)
+        self.assertEqual(manifest["songs"][0]["charts"]["master"]["source_url"], chart)
+        self.assertEqual(manifest["songs"][0]["jacket"]["source_url"], jacket)
+        self.assertEqual(ChartRepository(self.root).load_chart(1, "master"), SUS.decode())
+
+    def test_fallback_does_not_mask_authentication_network_or_format_errors(self) -> None:
         primary = self.client.chart_url(1)
         fallback = self.missing_with_fallback(primary)
-        failures = [HTTPError(primary, code, "failure", {}, None) for code in (403, 429, 500)]
+        failures = [HTTPError(primary, code, "failure", {}, None) for code in (401, 429, 500)]
         failures += [TimeoutError("network"), (b"<html>error</html>", "text/html", "bad"),
                      (b"not sus", "text/plain", "bad")]
         for resource in failures:
