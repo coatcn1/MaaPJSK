@@ -40,6 +40,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-compact-toasts
 
 构建产物位于 `.local/compact-toasts/`；移走该目录的 `SukiUI.dll` 后重新部署可恢复通用 MFA 样式。页面及任务防息屏说明见 [MFA 页面开发说明](mfa-chart-ui/README.md)。
 
+### 广告动态页面读取工具
+
+开发机可用 JDK 21、Android 35 的 `android.jar` 和 D8 8.11.18 构建[广告奖励](docs/ad-rewards.md)的只读工具。已验证的 D8 来自 Android Gradle Plugin 的 `builder-8.11.1.jar`。将下列路径替换为本机位置。
+
+```powershell
+& $pjskPython -X utf8 scripts/build-ad-window.py --android-jar "<Android 35 目录>\android.jar" --d8-jar "<构建工具目录>\builder-8.11.1.jar"
+```
+
+构建器核对 `project_sekai/ad_android.py` 中的 SHA256 后才替换 `resource/ad-window.dex`。源码和构建命令纳入版本管理，生成文件不提交。开发部署随 resource 复制，打包时如有该工具则另行校验并纳入完整包和更新包。运行端无需安装 Java。缺少工具时仍能使用原有控件读取流程。
+
 ## 固定启动入口
 
 从任意目录使用同一条命令：

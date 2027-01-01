@@ -144,6 +144,12 @@ def build(source: Path, mfa: Path, python_archive: Path, output: Path, version: 
             copy(file, target / "project_sekai/native/vendor/minitouch" / file.relative_to(native / "vendor/minitouch"))
     for file in (source / "resource/pipeline").rglob("*.json"):
         copy(file, target / "resource/pipeline" / file.relative_to(source / "resource/pipeline"))
+    ad_window = source / "resource/ad-window.dex"
+    if ad_window.is_file():
+        from .ad_android import AD_WINDOW_SHA256
+        if digest(ad_window) != AD_WINDOW_SHA256:
+            raise ValueError("广告控件树读取工具哈希不匹配")
+        copy(ad_window, target / "resource/ad-window.dex")
     for name in MYSEKAI_MAPS:
         copy(source / name, target / name)
     for file in (source / "resource").glob("*.json"):
