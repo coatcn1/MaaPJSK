@@ -1579,14 +1579,14 @@ class CooperativeTests(unittest.TestCase):
                 self.assertEqual((w.play.call_count, w.collect.call_count, w.performed_rounds), (2, 2, 2))
                 w.recover_runtime_failure.assert_not_called()
 
-    def test_no_drinks_shortfall_reaches_matching_and_next_round_without_resource_wait(self):
+    def test_drinks_off_reaches_matching_and_next_round_without_balance_ocr(self):
         with tempfile.TemporaryDirectory() as directory:
             workflow = self.run_workflow(Path(directory))
             del workflow.ensure_bonus_available
-            workflow.wait_available_bonus = Mock(side_effect=[(None, value, []) for value in (2, 0, 6)])
+            workflow.wait_available_bonus = Mock(side_effect=RuntimeError("当前体力未稳定确认"))
             reports = self.execute(workflow, count=3, bonus_consumption=5, recovery_mode="off")
-            self.assertEqual([r["bonus"]["availability"] for r in reports],
-                             ["insufficient_continue", "insufficient_continue", "sufficient"])
+            workflow.wait_available_bonus.assert_not_called()
+            self.assertEqual([r["bonus"]["availability"] for r in reports], ["not_required"] * 3)
             self.assertEqual([r["bonus"]["consumption"] for r in reports], [5, 5, 5])
             self.assertEqual(workflow.choose.call_count, 3)
             self.assertEqual(workflow.play.call_count, 3)

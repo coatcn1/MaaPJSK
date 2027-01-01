@@ -723,7 +723,8 @@ class SoloLive:
             # 当前体力足够开演也不能证明原批次已足额到账，跨报告继续保留未确认请求。
             report["recovery"] = dict(previous, inherited_pending_batch=True)
             _write_json(directory / "report.json", report)
-        if consumption == 0:
+        # 禁用药时余量不影响开演，跳过数字识别。已请求的批次仍须沿用原到账核对。
+        if consumption == 0 or (mode == "off" and not pending_batch):
             report["bonus"]["availability"] = "not_required"
             return
         before, available, readings = self.wait_available_bonus()
@@ -734,11 +735,6 @@ class SoloLive:
             report["bonus"]["availability"] = "sufficient"
             if pending_batch:
                 _write_json(directory / "report.json", report)
-            return
-        if mode == "off" and not pending_batch:
-            # 保留游戏消耗设置，实际扣除由游戏决定。协力恢复只对需要处理的缺口等待。
-            report["bonus"]["availability"] = "insufficient_continue"
-            self.log(f"当前体力 {available}，每局设置 {consumption}，自动用药已关闭，继续演出")
             return
         report["bonus"]["availability"] = "insufficient"
         if pending_batch:

@@ -1782,30 +1782,28 @@ class SoloTests(unittest.TestCase):
         workflow.navigator._recover_and_verify.assert_not_called()
         self.assertEqual(report['bonus']['availability'],'sufficient')
 
-    def test_insufficient_bonus_without_drinks_continues_with_requested_consumption(self):
-        workflow, report = self._availability_workflow([2, 0, 5])
-        for available in (2, 0, 5):
-            with self.subTest(available=available):
-                workflow.ensure_bonus_available('off', 1, report, Path('unused'))
-                bonus = report['bonus']
-                self.assertEqual((bonus['consumption'], bonus['available_before']), (5, available))
-                self.assertEqual(bonus['availability'], 'sufficient' if available == 5 else 'insufficient_continue')
-                self.assertNotIn('recovery', report)
+    def test_drinks_off_skips_balance_ocr_and_keeps_confirmed_consumption(self):
+        workflow, report = self._availability_workflow([])
+        workflow.wait_available_bonus.side_effect = RuntimeError('当前体力未稳定确认')
+        workflow.ensure_bonus_available('off', 1, report, Path('unused'))
+        workflow.wait_available_bonus.assert_not_called()
+        self.assertEqual(report['bonus'], {'confirmed': True, 'consumption': 5, 'availability': 'not_required'})
+        self.assertNotIn('recovery', report)
         workflow.navigator.tap.assert_not_called()
         workflow.navigator._recover_and_verify.assert_not_called()
         workflow.adjust_bonus_count.assert_not_called()
 
-    def test_no_drinks_does_not_bypass_unconfirmed_batch_or_unknown_bonus(self):
+    def test_drinks_off_still_checks_unconfirmed_batch_even_when_balance_unreadable(self):
         workflow, report = self._availability_workflow([2])
         workflow.navigator.recovery_evidence = {'status': 'started', 'ok_requested': True}
         with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(RuntimeError, '未确认'):
             workflow.ensure_bonus_available('off', 1, report, Path(directory))
         self.assertTrue(report['recovery']['inherited_pending_batch'])
-        workflow.navigator.recovery_evidence = None
         workflow.wait_available_bonus.side_effect = RuntimeError('当前体力未稳定确认')
-        with self.assertRaisesRegex(RuntimeError, '未稳定确认'):
-            workflow.ensure_bonus_available('off', 1, report, Path('unused'))
+        with tempfile.TemporaryDirectory() as directory, self.assertRaisesRegex(RuntimeError, '未稳定确认'):
+            workflow.ensure_bonus_available('off', 1, report, Path(directory))
         workflow.navigator.tap.assert_not_called()
+        workflow.navigator._recover_and_verify.assert_not_called()
 
     def test_recovery_automatically_covers_next_round_and_ignores_legacy_bottles(self):
         for mode, bottles, after in [('small',3,5),('large',1,12)]:
