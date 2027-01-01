@@ -52,6 +52,8 @@ assert calibration.TOUCH_PLAN_VERSION == chart_player.TOUCH_PLAN_VERSION
 chart = sus_chart.parse_sus('#REQUEST "ticks_per_beat 480"\\n#00002:4\\n#BPM01:120\\n#00008:01\\n#00017:12\\n#00057:22\\n#00157:0015')
 matcher = SongMatcher(SimpleNamespace(songs={}), None)
 print(json.dumps({'easing': sus_chart.SUS_EASING_DIRECTION_GUARD,
+                  'wait_recovery': native_engine.WAIT_RECOVERY,
+                  'visual_clock': native_engine.VISUAL_CLOCK,
                   'hidden_chain': sus_chart.NONJUDGEMENT_SLIDE_GUARD,
                   'trace_contacts': chart_player.TRACE_CONTACT_CHAIN_GUARD,
                   'title_gray': matcher.cooperative_title_grayscale,
@@ -63,6 +65,7 @@ print(json.dumps({'easing': sus_chart.SUS_EASING_DIRECTION_GUARD,
         script = r"""[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding
 $ErrorActionPreference = 'Stop'
 $StageOnly = $false
+$VisualClock = PJSK_VISUAL_CLOCK
 $projectRoot = 'PJSK_PROJECT_ROOT'
 $packageRoot = $projectRoot
 $targetRoot = Join-Path $projectRoot '.local/mfa-generic'
@@ -97,6 +100,7 @@ if (PJSK_PORTABLE) {
             "PJSK_PROJECT_ROOT": str(ROOT), "PJSK_PYTHON": sys.executable,
             "PJSK_PROBE": probe, "PJSK_SCRIPT_PATH": str(ROOT / "scripts" / launch_name),
             "PJSK_PORTABLE": "$true" if portable else "$false",
+            "PJSK_VISUAL_CLOCK": "$true" if visual_clock else "$false",
         }.items():
             script = script.replace(name, value.replace("'", "''"))
         env = {key: value for key, value in os.environ.items() if not key.startswith("MAAPJSK_")}
@@ -138,7 +142,17 @@ runpy.run_path(str(server), run_name="agent_probe")
         self.assertEqual(self.probe_launch_environment(),
                          {"easing": True, "hidden_chain": True, "trace_contacts": True, "title_gray": True,
                           "shared_cover": True, "start_anchor_version": 151, "version": 178, "flick": 0,
-                          "gesture_count": 2})
+                          "gesture_count": 2, "wait_recovery": True, "visual_clock": True})
+
+    def test_development_visual_clock_can_roll_back_independently_and_keeps_old_switch(self):
+        expected = self.probe_launch_environment()
+        self.assertEqual(self.probe_launch_environment(visual_env="0"), dict(expected, visual_clock=False))
+        self.assertEqual(self.probe_launch_environment(visual_clock=True), expected)
+        self.assertEqual(self.probe_launch_environment(visual_clock=True, visual_env="0"), expected)
+
+    def test_development_wait_recovery_can_roll_back_independently(self):
+        expected = self.probe_launch_environment()
+        self.assertEqual(self.probe_launch_environment(wait_recovery="0"), dict(expected, wait_recovery=False))
 
     def test_launcher_preserves_explicit_independent_rollbacks(self):
         for easing, hidden_chain, version in (("0", None, 170), (None, "0", 172), ("0", "0", 164)):
@@ -200,7 +214,8 @@ runpy.run_path(str(server), run_name="agent_probe")
                             self.assertIn("演出默认项清单无效", result.stderr.decode("utf-8"))
 
     def test_portable_launcher_matches_development_defaults_and_rollbacks(self):
-        self.assertEqual(self.probe_launch_environment(portable=True), self.probe_launch_environment())
+        self.assertEqual(self.probe_launch_environment(portable=True),
+                         self.probe_launch_environment(wait_recovery="0", visual_env="0"))
         for override in ("easing", "hidden_chain", "trace_contacts", "standalone_flick", "gold_pair",
                          "single_follower", "blue_context", "title_gray", "shared_cover", "tap_fit", "flick_chord",
                          "horizon"):

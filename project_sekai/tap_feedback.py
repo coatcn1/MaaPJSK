@@ -55,6 +55,7 @@ class TapFeedback:
             self.eligible_up[index] = following_index[index]
         self.receipts = deque(maxlen=1024)
         self.all_receipts = deque(maxlen=2048)
+        self.last_receipt = None
         self.clock_uncertainty_s = 0.
         self.seen_indices = set()
         self.seen_signatures = deque(maxlen=1024)
@@ -63,8 +64,11 @@ class TapFeedback:
         self.pending = None
         self.waiting_index = None
         self.waiting_phase = None
+        self.waiting_application = None
+        self.effect_at = -math.inf
         self.first_effective = False
         self.phase_ms = 0.
+        self.visual_phase_ms = 0.
         self.epoch = None
         self.last_request = -math.inf
         self.minimum_vote_index = 0
@@ -77,6 +81,10 @@ class TapFeedback:
     def start(self, epoch, offset_ms):
         self.epoch = epoch + offset_ms / 1000
 
+    @property
+    def total_phase_ms(self):
+        return self.phase_ms + self.visual_phase_ms
+
     def invalidate(self, reason="invalidated"):
         self.votes.clear()
         self.direction = None
@@ -88,10 +96,13 @@ class TapFeedback:
         self.clock_uncertainty_s = clock_uncertainty_s
         self.report["clock_uncertainty_ms"] = clock_uncertainty_s * 1000
         if self.waiting_phase is not None and self.waiting_index == index:
-            self.first_effective = True
+            if self.waiting_application.get("source") != "visual_clock":
+                self.first_effective = True
             self.waiting_index = self.waiting_phase = None
             self.minimum_vote_index = index
-            self.report["applications"][-1].update(status="executed", executed_at_s=actual, received_at_s=received)
+            self.effect_at = actual
+            self.waiting_application.update(status="executed", executed_at_s=actual, received_at_s=received)
+            self.waiting_application = None
             if self.report["effective"]:
                 self.report["status"] = "observing"
             self.votes.clear()
@@ -100,26 +111,34 @@ class TapFeedback:
                        and -.005 <= received - actual <= .150
                        and abs(actual - receipt["time"]) <= .080)
         self.all_receipts.append((index, actual, trusted))
+        self.last_receipt = (actual - receipt["time"], received - actual, trusted)
         if self.events[index].kind == "down":
-            self.receipts.append((index, actual, trusted))
+            self.receipts.append((index, actual, trusted, received))
 
     def published(self, chunk):
         if self.waiting_phase is not None and self.waiting_index is None and chunk["events"]:
             first = chunk["events"][0]
             if abs(first["game_phase_correction_ms"] - self.waiting_phase) <= 1e-6:
                 self.waiting_index = first["index"]
-                self.report["applications"][-1].update(first_action_index=first["index"],
+                self.waiting_application.update(first_action_index=first["index"],
                     first_action_time_s=first["time"], first_action_planned_time_s=first.get("planned_time"),
                     published_phase_ms=first["game_phase_correction_ms"], status="waiting-for-execution")
 
-    def applied(self, new_phase, now):
-        self.report["applications"].append({"old_ms": self.phase_ms, "new_ms": new_phase,
-            "applied_at_s": now, "status": "waiting-for-publication", "first_action_index": None,
-            "evidence": list(self.pending["evidence"]) if self.pending is not None else []})
-        self.phase_ms = new_phase
-        self.report["correction_ms"] = new_phase
-        self.waiting_phase = new_phase
+    def applied(self, new_phase, now, *, visual_application=None):
+        # 两种来源共享一个在途动作。观察到首条改时动作的提交回执前，两侧都不能继续积票。
+        if visual_application is None:
+            self.waiting_application = {"old_ms": self.phase_ms, "new_ms": new_phase,
+                "applied_at_s": now, "status": "waiting-for-publication", "first_action_index": None,
+                "evidence": list(self.pending["evidence"]) if self.pending is not None else []}
+            self.report["applications"].append(self.waiting_application)
+            self.phase_ms = new_phase
+            self.report["correction_ms"] = new_phase
+        else:
+            self.waiting_application = visual_application
+            self.visual_phase_ms = new_phase
+        self.waiting_phase = self.total_phase_ms
         self.pending = None
+        self.direction = None
         self.votes.clear()
         self.report["status"] = "waiting-for-execution"
 
@@ -145,7 +164,7 @@ class TapFeedback:
         if not math.isfinite(self.clock_uncertainty_s) or not 0 <= self.clock_uncertainty_s <= .030:
             self.invalidate("untrusted_clock")
             return "untrusted_clock"
-        if self.waiting_phase is not None:
+        if self.waiting_phase is not None or requested_at < self.effect_at:
             return "waiting_for_execution"
         if self.pending is not None and completed_at - self.pending["at"] > 10:
             self.invalidate("proposal_expired")
@@ -165,7 +184,7 @@ class TapFeedback:
         if not candidates[0][2]:
             self.invalidate("untrusted_commit")
             return "ambiguous_or_untrusted_commit"
-        index, actual, _ = candidates[0]
+        index, actual, _, _ = candidates[0]
         self.last_candidate = index
         if index < self.minimum_vote_index:
             return "before_effective_boundary"
@@ -179,8 +198,8 @@ class TapFeedback:
                for other_index, other_actual, _ in self.all_receipts):
             return "competing_actual_commit"
         target = self.eligible[index]
-        relative_start = actual - self.epoch - self.phase_ms / 1000 - .100 - uncertainty
-        relative_end = completed_at - self.epoch - self.phase_ms / 1000 + .060 + uncertainty
+        relative_start = actual - self.epoch - self.total_phase_ms / 1000 - .100 - uncertainty
+        relative_end = completed_at - self.epoch - self.total_phase_ms / 1000 + .060 + uncertainty
         nearby = self.judgements[bisect_left(self.judgements, relative_start):bisect_right(self.judgements, relative_end)]
         if len(nearby) != 1 or abs(nearby[0] - target) > 1e-6:
             return "competing_judgement"

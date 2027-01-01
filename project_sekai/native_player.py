@@ -65,7 +65,10 @@ class NativePlayer:
                 stop_requested=stop_requested)
         self.tap_feedback = None
         self.tap_feedback_observation = None
+        self.visual_clock = None
+        self.visual_anchor = None
         self.game_phase_correction_ms = 0.0
+        self.game_phase_reason = "tap-feedback"
         self.published_game_phase_ms = 0.0
         self.pending_game_phase_application = None
         self.playback_epoch = None
@@ -73,6 +76,13 @@ class NativePlayer:
         self.action_receipt_capacity = 0
         module = native_engine.module()
         self.compiler = module.ScriptCompiler()
+        self.wait_recovery = native_engine.WAIT_RECOVERY
+        if self.wait_recovery and not hasattr(self.compiler, "confirm_wait_overrun"):
+            raise RuntimeError("等待恢复需要新版 Native，请重新构建并部署")
+        self.wait_overrun = 0.
+        self.slow_waits = 0
+        self.clock_invalid = False
+        self.last_guest_end = None
         self.calibrator = module.LatencyCalibrator()
         self.offsets = offsets_from_dict(latency_offsets or {})
         self.compiler.set_offsets(self.offsets)
@@ -99,7 +109,9 @@ class NativePlayer:
                        "game_phase_correction_ms": 0.0, "game_phase_applications": [],
                        "game_phase_rejections": []}
         self.report["device_clock_samples"] = []
-        self.capture_feedback_receipts = False
+        self.report["wait_recovery"] = {"enabled": self.wait_recovery, "bursts": 0,
+                                        "held_estimates": 0, "extra_recovered_ms": 0.}
+        self.capture_feedback_receipts = self.rapid_feedback = False
         if events is not None:
             self.bind_plan(events, tap_feedback_initial_step_ms=tap_feedback_initial_step_ms,
                            tap_feedback_chart=tap_feedback_chart)
@@ -125,7 +137,8 @@ class NativePlayer:
         self.events, self.timeline = events, timeline
         self.action_receipt_capacity = min(max(16384, len(events)), 262144)
         self.report["planned_actions"] = len(events)
-        for key in ("tap_feedback", "native_touch_receipts"):
+        self.visual_clock = None
+        for key in ("tap_feedback", "visual_clock", "native_touch_receipts"):
             self.report.pop(key, None)
         if self.tap_feedback is not None:
             if not hasattr(self.timeline, "try_set_tap_feedback_phase"):
@@ -135,6 +148,19 @@ class NativePlayer:
         self.capture_feedback_receipts = bool(self.tap_feedback is not None and self.tap_feedback.report["effective"])
         self.report.update(game_phase_feedback_enabled=self.capture_feedback_receipts,
             game_phase_feedback_source="tap_feedback" if self.capture_feedback_receipts else None)
+        self.rapid_feedback = False
+        if native_engine.VISUAL_CLOCK and self.capture_feedback_receipts:
+            try:
+                from .visual_clock import VisualClock
+                if not all(hasattr(self.timeline, name) for name in ("try_set_visual_clock_phase", "next_for_feedback")):
+                    raise RuntimeError("视觉时间轴纠偏需要新版 Native")
+                self.visual_clock = VisualClock(tap_feedback_chart, self.tap_feedback)
+                self.report["visual_clock"] = self.visual_clock.report
+                self.rapid_feedback = True
+                self.report["tap_feedback"]["rapid_scheduling"] = True
+            except Exception as error:
+                self.report["visual_clock"] = {"enabled": True, "effective": False,
+                                               "status": "unavailable", "error": str(error)}
         if self.capture_feedback_receipts:
             self.report["native_touch_receipts"] = {"schema_version": 1, "status": "pending-release",
                 "path": str((self.directory / "native-touch-receipts.jsonl").resolve()),
@@ -181,6 +207,46 @@ class NativePlayer:
         self.report["touch_surface"] = {"max_x": self.device.max_x, "max_y": self.device.max_y,
                                         "rotation": self.rotation}
 
+    def _check_receipt_clock(self, event, published, received):
+        # 宿主发送至收到回执的时长是设备命令耗时的上界，允许两端计时精度差异。
+        start, end, cost = event["start_ms"], event["end_ms"], event["cost_ms"]
+        elapsed = (received - published) * 1000
+        if (all(map(math.isfinite, (start, end, cost, elapsed))) and elapsed >= 0 and end >= start
+                and 0 <= cost <= elapsed + 50 and abs(end - start - cost) <= 1
+                and (self.last_guest_end is None or start >= self.last_guest_end - 1)
+                and end / 1000 + self.clock_offset <= received + .050):
+            self.last_guest_end = end
+            return
+        # 保留动作、释放回执及已发布的相位，只停止使用可疑时钟学习新成本和投票。
+        self.clock_invalid = True
+        self.compiler.cancel_recovery()
+        self.calibrator.reset()
+        self.report["wait_recovery"]["clock_rejection"] = {
+            "chunk": self.report["calibration_chunks"], "command": event["command"],
+            "host_elapsed_ms": elapsed, "cost_ms": cost}
+        if self.tap_feedback is not None:
+            self.invalidate_tap_feedback()
+            self.tap_feedback.report.update(effective=False, status="invalid_receipt_clock")
+        if self.visual_clock is not None:
+            self.visual_clock.disable("invalid_receipt_clock")
+
+    def _estimate_wait(self, measured):
+        values = np.asarray(self.wait_costs)
+        if len(values) >= 8:
+            middle = float(np.median(values))
+            limit = max(.20, 4 * float(np.median(np.abs(values - middle))))
+            measured.wait_ms = float(np.clip(values, middle - limit, middle + limit).mean())
+        if not self.wait_recovery:
+            return
+        # 突发等待只按实际发生次数计入残差。早期样本不足或正常与异常成本混杂时沿用稳定值。
+        base = self.offsets.wait_ms
+        if ((len(values) < 8 and self.slow_waits)
+                or (len(values) == 64 and measured.wait_ms > max(2., base + 1.)
+                    and np.count_nonzero(values >= max(8., base * 3)) >= 4
+                    and np.count_nonzero(values <= base + .5) >= 16)):
+            measured.wait_ms = base
+            self.report["wait_recovery"]["held_estimates"] += 1
+
     def _observe(self):
         self.cursor, records = self.device.log_records_since(self.cursor)
         for line, received_s in records:
@@ -193,9 +259,17 @@ class NativePlayer:
             command = event["command"].strip()
             if command != expected["command"]:
                 raise RuntimeError(f"Native 设备回执顺序不匹配：预期 {expected['command']!r}，实际 {command!r}")
-            self.calibrator.observe(event)
-            if command.startswith("w "):
-                self.wait_costs.append(event["cost_ms"] - int(command.split()[1]))
+            if (self.wait_recovery or self.visual_clock is not None) and not self.clock_invalid:
+                self._check_receipt_clock(event, expected["published"], received_s)
+            if not self.clock_invalid:
+                self.calibrator.observe(event)
+                if command.startswith("w "):
+                    cost = event["cost_ms"] - int(command.split()[1])
+                    self.wait_costs.append(cost)
+                    if self.wait_recovery:
+                        self.wait_overrun += cost - expected["used"].wait_ms
+                        if cost - expected["used"].wait_ms >= 8:
+                            self.slow_waits += 1
             if expected["receipt"] is not None:
                 self.pending_receipts.append(expected["receipt"])
                 contact = int(command.split()[1])
@@ -211,8 +285,12 @@ class NativePlayer:
                             self.tap_feedback.receipt(receipt, actual, received_s,
                                 self.report.get("probe_round_trip_ms", math.inf) <= 60,
                                 self.report.get("probe_round_trip_ms", math.inf) / 2000)
+                            if self.report["game_phase_applications"]:
+                                application = self.report["game_phase_applications"][-1]
+                                if application["first_action_index"] == receipt["index"]:
+                                    application.update(status="executed", executed_at_s=actual, received_at_s=received_s)
                     except Exception as error:
-                        self.tap_feedback.invalidate("receipt_error")
+                        self.invalidate_tap_feedback("receipt_error")
                         self.tap_feedback.report.update(status="unavailable", effective=False, error=str(error))
                 self.report["executed_actions"] += len(self.pending_receipts)
                 self.drift.extend((actual - receipt["time"]) * 1000 for receipt in self.pending_receipts)
@@ -234,6 +312,8 @@ class NativePlayer:
                     metadata["captured_actions"] = len(self.action_receipts)
                 self.pending_receipts.clear()
             if expected["last"]:
+                if self.clock_invalid:
+                    continue
                 samples = self.report["device_clock_samples"]
                 if len(samples) < 4096:
                     mapped_end = event["end_ms"] / 1000 + self.clock_offset
@@ -249,40 +329,54 @@ class NativePlayer:
                 for field in OFFSET_FIELDS:
                     if counts[field.removesuffix("_ms")] <= 0:
                         setattr(measured, field, getattr(self.offsets, field))
-                if counts["wait"] > 0 and len(self.wait_costs) >= 8:
-                    values = np.asarray(self.wait_costs)
-                    middle = float(np.median(values))
-                    limit = max(.20, 4 * float(np.median(np.abs(values - middle))))
-                    measured.wait_ms = float(np.clip(values, middle - limit, middle + limit).mean())
+                if counts["wait"] > 0:
+                    self._estimate_wait(measured)
                 # 只修改未来未编译的窗口；回执延迟不是游戏 FAST/LATE，不能改本局触控偏移。
-                self.compiler.add_residual_ms(self.calibrator.correction_ms(used))
+                correction = self.calibrator.correction_ms(used)
+                self.compiler.add_residual_ms(correction)
+                if self.wait_recovery:
+                    confirmed = min(self.wait_overrun, correction)
+                    # 区分单次严重卡顿与连续慢等待，避免密集谱上普通的小误差累加就触发。
+                    if confirmed >= 20 and (self.slow_waits >= 4 or (self.slow_waits and confirmed >= 40)):
+                        self.compiler.confirm_wait_overrun(confirmed)
+                        stats = self.report["wait_recovery"]
+                        stats["bursts"] += 1
+                        stats["peak_ms"] = max(stats.get("peak_ms", 0.), confirmed)
+                    self.wait_overrun = 0.
+                    self.slow_waits = 0
                 self.offsets = measured
                 self.compiler.set_offsets(measured)
                 self.calibrator.reset()
                 self.report["calibration_chunks"] += 1
                 self.report["latency_offsets"] = offsets_to_dict(measured)
 
-    def observe_tap_feedback(self, evidence, requested_at, completed_at):
+    def observe_tap_feedback(self, evidence, requested_at, completed_at, *, frame=None):
         if self.tap_feedback is None or not self.tap_feedback.report.get("effective", True):
             return None
         try:
             now = self.clock()
             if not -.005 <= now - completed_at <= .150:
-                self.tap_feedback.invalidate("stale_completion")
+                self.invalidate_tap_feedback("stale_completion")
                 return None
             # 回调只登记画面；正常回执循环成功后再归属，避免可选识别异常吞掉输入故障。
             if self.tap_feedback_observation is not None:
-                self.tap_feedback.invalidate("unconsumed_frame")
-            self.tap_feedback_observation = (dict(evidence), requested_at, completed_at)
+                self.invalidate_tap_feedback("unconsumed_frame")
+            self.tap_feedback_observation = (dict(evidence), requested_at, completed_at, frame)
         except Exception as error:
-            self.tap_feedback.invalidate("observation_error")
+            self.invalidate_tap_feedback("observation_error")
             self.tap_feedback.report["error"] = str(error)
             return None
 
-    def invalidate_tap_feedback(self):
+    def invalidate_tap_feedback(self, reason="invalidated"):
         self.tap_feedback_observation = None
         if self.tap_feedback is not None:
-            self.tap_feedback.invalidate()
+            self.tap_feedback.invalidate(reason)
+        if self.visual_clock is not None:
+            self.visual_clock.invalidate(reason)
+
+    def _disable_visual_clock(self, error):
+        self.visual_clock.disable("unavailable")
+        self.visual_clock.report["error"] = str(error)
 
     def _consume_tap_feedback_observation(self):
         pending, self.tap_feedback_observation = self.tap_feedback_observation, None
@@ -290,30 +384,71 @@ class NativePlayer:
             return
         try:
             if not -.005 <= self.clock() - pending[2] <= .150:
-                self.tap_feedback.invalidate("stale_completion")
+                self.invalidate_tap_feedback("stale_completion")
                 return
-            self.tap_feedback.observe(*pending)
+            evidence, request, completed, frame = pending
+            vote = self.tap_feedback.observe(evidence, request, completed)
         except Exception as error:
-            self.tap_feedback.invalidate("observation_error")
+            self.invalidate_tap_feedback("observation_error")
             self.tap_feedback.report["error"] = str(error)
+            return
+        visual = self.visual_clock
+        if visual is not None and visual.report["effective"]:
+            try:
+                if frame is None or vote in {"stale_or_slow_frame", "untrusted_clock", "waiting_for_execution"}:
+                    visual.invalidate("missing_or_stale_frame")
+                else:
+                    visual.observe(frame, request, completed, vote)
+                    if self.clock() - completed > .150:
+                        visual.invalidate("slow_match")
+            except Exception as error:
+                self._disable_visual_clock(error)
 
     def _update_tap_feedback(self):
         feedback = self.tap_feedback
-        if feedback is None or not feedback.report.get("effective", True) or feedback.pending is None:
+        if feedback is None or not feedback.report.get("effective", True) or feedback.waiting_phase is not None:
+            return
+        visual = self.visual_clock
+        if feedback.pending is None and (visual is None or visual.pending is None):
+            return
+        now = self.clock()
+        if visual is not None and visual.pending is not None:
+            try:
+                phase = visual.proposal(now, self.timeline.sent)
+                if phase is not None:
+                    if not self.timeline.try_set_visual_clock_phase(phase, now, self.report["executed_actions"]):
+                        return phase - feedback.visual_phase_ms
+                    visual.applied(now)
+                    self._phase_changed("visual-clock")
+                    return
+            except Exception as error:
+                self._disable_visual_clock(error)
+        if feedback.pending is None:
             return
         try:
-            now = self.clock()
             if now - feedback.pending["at"] > 10:
                 feedback.invalidate("proposal_expired")
                 return
             phase = feedback.pending["phase_ms"]
+            if abs(phase + feedback.visual_phase_ms) > 200:
+                feedback.invalidate("shared_phase_limit")
+                return
             if self.timeline.try_set_tap_feedback_phase(phase, now, self.report["executed_actions"]):
                 feedback.applied(phase, now)
-                self.game_phase_correction_ms = phase
-                self.report["game_phase_correction_ms"] = phase
+                if visual is not None:
+                    visual.invalidate("tap_feedback_applied")
+                self._phase_changed("tap-feedback")
+            elif (self.rapid_feedback and now - feedback.pending["at"] <= 1.5
+                  and now - feedback.pending["evidence"][0]["completed_at_s"] <= 5):
+                return phase - feedback.phase_ms
         except Exception as error:
-            feedback.invalidate("application_error")
+            self.invalidate_tap_feedback("application_error")
             feedback.report.update(status="unavailable", effective=False, error=str(error))
+
+    def _phase_changed(self, source):
+        self.game_phase_reason = source
+        self.game_phase_correction_ms = self.tap_feedback.total_phase_ms
+        self.report["game_phase_correction_ms"] = self.game_phase_correction_ms
 
     def _record_game_phase_application(self, chunk):
         phase = float(chunk.get("game_phase_correction_ms", 0))
@@ -325,7 +460,7 @@ class NativePlayer:
                            "published_at_s": self.clock(), "first_action_index": None,
                            "first_action_time_s": None, "first_action_planned_time_s": None,
                            "first_action_effective_correction_ms": None, "status": "waiting-for-action",
-                           "reason": "tap-feedback"}
+                           "reason": self.game_phase_reason}
             self.report["game_phase_applications"].append(application)
             self.pending_game_phase_application = application
             self.published_game_phase_ms = phase
@@ -357,6 +492,13 @@ class NativePlayer:
         self.playback_epoch = epoch
         if self.tap_feedback is not None:
             self.tap_feedback.start(epoch, offset_ms)
+        if self.visual_clock is not None:
+            try:
+                self.visual_clock.start(self.visual_anchor or {}, epoch)
+                if self.visual_clock.report["effective"]:
+                    self.report["game_phase_feedback_source"] = "tap_feedback+visual_clock"
+            except Exception as error:
+                self._disable_visual_clock(error)
         self.report.update(playback_epoch_s=epoch, frozen_timing_offset_ms=offset_ms)
         final_sent = False
         queued_until = self.clock()
@@ -369,17 +511,21 @@ class NativePlayer:
                 raise RuntimeError("Native 最后一块未取得完整执行回执")
             chunk = None
             if not final_sent:
-                self._update_tap_feedback()
-                chunk = self.timeline.next(self.clock())
+                delta = self._update_tap_feedback()
+                chunk = (self.timeline.next_for_feedback(self.clock(), delta) if delta
+                         else self.timeline.next(self.clock()))
                 if chunk is not None:
                     script = self.compiler.compile(chunk, self.device.max_x, self.device.max_y, self.rotation)
                     lines = script["lines"]
                     receipts = {value["line"]: value for value in script["receipts"]}
                     used = offsets_from_dict(offsets_to_dict(self.offsets))
+                    published = self.clock()
                     self.expected.extend({"command": line, "receipt": receipts.get(index),
-                                          "last": index == len(lines) - 1, "used": used}
+                                          "last": index == len(lines) - 1, "used": used, "published": published}
                                          for index, line in enumerate(lines))
                     self.device.publish("\n".join(lines) + "\n")
+                    if self.wait_recovery:
+                        self.report["wait_recovery"]["extra_recovered_ms"] += script["extra_recovered_ms"]
                     self._record_game_phase_application(chunk)
                     if self.tap_feedback is not None:
                         self.tap_feedback.published(chunk)

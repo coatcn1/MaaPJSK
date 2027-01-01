@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import importlib
+import os
 import sys
 from pathlib import Path
 
 _module = None
 _error = None
+WAIT_RECOVERY = os.environ.get("MAAPJSK_NATIVE_WAIT_RECOVERY") == "1"
+VISUAL_CLOCK = os.environ.get("MAAPJSK_NATIVE_VISUAL_CLOCK") == "1"
 
 
 def available() -> bool:

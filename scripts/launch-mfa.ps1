@@ -2,13 +2,14 @@
     [string]$RuntimeSource,
     [string]$Python,
     [switch]$StageOnly,
+    [switch]$VisualClock,
     [switch]$VerifyAdbEndpoint,
     [switch]$Help
 )
 
 $ErrorActionPreference = 'Stop'
 if ($Help) {
-    Write-Host 'powershell -NoProfile -ExecutionPolicy Bypass -File "<项目目录>\scripts\launch-mfa.ps1" [-VerifyAdbEndpoint] [-RuntimeSource <MFA目录>] [-Python <python.exe>] [-StageOnly]'
+    Write-Host 'powershell -NoProfile -ExecutionPolicy Bypass -File "<项目目录>\scripts\launch-mfa.ps1" [-VerifyAdbEndpoint] [-RuntimeSource <MFA目录>] [-Python <python.exe>] [-StageOnly] [-VisualClock]'
     return
 }
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -237,11 +238,17 @@ if ($VerifyAdbEndpoint -and $mfaProcesses.Count -eq 0) {
 if ($StageOnly) { return }
 
 & (Join-Path $projectRoot 'scripts\live-launch-defaults.ps1')
+# 这两项只在开发版入口默认开启，分别保留显式回退，不写入便携版与 Agent 共用清单。
+if ($env:MAAPJSK_NATIVE_WAIT_RECOVERY -ne '0') { $env:MAAPJSK_NATIVE_WAIT_RECOVERY = '1' }
+$waitRecoveryStatus = if ($env:MAAPJSK_NATIVE_WAIT_RECOVERY -eq '1') { '开启' } else { '回退' }
+if ($VisualClock -or $env:MAAPJSK_NATIVE_VISUAL_CLOCK -ne '0') { $env:MAAPJSK_NATIVE_VISUAL_CLOCK = '1' }
+$visualStatus = if ($env:MAAPJSK_NATIVE_VISUAL_CLOCK -eq '1') { '开启，须启用判定反馈' } else { '回退' }
+Write-Host "Native 视觉时间轴与快速纠偏=$visualStatus。"
 $easingStatus = if ($env:MAAPJSK_SUS_EASING_DIRECTION_GUARD -eq '1') { '开启' } else { '回退' }
 $hiddenChainStatus = if ($env:MAAPJSK_NONJUDGEMENT_SLIDE_GUARD -eq '1') { '开启' } else { '回退' }
 $traceContactStatus = if ($env:MAAPJSK_TRACE_CONTACT_CHAIN_GUARD -eq '1') { '开启' } else { '回退' }
 $standaloneFlickStatus = if ($env:MAAPJSK_STANDALONE_FLICK_GUARD -eq '1') { '开启' } else { '回退' }
-Write-Host "本次开发版启动：SUS 缓动/滑键分离=$easingStatus；无判定隐藏链修复=$hiddenChainStatus；TRACE 接触链=$traceContactStatus；独立滑键=$standaloneFlickStatus。"
+Write-Host "本次开发版启动：SUS 缓动/滑键分离=$easingStatus；无判定隐藏链修复=$hiddenChainStatus；TRACE 接触链=$traceContactStatus；独立滑键=$standaloneFlickStatus；Native 延迟恢复=$waitRecoveryStatus。"
 
 $env:PATH = "$(Split-Path -Parent $Python);$env:PATH"
 $env:MAAPJSK_TEMPLATE_CONFIG = Join-Path $targetRoot 'config\maapjsk-templates.json'

@@ -31,6 +31,7 @@ def environment_signature(device) -> dict:
     return {"device_hash": identity, "controller_hash": capture, "game_version": version,
             "width": 1280, "height": 720, "dpi": 240, "render_mode": "light",
             "engine": "native", "engine_version": native_engine.module().version(),
+            "wait_recovery": native_engine.WAIT_RECOVERY,
             "touch_plan_version": TOUCH_PLAN_VERSION, "start_anchor_version": START_ANCHOR_VERSION,
             "chart_bound_head_guard": chart_bound_head_guard_requested(),
             "gold_tap_mixed_context_guard": gold_tap_mixed_context_guard_requested(),
