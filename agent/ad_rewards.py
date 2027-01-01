@@ -6,6 +6,7 @@ import traceback
 from maa.agent.agent_server import AgentServer
 from maa.custom_action import CustomAction
 
+from project_sekai.diagnostics import send_task_log
 from project_sekai.ad_rewards import AdRewardPages, AdRewards
 from project_sekai.maa_device import MaaDevice
 from project_sekai.game_login import GameLogin
@@ -13,12 +14,7 @@ from project_sekai.navigator import Navigator
 
 
 def visible_log(context, content):
-    print(content, flush=True)
-    if context.tasker.stopping:
-        return
-    detail = context.run_task("AdRewardsLog", {"AdRewardsLog": {"focus": {
-        "Node.Action.Succeeded": {"content": content, "display": ["log"]}}}})
-    if not detail or not detail.status.succeeded:
+    if not send_task_log(context, "AdRewardsLog", content):
         raise RuntimeError("广告任务日志节点执行失败")
 
 

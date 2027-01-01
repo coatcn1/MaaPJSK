@@ -6,6 +6,7 @@ import traceback
 from maa.agent.agent_server import AgentServer
 from maa.custom_action import CustomAction
 
+from project_sekai.diagnostics import send_task_log
 from project_sekai.maa_device import MaaDevice
 from project_sekai.one_shot_live import OneShotLive
 from solo_live import load_performance, tap_feedback_options
@@ -23,12 +24,7 @@ def task_id(argv):
 
 
 def visible_log(context, content):
-    print(content, flush=True)
-    if context.tasker.stopping:
-        return
-    detail = context.run_task("OneShotChartLiveLog", {"OneShotChartLiveLog": {"focus": {
-        "Node.Action.Succeeded": {"content": content, "display": ["log"]}}}})
-    if not detail or not detail.status.succeeded:
+    if not send_task_log(context, "OneShotChartLiveLog", content):
         raise RuntimeError("一键演出日志节点执行失败")
 
 

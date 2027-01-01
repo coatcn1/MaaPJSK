@@ -8,7 +8,7 @@ import traceback
 from maa.agent.agent_server import AgentServer
 from maa.custom_action import CustomAction
 
-from project_sekai.diagnostics import load_policy
+from project_sekai.diagnostics import load_policy, send_task_log
 from project_sekai.game_login import GameLogin
 from project_sekai.maa_device import MaaDevice
 from project_sekai.mysekai import MODES, MySekai
@@ -17,10 +17,7 @@ from project_sekai.ocr import LineOcr
 
 
 def visible_log(context, text):
-    print(text, flush=True)
-    if not context.tasker.stopping:
-        context.run_task("MySekaiLog", {"MySekaiLog": {"focus": {
-            "Node.Action.Succeeded": {"content": text, "display": ["log"]}}}})
+    send_task_log(context, "MySekaiLog", text)
 
 
 def create_workflow(context, root):

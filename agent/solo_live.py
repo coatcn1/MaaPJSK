@@ -8,6 +8,7 @@ import traceback
 from maa.agent.agent_server import AgentServer
 from maa.custom_action import CustomAction
 
+from project_sekai.diagnostics import send_task_log
 from project_sekai.maa_device import MaaDevice
 from project_sekai.game_login import login_at_task_start
 from project_sekai.solo_live import SoloLive
@@ -93,12 +94,7 @@ def re_integer(value) -> bool:
 
 
 def visible_log(context, content: str):
-    print(content, flush=True)
-    if context.tasker.stopping:
-        return
-    detail = context.run_task("SoloChartLiveLog", {"SoloChartLiveLog": {"focus": {
-        "Node.Action.Succeeded": {"content": content, "display": ["log"]}}}})
-    if not detail or not detail.status.succeeded:
+    if not send_task_log(context, "SoloChartLiveLog", content):
         raise RuntimeError("单人谱面任务日志节点执行失败")
 
 
