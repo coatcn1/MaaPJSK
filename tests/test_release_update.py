@@ -389,6 +389,30 @@ class ReleaseUpdateTests(unittest.TestCase):
             self.assertEqual((target / name).read_bytes(), name.encode())
         self.assertFalse((target / "resource/mysekai/probe.png").exists())
 
+        archive = output / "MaaPJSK-v0.9.0-win-x64-update.zip"
+        plan = release.prepare_update(self.root, archive, archive.with_suffix(".zip.sha256"))
+        self.addCleanup(shutil.rmtree, plan.parent, ignore_errors=True)
+        self.assertTrue(self.apply(plan)["updated"])
+        # 仅执行本测试构建的可信入口。实际更新器在安装前只校验文件，不执行下载的代码。
+        probe = """import json, runpy, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+entry = json.loads((root / "interface.json").read_text(encoding="utf-8"))["agent"]["child_args"][0]
+server = root / entry
+sys.path.insert(0, str(server.parent))
+runpy.run_path(str(server), run_name="installed_probe")
+from project_sekai import chart_player, sus_chart
+print(json.dumps([chart_player.START_ANCHOR_VERSION, chart_player.TOUCH_PLAN_VERSION,
+                  sus_chart.STANDALONE_FLICK_GUARD, chart_player.TAP_FIT_OUTLIER_GUARD,
+                  chart_player.FLICK_CHORD_FIT_GUARD, chart_player.ANCHOR_HORIZON_GUARD]))
+"""
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("MAAPJSK_")}
+        for installed in (target, self.root):
+            result = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-c", probe, str(installed)],
+                                    cwd=self.folder.name, env=clean, capture_output=True, encoding="utf-8", timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout.splitlines()[-1]), [151, 178, True, True, True, True])
+
     def test_online_prepare_at_current_version_does_not_fetch_assets(self):
         output = StringIO()
         with (patch.object(sys, "argv", ["update-release.py", "prepare", "--root", str(self.root)]),

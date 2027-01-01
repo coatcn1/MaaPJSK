@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from bisect import bisect_left, bisect_right
 from itertools import groupby
 import math
 import os
 import time
-from typing import Callable
+from typing import Callable, NamedTuple
 
 import cv2
 import numpy as np
@@ -27,14 +27,17 @@ GOLD_TAP_PAIR_GUARD = (os.environ.get('MAAPJSK_GOLD_TAP_PAIR_GUARD') == '1'
                       and os.environ.get('MAAPJSK_GOLD_TAP_HEAD_GUARD') != '0'
                       and os.environ.get('MAAPJSK_GOLD_TAP_FOLLOWERS_GUARD') != '0')
 GOLD_TAP_SINGLE_FOLLOWER_GUARD = GOLD_TAP_PAIR_GUARD and os.environ.get('MAAPJSK_GOLD_TAP_SINGLE_FOLLOWER_GUARD') == '1'
-# 蓝色上下文改变可接受的首头集合，启用时隔离旧校准；两个主保护回退仍优先。
+# 沿用已有的混色开场开关。时差核验占用新的版本区间，隔离此前各组校准。
 GOLD_TAP_BLUE_CONTEXT_GUARD = (os.environ.get('MAAPJSK_GOLD_TAP_BLUE_CONTEXT_GUARD') == '1'
                               and os.environ.get('MAAPJSK_GOLD_TAP_HEAD_GUARD') != '0'
                               and os.environ.get('MAAPJSK_GOLD_TAP_FOLLOWERS_GUARD') != '0')
 TAP_FIT_OUTLIER_GUARD = os.environ.get('MAAPJSK_TAP_FIT_OUTLIER_GUARD') != '0'
+FLICK_CHORD_FIT_GUARD = os.environ.get('MAAPJSK_FLICK_CHORD_FIT_GUARD') == '1'
+ANCHOR_HORIZON_GUARD = os.environ.get('MAAPJSK_ANCHOR_HORIZON_GUARD') == '1'
 START_ANCHOR_VERSION = ((30 if GOLD_TAP_SINGLE_FOLLOWER_GUARD else 29 if GOLD_TAP_PAIR_GUARD else 28)
-                        + (3 if GOLD_TAP_BLUE_CONTEXT_GUARD else 0)
-                        + (6 if TAP_FIT_OUTLIER_GUARD else 0))
+                        + (21 if GOLD_TAP_BLUE_CONTEXT_GUARD else 0)
+                        + (6 if TAP_FIT_OUTLIER_GUARD else 0) + (30 if FLICK_CHORD_FIT_GUARD else 0)
+                        + (64 if ANCHOR_HORIZON_GUARD else 0))
 _WIDE_FIT_RESIDUAL_PX = 12
 _STRICT_FIT_RESIDUAL_PX = 4
 
@@ -720,7 +723,7 @@ def gold_tap_slide_following_context(chart) -> tuple[Gesture, ...]:
         return ()
 
 
-def first_note_y(frame: np.ndarray, gesture: Gesture, baseline: np.ndarray | None = None, *, simultaneous_gestures=(), dense_following_gestures=(), gold_tap_following_gestures=(), gold_tap_slide_following_gestures=(), reject_passed_slide=False, gold_tap_head_guard=False, gold_slide_pair_guard=False, gold_tap_followers_guard=False, gold_tap_slide_follower_guard=False, gold_tap_slide_evidence=None, observation=None) -> float | None:
+def first_note_y(frame: np.ndarray, gesture: Gesture, baseline: np.ndarray | None = None, *, simultaneous_gestures=(), dense_following_gestures=(), gold_tap_following_gestures=(), gold_tap_slide_following_gestures=(), reject_passed_slide=False, gold_tap_head_guard=False, gold_slide_pair_guard=False, gold_tap_followers_guard=False, gold_tap_slide_follower_guard=False, gold_tap_slide_evidence=None, observation=None, gold_tap_depths=None) -> float | None:
     """只追踪谱面第一音的开场锚点；演奏开始后不再识别音符。"""
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     if gesture.critical or gesture.points[0].kind in {2, 6}:
@@ -805,8 +808,10 @@ def first_note_y(frame: np.ndarray, gesture: Gesture, baseline: np.ndarray | Non
 
     if gold_head:
         head_sources = []
+        head_boxes = []
         slide_follower = (validated_gold_tap_slide_follower(gesture, gold_tap_slide_following_gestures)
                           if gold_tap_slide_follower_guard else ())
+        require_source = bool(slide_follower) or gold_tap_depths is not None
         unconfirmed_heads = []
         core = cv2.inRange(hsv, (15, 0, 235), (45, 110, 255))
         _, core_labels, core_stats, _ = cv2.connectedComponentsWithStats(core, connectivity=8)
@@ -818,6 +823,8 @@ def first_note_y(frame: np.ndarray, gesture: Gesture, baseline: np.ndarray | Non
             actual = core_labels[y:y + height, x:x + width] == label
             # 完整亮芯先测量再验证变化，不能用差分后的半芯替代真实横条。
             if baseline is not None and np.count_nonzero(changed[y:y + height, x:x + width][actual]) < area * .75:
+                if gold_tap_depths is not None:
+                    unconfirmed_heads.append(float(y + height / 2))
                 continue
             padding = max(2, math.ceil(height / 2))
             strip = component_labels[max(0, y - padding):min(frame.shape[0], y + height + padding),
@@ -826,14 +833,14 @@ def first_note_y(frame: np.ndarray, gesture: Gesture, baseline: np.ndarray | Non
             labels = np.unique(sources)
             # 金色芯低饱和时几乎不在外框掩膜里；用周围完整外框和同高两侧确认足量、唯一来源。
             if len(labels) != 1 or len(sources) < width:
-                if slide_follower:
+                if require_source:
                     unconfirmed_heads.append(float(y + height / 2))
                 continue
             source = labels[0]
             left = component_labels[y:y + height, max(0, x - padding):x + 2]
             right = component_labels[y:y + height, x + width - 2:min(frame.shape[1], x + width + padding)]
             if np.count_nonzero(left == source) < height or np.count_nonzero(right == source) < height:
-                if slide_follower:
+                if require_source:
                     unconfirmed_heads.append(float(y + height / 2))
                 continue
             fx, fy, fw, fh = component_stats[source][:4]
@@ -845,20 +852,33 @@ def first_note_y(frame: np.ndarray, gesture: Gesture, baseline: np.ndarray | Non
                 return None
             # 后继轨迹向上延伸不改变首 TAP 前沿；未越界但仍向下伸出一个芯高时不是首头。
             if not y + height <= bottom <= y + 2 * height:
-                if slide_follower:
+                if require_source:
                     unconfirmed_heads.append(float(y + height / 2))
                 continue
             candidates.append(y + height / 2)
             head_sources.append((y + height / 2, int(source), int(height)))
+            if gold_tap_depths is not None:
+                head_boxes.append(_GoldHeadBox(float(y + height / 2), int(height), float(x + width / 2), int(width), int(source)))
         # 较前完整芯来源仍未知时保留未知；不能忽略孤立噪点并让后方长条芯接管首 TAP。
+        if gold_tap_depths is not None:
+            if observation is not None:
+                count = len(candidates) + len(unconfirmed_heads)
+                observation.update(nonempty=count > 0, multiple_gold_heads=count > 1)
+                if 1 <= count <= 33:
+                    # 未确认芯及其后方不作证据。即使前面完整，含未知的帧也不能进入拟合。
+                    barrier = max(unconfirmed_heads, default=0.)
+                    observation['gold_head_boxes'] = sorted((b for b in head_boxes if b.y > barrier), reverse=True)
+                    observation['unknown_gold_tail'] = bool(unconfirmed_heads)
+            if unconfirmed_heads:
+                return None
         if slide_follower and candidates and any(y >= max(candidates) for y in unconfirmed_heads):
             return None
         if len(candidates) == 1:
             return candidates[0]
         followers = validated_gold_tap_followers(gesture, gold_tap_following_gestures) if gold_tap_followers_guard else ()
         # 多芯必须由真实后继音解释，且每颗来自不同的完整来源；同一外框的半芯仍整组拒绝。
-        if ((not followers and not slide_follower)
-                or not 2 <= len(head_sources) <= (2 if slide_follower else len(followers) + 1)
+        limit = 33 if gold_tap_depths is not None else (2 if slide_follower else len(followers) + 1)
+        if (not 2 <= len(head_sources) <= limit
                 or len({source for _, source, _ in head_sources}) != len(head_sources)):
             return None
         ordered = sorted(head_sources)
@@ -868,6 +888,10 @@ def first_note_y(frame: np.ndarray, gesture: Gesture, baseline: np.ndarray | Non
             return None
         if slide_follower and gold_tap_slide_evidence is not None:
             gold_tap_slide_evidence["pair_confirmed"] = True
+        if gold_tap_depths is not None:
+            # 只交出通过原来源、裁边和前沿门槛的实测芯。尚未核对谱面时差，不能直接选最前芯。
+            gold_tap_depths.extend(float(row[0]) for row in reversed(ordered))
+            return None
         return ordered[-1][0]
 
     for contour in cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
@@ -984,6 +1008,33 @@ def chart_bound_head_guard_requested():
     return os.environ.get('MAAPJSK_CHART_BOUND_HEAD_GUARD') == '1' and os.environ.get('MAAPJSK_GOLD_TAP_HEAD_GUARD') != '0'
 
 
+def _valid_opening_gesture(value, *, include_trace=False):
+    if (not isinstance(value, Gesture) or value.kind not in {'tap', 'slide', 'trace'} or type(value.critical) is not bool
+            or type(value.flick) is not int or value.flick not in range(7)
+            or not value.points
+            or value.kind in {'tap', 'trace'} and len(value.points) != 1
+            or value.kind == 'trace' and value.flick != 0
+            or value.kind == 'slide' and (len(value.points) < 2 or value.end <= value.start)):
+        return False
+    previous = -math.inf
+    for index, point in enumerate(value.points):
+        kinds = ({2} if value.kind == 'tap' and value.critical else {1, 3} if value.kind == 'tap' else
+                 {6} if value.kind == 'trace' and value.critical else {5} if value.kind == 'trace' else {1} if index == 0 else
+                 {2} if index == len(value.points) - 1 else {3, 4, 5})
+        if (not isinstance(point, Point) or isinstance(point.time, bool) or not math.isfinite(point.time)
+                or point.time < previous or type(point.kind) is not int or point.kind not in kinds
+                or type(point.lane) is not int or type(point.width) is not int
+                or not 2 <= point.lane < point.lane + point.width <= 14
+                or type(point.direction) is not int or point.direction not in range(7)
+                or value.kind in {'tap', 'trace'} and point.direction != 0
+                or value.kind == 'slide' and index == len(value.points) - 1 and point.direction != value.flick):
+            return False
+        if include_trace and value.kind == 'trace' and point.path_node is not True:
+            return False
+        previous = point.time
+    return True
+
+
 def chart_bound_head_groups(chart, expected_first, *, include_trace=False):
     """只按真实首时刻元数据建立相接子组，间隙两侧不得共用虚构的整跨度横头。"""
     try:
@@ -992,30 +1043,8 @@ def chart_bound_head_groups(chart, expected_first, *, include_trace=False):
         heads = tuple(value for value in chart.gestures if abs(value.start - expected_first.start) <= 1e-9)
         if not 1 <= len(heads) <= 12 or not any(value is expected_first for value in heads):
             return ()
-        for value in heads:
-            if (not isinstance(value, Gesture) or value.kind not in {'tap', 'slide', 'trace'} or type(value.critical) is not bool
-                    or type(value.flick) is not int or value.flick not in range(7)
-                    or not value.points
-                    or value.kind in {'tap', 'trace'} and len(value.points) != 1
-                    or value.kind == 'trace' and value.flick != 0
-                    or value.kind == 'slide' and (len(value.points) < 2 or value.end <= value.start)):
-                return ()
-            previous = -math.inf
-            for index, point in enumerate(value.points):
-                kinds = ({2} if value.kind == 'tap' and value.critical else {1, 3} if value.kind == 'tap' else
-                         {6} if value.kind == 'trace' and value.critical else {5} if value.kind == 'trace' else {1} if index == 0 else
-                         {2} if index == len(value.points) - 1 else {3, 4, 5})
-                if (not isinstance(point, Point) or isinstance(point.time, bool) or not math.isfinite(point.time)
-                        or point.time < previous or type(point.kind) is not int or point.kind not in kinds
-                        or type(point.lane) is not int or type(point.width) is not int
-                        or not 2 <= point.lane < point.lane + point.width <= 14
-                        or type(point.direction) is not int or point.direction not in range(7)
-                        or value.kind in {'tap', 'trace'} and point.direction != 0
-                        or value.kind == 'slide' and index == len(value.points) - 1 and point.direction != value.flick):
-                    return ()
-                if include_trace and value.kind == 'trace' and point.path_node is not True:
-                    return ()
-                previous = point.time
+        if not all(_valid_opening_gesture(value, include_trace=include_trace) for value in heads):
+            return ()
         groups = []
         ordered = sorted(heads, key=lambda value: value.points[0].lane)
         if any(left.points[0].lane + left.points[0].width > right.points[0].lane for left, right in zip(ordered, ordered[1:])):
@@ -1578,7 +1607,7 @@ def _mature_fit_window(samples, seconds):
     return window
 
 
-def _anchor_fit_candidates(recent, captured_at, short_window, *, preserve_quality=False):
+def _anchor_fit_candidates(recent, captured_at, short_window, *, preserve_quality=False, keep_late_perspective=False):
     origin = recent[0][0]
     offsets = np.array([sample[0] - origin for sample in recent])
     heights = np.array([sample[1] for sample in recent])
@@ -1601,11 +1630,47 @@ def _anchor_fit_candidates(recent, captured_at, short_window, *, preserve_qualit
         residual = float(np.max(np.abs(heights - predicted)))
         if 60 <= current_velocity <= 9000 and residual <= (_STRICT_FIT_RESIDUAL_PX if short_window else _WIDE_FIT_RESIDUAL_PX):
             # 已进入歧义等待后，早模型不能仅因剩余时间不足就消失并放行迟模型。
-            if preserve_quality or first_hit <= captured_at + .8:
+            if (preserve_quality or first_hit <= captured_at + .8
+                    or (keep_late_perspective and name == "perspective" and residual <= _STRICT_FIT_RESIDUAL_PX)):
                 quality_candidates.append((residual, name, first_hit))
             if preserve_quality or captured_at + .040 <= first_hit <= captured_at + .8:
                 candidates.append((residual, name, first_hit))
     return candidates, quality_candidates
+
+
+def _refit_flick_chord(samples, captured_at, original):
+    # 同刻滑键的横条在顶部重叠，最早的薄边可能比稳定轨迹偏高。保留首组身份，只复核时钟。
+    if len(samples) < 12 or samples[0][1] >= 70 or original[0] <= _STRICT_FIT_RESIDUAL_PX:
+        return None
+    tail = _mature_fit_window(samples, .500)
+    if tail is None:
+        return None
+    origin = samples[0][0]
+    times = np.array([t - origin for t, _ in samples])
+    heights = np.array([y for _, y in samples])
+    tail_times, tail_heights = np.asarray(tail).T
+    rate, intercept = np.polyfit(tail_times - origin, np.log(tail_heights + 30), 1)
+    if rate <= 0:
+        return None
+    errors = np.exp(times * rate + intercept) - 30 - heights
+    # 由独立末段反推连续薄边的长度，采样间隔不同会截到不同帧数。不能反复删点试出合格结果。
+    count = 0
+    while count < 3 and heights[count] < 70 and 5 < errors[count] <= 18:
+        count += 1
+    if (not count or samples[count][0] >= tail[0][0]
+            or np.max(np.abs(errors[count:])) > _STRICT_FIT_RESIDUAL_PX):
+        return None
+    reference = origin + (math.log(600) - intercept) / rate
+    candidates, _ = _anchor_fit_candidates(samples[count:], captured_at, True, preserve_quality=True)
+    # 不能删除其它可行模型以消除歧义，也不允许把后继音当作新的首音。
+    if len(candidates) != 1:
+        return None
+    residual, model, hit = candidates[0]
+    if (model != 'perspective' or residual > _STRICT_FIT_RESIDUAL_PX or abs(hit - reference) > .020
+            or not .015 <= hit - original[2] <= .060 or not .040 <= hit - captured_at <= .800):
+        return None
+    return samples[count:], candidates, {'excluded_samples': samples[:count], 'reference_first_hit': float(reference),
+                                    'original_first_hit': float(original[2]), 'reason': 'flick_chord_top_edge'}
 
 
 def _refit_single_tap_outlier(samples, captured_at):
@@ -1641,10 +1706,187 @@ def _refit_single_tap_outlier(samples, captured_at):
     }
 
 
+class _GoldHeadBox(NamedTuple):
+    y: float
+    height: int
+    center_x: float
+    width: int
+    source: int
+
+
+@dataclass
+class _GoldTapTiming:
+    first: Point
+    delays: tuple[tuple[float, Gesture], ...]
+    repeat_delay: float
+    multiple_seen: bool = False
+    confirmed_frames: int = 0
+    matched_delays: tuple[float, ...] = ()
+    seed_aligned: bool = False
+    sequence: bool = False
+    witnesses: list[tuple[float, float]] = field(default_factory=list)
+
+    def same_lane(self, note):
+        head = note.points[0]
+        return (head.lane, head.width) == (self.first.lane, self.first.width)
+
+    @classmethod
+    def from_chart(cls, chart, first):
+        try:
+            if (not isinstance(chart, Chart) or not _ordinary_gold_tap(first) or chart.first is not first
+                    or sum(g is first for g in chart.gestures) != 1):
+                return None
+            point = first.points[0]
+            delays = []
+            for note in chart.gestures:
+                if note is first:
+                    continue
+                if (type(note.start) not in {int, float} or not math.isfinite(note.start)
+                        or note.start <= first.start + 1e-9):
+                    return None
+                if note.start > first.start + 1.:
+                    continue
+                if not _valid_opening_gesture(note) or note.flick not in {0, 1, 3, 4}:
+                    return None
+                if first_note_color(note) != 'gold':
+                    continue
+                if len(delays) >= 32:
+                    return None
+                delays.append((note.start - first.start, note))
+            delays.sort(key=lambda item: item[0])
+            for dt, note in delays:
+                head = note.points[0]
+                if (head.lane, head.width) == (point.lane, point.width) and _ordinary_gold_tap(note):
+                    return cls(point, tuple(delays), dt)
+            return None
+        except (AttributeError, TypeError, ValueError, IndexError):
+            return None
+
+    def predicts_front(self, samples, captured_at, front):
+        # 先独立预测首头。新一帧不能参与证明自己的身份，也不能跨过断流重新播种。
+        if (len(samples) < 3 or front < samples[-1][1] + 3
+                or not 0 < captured_at - samples[-1][0] <= .5):
+            return False
+        history = samples[-32:]
+        origin = history[0][0]
+        times = np.array([when - origin for when, _ in history])
+        heights = np.array([y for _, y in history])
+        if times[-1] < .060 or np.max(np.diff(times)) > .5:
+            return False
+        rate, intercept = np.polyfit(times, np.log(heights + 30), 1)
+        if (not 1 <= rate <= 10
+                or np.max(np.abs(heights + 30 - np.exp(rate * times + intercept))) > _STRICT_FIT_RESIDUAL_PX):
+            return False
+        expected = math.exp(rate * (captured_at - origin) + intercept)
+        return (abs(front + 30 - expected) <= _WIDE_FIT_RESIDUAL_PX
+                and all(abs(front + 30 - expected * math.exp(-rate * dt)) > _WIDE_FIT_RESIDUAL_PX
+                        for dt, _ in self.delays))
+
+    def match(self, samples, captured_at, depths):
+        if (len(depths) < 2 or not samples or not 40 < samples[0][1] < 130
+                or not self.predicts_front(samples, captured_at, depths[0])):
+            return None
+        # 在实测首头轨迹内反查后芯经过同一高度的时差，禁止外推缺失后芯或复用同一颗音。
+        trajectory = samples + [(captured_at, depths[0])]
+        log_y = np.log([y + 30 for _, y in trajectory])
+        elapsed = [captured_at - when for when, _ in trajectory]
+        matched = []
+        for y in depths[1:]:
+            if y < samples[0][1]:
+                return None
+            measured = np.interp(math.log(y + 30), log_y, elapsed)
+            choices = [(dt, note) for dt, note in self.delays if abs(dt - measured) <= .020]
+            if len(choices) != 1:
+                return None
+            dt, note = choices[0]
+            # 紧随首头的独立普通金 TAP 必须在场。更远的长条只能核对自身，不能替代这一对。
+            if not self.same_lane(note) or (not matched and dt != self.repeat_delay) or (matched and dt <= matched[-1]):
+                return None
+            matched.append(dt)
+        self.matched_delays = tuple(matched)
+        self.confirmed_frames += 1
+        return depths[0]
+
+    @staticmethod
+    def aligned(box: _GoldHeadBox, point: Point):
+        expected = point.width * (1000 / 12) * box.y / 570
+        tolerance = max(3., expected * .15)
+        return (abs(box.center_x - (640 + (point.x - 640) * box.y / 570)) <= tolerance
+                and abs(box.width - expected) <= tolerance)
+
+    def match_sequence(self, samples, captured_at, boxes, unknown_tail):
+        # 密集时前几帧可能只有一颗可辨的单头。保留这颗真实首头，不能从后排组合重新开始。
+        if (not self.seed_aligned or not samples or not 40 < samples[0][1] < 130
+                or len(self.delays) < 2 or len(boxes) < 2 or not self.aligned(boxes[0], self.first)):
+            return None
+        front = boxes[0].y
+        gap = front - boxes[1].y
+        height = max(boxes[0].height, boxes[1].height)
+        if gap <= height:
+            return None
+        history = self.witnesses or samples
+        if not 0 < captured_at - history[-1][0] <= .5 or front < history[-1][1] + 3:
+            return None
+        start, seed = samples[0]
+        rate = math.log((front + 30) / (seed + 30)) / (captured_at - start)
+        # 即便早期两个头很近，也不得用偏离首点运动的帧替换历史，再等错误轨迹自行稳定。
+        if (not 1 <= rate <= 10 or any(abs(y + 30 - (seed + 30) * math.exp(rate * (t - start)))
+                                      > _STRICT_FIT_RESIDUAL_PX for t, y in history)):
+            return None
+        # 投影与实测时差同时限定每颗后芯，异轨、同刻也必须逐一对应，不能以一个宽框代替多个头。
+        matched = {}
+        sources = {}
+        for box in boxes[1:]:
+            if box.source == boxes[0].source:
+                return None
+            delay = math.log((front + 30) / (box.y + 30)) / rate
+            choices = [i for i, (dt, note) in enumerate(self.delays)
+                       if abs(dt - delay) <= .020 and self.aligned(box, note.points[0])]
+            if len(choices) != 1 or choices[0] in matched:
+                return None
+            index = choices[0]
+            matched[index] = box
+            sources.setdefault(box.source, []).append(index)
+        last = self.delays[max(matched)][0]
+        times = {self.delays[i][0] for i in matched}
+        if (last < self.repeat_delay or any(i not in matched for i, (dt, note) in enumerate(self.delays)
+                if dt <= last and (self.same_lane(note) or dt in times))):
+            return None
+        # 远处同刻相接的横芯可以共用外框，只用于排除干扰，不能充当两颗独立的时差证据。
+        independent = 0
+        for members in sources.values():
+            if len(members) == 1:
+                independent += 1
+                continue
+            members.sort(key=lambda i: matched[i].center_x)
+            for left, right in zip(members, members[1:]):
+                t, a = self.delays[left]
+                u, b = self.delays[right]
+                lx, rx = matched[left], matched[right]
+                if (t != u or t <= self.repeat_delay or abs(lx.y - rx.y) > 3
+                        or a.points[0].lane + a.points[0].width != b.points[0].lane
+                        or rx.center_x - lx.center_x < (lx.width + rx.width) / 2 - 2):
+                    return None
+        # 前排尚未拉开时只作运动连续性的交叉核验，不能加入拟合。作出决定前仍需此前的独立预测。
+        predicted = self.predicts_front(history, captured_at, front)
+        self.witnesses = [*history[-31:], (captured_at, front)]
+        if not predicted or unknown_tail or independent < 2 or gap <= max(25, 2 * height):
+            return None
+        self.sequence = True
+        self.matched_delays = tuple(self.delays[i][0] for i in sorted(matched))
+        self.confirmed_frames += 1
+        return front
+
+
 class StartAnchor:
     def __init__(self, gesture: Gesture, *, minimum_samples: int = 2, simultaneous_gestures=(), dense_following_gestures=(), gold_tap_following_gestures=(), gold_tap_slide_following_gestures=(), gold_tap_context_chart=None) -> None:
         self.gesture = gesture
         self.minimum_samples = minimum_samples
+        self.flick_chord_fit_guard = (FLICK_CHORD_FIT_GUARD and minimum_samples >= 4
+            and gesture.kind == 'tap' and gesture.flick and gesture.points[0].kind == 2
+            and isinstance(gold_tap_context_chart, Chart) and gold_tap_context_chart.first == gesture
+            and sum(note.kind == 'tap' and bool(note.flick) and abs(note.start - gesture.start) <= 1e-9
+                    for note in gold_tap_context_chart.gestures) >= 2)
         self.tap_fit_outlier_guard = (TAP_FIT_OUTLIER_GUARD and minimum_samples >= 4
             and gesture.kind == 'tap' and not gesture.flick
             and (gold_tap_context_chart is None or isinstance(gold_tap_context_chart, Chart) and sum(
@@ -1700,12 +1942,23 @@ class StartAnchor:
                     self.gold_tap_single_follower_guard = pair_context.follower_lane is not None
         if self.gold_tap_mixed_context_guard:
             self.chart_bound_tracker = ChartBoundHeadTracker(gold_tap_context_chart, gesture, trace_heads=False)
+        # 原本已有明确后继或首组跟踪依据的开场完全沿用原路径。
+        self.gold_tap_timing = None
+        if (self.gold_tap_blue_context_guard and self.gold_tap_head_guard and self.gold_tap_followers_guard
+                and self.chart_bound_tracker is None and not self.gold_tap_following_gestures
+                and not self.gold_tap_slide_following_gestures and minimum_samples >= 4
+                and (gold_tap_mixed_context_guard_requested()
+                     or not gold_tap_mixed_context_eligible(gold_tap_context_chart, gesture))):
+            self.gold_tap_timing = _GoldTapTiming.from_chart(gold_tap_context_chart, gesture)
         # 本局创建时冻结保护设置；明确主开关优先，兼容旧试验开关，空值不关闭默认保护。
         guard_setting = os.environ.get("MAAPJSK_START_ANCHOR_AMBIGUITY_GUARD")
         if guard_setting not in {"0", "1"}:
             guard_setting = os.environ.get("MAAPJSK_START_ANCHOR_AMBIGUITY_TRIAL")
         self.ambiguity_guard = guard_setting != "0"
         self.ambiguity_defer: dict | None = None
+        self.horizon_guard = (ANCHOR_HORIZON_GUARD and minimum_samples >= 4
+                              and self.chart_bound_tracker is None and self.gold_tap_timing is None)
+        self.horizon_wait: dict | None = None
 
     def observe(self, frame: np.ndarray, captured_at: float, *, capture_seconds: float = 0.0) -> float | None:
         if self.baseline is None:
@@ -1731,6 +1984,7 @@ class StartAnchor:
                 raise RuntimeError("首音候选未确认运动且等待超时，拒绝从歌曲中途开始")
             self.failure_reason = "trajectory_gate_timeout"
             raise RuntimeError("首音轨迹未通过同步门槛且等待超时，拒绝从歌曲中途开始")
+        timing = self.gold_tap_timing
         try:
             slide_evidence = {}
             legacy_seed_required = self.gold_tap_mixed_context_guard or self.gold_tap_pair_guard
@@ -1767,6 +2021,7 @@ class StartAnchor:
                     raise RuntimeError('真实首组身份已丢失，拒绝等待后继重新建立首音：' + self.chart_bound_tracker.status)
             else:
                 self.observation = {'nonempty': False, 'reason': 'legacy_rejected'}
+                depths = [] if timing is not None else None
                 y = first_note_y(frame, self.gesture, self.baseline, simultaneous_gestures=self.simultaneous_gestures,
                             dense_following_gestures=self.dense_following_gestures, reject_passed_slide=True,
                             gold_tap_following_gestures=self.gold_tap_following_gestures,
@@ -1774,8 +2029,21 @@ class StartAnchor:
                             gold_tap_followers_guard=self.gold_tap_followers_guard,
                             gold_tap_slide_following_gestures=self.gold_tap_slide_following_gestures,
                             gold_tap_slide_follower_guard=self.gold_tap_slide_follower_guard,
-                            gold_tap_slide_evidence=slide_evidence, observation=self.observation)
+                            gold_tap_slide_evidence=slide_evidence, observation=self.observation, gold_tap_depths=depths)
                 self.observation.update(reason='legacy_candidate' if y is not None else self.observation['reason'], measured_y=y)
+                if timing is not None:
+                    timing.multiple_seen |= self.observation.get('multiple_gold_heads', False)
+                    boxes = self.observation.get('gold_head_boxes', ())
+                    if timing.multiple_seen:
+                        # 即使双芯还未确认，后续单芯也可能是剩下的后继，不能再按单头跟踪。
+                        y = None if timing.sequence else timing.match(self.samples, captured_at, depths)
+                        if y is None and (timing.sequence or not timing.confirmed_frames):
+                            y = timing.match_sequence(self.samples, captured_at, boxes,
+                                                      self.observation.get('unknown_gold_tail', False))
+                        self.observation.update(reason='gold_tap_timing_confirmed' if y is not None else 'gold_tap_timing_wait',
+                                                measured_y=y, gold_tap_depths=depths)
+                    elif y is not None and not self.samples:
+                        timing.seed_aligned = len(boxes) == 1 and timing.aligned(boxes[0], timing.first)
         except FirstHeadOutsideWindow:
             self.failure_reason = "first_head_outside_window"
             if self.gold_tap_mixed_context_guard or self.gold_tap_pair_guard:
@@ -1806,6 +2074,8 @@ class StartAnchor:
                 # 小幅倒退不是向下运动，也不延长候选期限；已建立轨迹始终不能重置。
                 return None
         self.samples.append((captured_at, y))
+        if timing is not None and timing.confirmed_frames < (8 if timing.sequence else 3):
+            return None
         if self.gold_tap_pair_guard and not self.chart_bound_tracker.repeated_pair_confirmed:
             return None
         if slide_context_active:
@@ -1819,7 +2089,9 @@ class StartAnchor:
         # 已有足够轨迹时直接利用最近 1.25 秒、最多 32 点；不为凑宽窗口等待新帧。
         # 慢链路仍沿用原五帧与低样本门禁，宽窗口不合格时也不能退回噪声短窗口。
         trace_check = None
-        if len(self.samples) >= 8 and (recent[-1][0] - recent[0][0] < .250 or self.ambiguity_defer is not None):
+        if len(self.samples) >= 8 and (recent[-1][0] - recent[0][0] < .250 or self.ambiguity_defer is not None
+                                      or self.horizon_wait is not None
+                                      or timing is not None):
             if self.chart_bound_tracker is not None and self.chart_bound_tracker.trace_identity_requires_constellation:
                 # 已逐帧证明身份的 TRACE 只用成熟近期运动预测时刻，避免顶部非平稳段拖偏外推。
                 recent = _mature_fit_window(self.samples, .500)
@@ -1829,10 +2101,14 @@ class StartAnchor:
                     return None
                 fit_window = "trace_recent_trajectory"
             else:
-                wider = [sample for sample in self.samples[-32:] if captured_at - sample[0] <= 1.25]
+                # 密集序列只用已拉开前沿且逐颗确认的真实帧拟合，不拿顶部孤立首点补足时间跨度。
+                limit = min(32, timing.confirmed_frames) if timing is not None and timing.sequence else 32
+                wider = [sample for sample in self.samples[-limit:] if captured_at - sample[0] <= 1.25]
                 if len(wider) >= 8 and wider[-1][0] - wider[0][0] >= .250:
                     recent = wider
                     fit_window = "wide_trajectory"
+        if (timing is not None or self.horizon_wait is not None) and fit_window != "wide_trajectory":
+            return None
         if len(recent) < 2 or recent[-1][1] - recent[0][1] < 25:
             return None
         short_window = len(recent) < self.minimum_samples
@@ -1869,8 +2145,22 @@ class StartAnchor:
             return first_hit - self.gesture.start
         if y < 230:
             return None
+        check_horizon = self.horizon_guard and fit_window == "wide_trajectory"
         candidates, quality_candidates = _anchor_fit_candidates(
-            recent, captured_at, short_window, preserve_quality=trace_check is not None)
+            recent, captured_at, short_window, preserve_quality=trace_check is not None,
+            keep_late_perspective=check_horizon)
+        if check_horizon:
+            # 800 毫秒只限制派发。若严格合格的透视解会按原一像素规则胜出，等下一帧，
+            # 不能因它暂时在窗口外就采用更早的解，也不直接使用这个窗口外的预测。
+            late = next((fit for fit in quality_candidates if fit[2] > captured_at + .8), None)
+            if late is not None:
+                if candidates and late[0] <= min(candidates)[0] + 1.:
+                    if self.horizon_wait is None:
+                        self.horizon_wait = {"captured_at": captured_at, "first_hit": late[2],
+                                             "residual_pixels": late[0], "early_hit": min(candidates)[2],
+                                             "sample_count": len(self.samples)}
+                    return None
+                quality_candidates.remove(late)
         check_candidates, check_quality = (_anchor_fit_candidates(trace_check, captured_at, False, preserve_quality=True)
                                            if trace_check is not None else ([], []))
         if self.ambiguity_guard and fit_window in {"wide_trajectory", "trace_recent_trajectory"}:
@@ -1898,6 +2188,16 @@ class StartAnchor:
                         raise RuntimeError("首音轨迹模型时刻仍有歧义且启动余量不足，拒绝从歌曲中途开始")
                     return None
         outlier_refit = None
+        if (self.flick_chord_fit_guard and fit_window == 'wide_trajectory' and self.chart_bound_tracker is None
+                and recent[0] == self.samples[0] and capture_seconds > 0
+                and (self.ambiguity_defer is None or (
+                    captured_at > self.ambiguity_defer['last_captured_at']
+                    and self.ambiguity_defer['earliest_hit'] - captured_at > capture_seconds + .080
+                    and len(_anchor_fit_candidates(recent, captured_at, False, preserve_quality=True)[0]) == 1))
+                and len(quality_candidates) == len(candidates) == 1 and candidates[0][1] == 'perspective'):
+            refit = _refit_flick_chord(recent, captured_at, candidates[0])
+            if refit is not None:
+                recent, candidates, outlier_refit = refit
         if not candidates:
             # 原宽窗已经有质量合格的模型时，保留其等待或拒绝，避免改变原本正常开场。
             if (self.tap_fit_outlier_guard and self.chart_bound_tracker is None
@@ -1918,9 +2218,23 @@ class StartAnchor:
             if name != "perspective":
                 selection = "perspective_pixel_tie"
             residual, name, first_hit = perspective
+        if self.horizon_wait is not None:
+            # 等待不能清空历史、换用后继或退回短窗。新帧仍须给出一致且余量充足的透视解。
+            if (name != "perspective" or residual > _STRICT_FIT_RESIDUAL_PX
+                    or abs(first_hit - self.horizon_wait["first_hit"]) > .080
+                    or first_hit - captured_at <= max(0., capture_seconds) + .080):
+                return None
         if outlier_refit is not None and (abs(first_hit - outlier_refit['reference_first_hit']) > .020
                 or first_hit - captured_at <= capture_seconds + .080):
             return None
+        if timing is not None and (name != 'perspective' or residual > _STRICT_FIT_RESIDUAL_PX
+                or first_hit - captured_at <= max(0., capture_seconds) + .080):
+            return None
+        if timing is not None and timing.sequence:
+            start, seed = self.samples[0]
+            rate = math.log((y + 30) / (seed + 30)) / (captured_at - start)
+            if abs(first_hit - (captured_at + math.log(600 / (y + 30)) / rate)) > .020:
+                return None
         if trace_check is not None:
             if not check_candidates:
                 self.observation['timing_windows'] = {'status': 'waiting_check_model'}
@@ -1962,8 +2276,15 @@ class StartAnchor:
                                    for error, model, hit in candidates]}
         if trace_check is not None:
             self.fit['timing_windows'] = dict(self.observation['timing_windows'])
+        if self.horizon_wait is not None:
+            self.fit["horizon_wait"] = {**self.horizon_wait, "waited_s": captured_at - self.horizon_wait["captured_at"]}
         if outlier_refit is not None:
             self.fit['tap_outlier_refit'] = outlier_refit
+        if timing is not None:
+            self.fit['gold_tap_timing'] = {'confirmed_frames': timing.confirmed_frames,
+                                           'matched_delays_ms': [dt * 1000 for dt in timing.matched_delays]}
+            if timing.sequence:
+                self.fit['gold_tap_timing']['sequence'] = True
         if self.ambiguity_guard:
             self.fit["ambiguity_guard"] = {"enabled": True, "deferred": self.ambiguity_defer is not None}
             if self.ambiguity_defer is not None:
