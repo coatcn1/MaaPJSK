@@ -329,8 +329,30 @@ class GameLogin:
         persist()
         self.pause(1.)
 
+    def _relaunch_after_update(self, persist):
+        # 只拉起已被系统结束的日服，不再点击 UU。即使回执丢失也占用本次重启预算。
+        event = {"page": "uu", "action": "relaunch_after_update",
+                 "elapsed": round(self.clock() - self._started, 2)}
+        self.check_stop()
+        if self.clock() >= self._deadline:
+            return
+        self.report["recovery_actions"].append(event)
+        self.report["restart_requests"] += 1
+        self.report["launch_requests"] += 1
+        # 冷启动从本次拉起开始计时，沿用原报告和操作次数，后续失焦不能再次续期。
+        self._deadline = self.clock() + 60.
+        try:
+            self.device.checked_shell("monkey -p com.sega.pjsekai -c android.intent.category.LAUNCHER 1")
+            event["relaunch_sent"] = True
+        except InterruptedError:
+            raise
+        except (OSError, RuntimeError) as error:
+            event["error"] = str(error)
+        self.safe_log("系统更新中断了日服启动，已复核 UU 加速并请求重新启动一次，等待游戏主页")
+        persist()
+
     def run(self, *, wait_for_home=False, resume=False, deadline=None, return_home=False, after_data_update=False,
-            restarted=False):
+            restarted=False, uu_start=None):
         if resume and hasattr(self, '_session'):
             directory, report = self._session
         else:
@@ -353,7 +375,7 @@ class GameLogin:
             self._last_title = self._last_popup = float('-inf')
             self._popup_kind = self._popup_fingerprint = None
             self._popup_attempts = 0
-            self._saw_game = False
+            self._saw_game = uu_start is not None
             self._title_tapped = self._downloading = False
             self._after_data_update = after_data_update
             self._managed_login = wait_for_home or return_home
@@ -376,6 +398,8 @@ class GameLogin:
                 self._deadline = min(self._deadline, deadline)
             deadline = self._deadline
             stable_home = 0
+            uu_pid = uu_start.launched_game_pid() if uu_start is not None and recover else None
+            next_exit_check = self._started
             if resume and self.clock() >= deadline:
                 # 输入期限耗尽后只读接纳用户已经返回的真实主页；不重置登录预算或重新点标题。
                 for _ in range(2):
@@ -501,7 +525,14 @@ class GameLogin:
                         return report
                 else:
                     stable_home = 0
-                if not foreground and not self._saw_game and report["launch_requests"] == 0:
+                if (not foreground and uu_pid and not report["restart_requests"]
+                        and not report["title_requests"] and not report["popup_requests"]
+                        and self.clock() >= next_exit_check):
+                    next_exit_check = self.clock() + 2.
+                    if uu_start.confirmed_update_exit(uu_pid):
+                        self._relaunch_after_update(persist)
+                        deadline = self._deadline
+                elif not foreground and not self._saw_game and report["launch_requests"] == 0:
                     self._managed_login = True
                     report["launch_requests"] += 1
                     persist()
