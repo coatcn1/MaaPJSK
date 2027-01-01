@@ -14,7 +14,7 @@ class FailureSummary:
         if not isinstance(parameters, dict) or not {'execution_id', 'summary_id'} <= set(parameters):
             raise ValueError('失败汇总缺少本次 MFA 执行身份')
         parameters = {key: parameters[key] for key in ('execution_id', 'summary_id')}
-        if mode not in {'solo', 'cooperative'} or any(
+        if mode not in {'solo', 'challenge', 'cooperative'} or any(
                 not isinstance(value, str) or re.fullmatch(r'[0-9a-f]{32}', value) is None
                 for value in parameters.values()):
             raise ValueError('失败汇总执行身份无效')

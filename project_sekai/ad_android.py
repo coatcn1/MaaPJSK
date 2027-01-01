@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
+import gzip
+import hashlib
+from pathlib import Path
 import re
+from uuid import uuid4
 
 from .ad_controls import AdControl, UNITY_WEB_DISPLAY
 from .uu_game_start import GAME, GAME_ACTIVITIES, focused_app
 
 
 APPLOVIN = "AppLovinFullscreenImmersiveActivity"
+AD_WINDOW_SHA256 = "11aa4ece97715be0c44d5c6ff58fd9bc2c624549158641679f81d67919b097e7"
 _GAME_COMPONENTS = frozenset((
     "com.sega.pjsekai/com.google.firebase.MessagingUnityPlayerActivity",
     "com.sega.pjsekai/com.unity3d.player.UnityPlayerActivity",
@@ -28,6 +34,26 @@ _VIEW = re.compile(r"^( +)([\w.$]+)\{([^}]*)\}")
 _RECT = re.compile(r"(?:^|\s)(-?\d+),(-?\d+)-(-?\d+),(-?\d+)(?=\s|$)")
 _FLAGS = re.compile(r"(?:^|\s)([VIG][A-Z.]{8})(?=\s|$)")
 _FULL = (0, 0, 1280, 720)
+
+
+def active_window_command():
+    """构造一次性完整树读取命令。未构建或文件不符时沿用系统 dump。"""
+    try:
+        dex = (Path(__file__).resolve().parents[1] / "resource/ad-window.dex").read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(dex).hexdigest() != AD_WINDOW_SHA256:
+        return None
+    # 沿用控制器的同一条 shell 通道，不安装服务。每次只接受本次命令成功生成的完整 XML。
+    data = base64.b64encode(gzip.compress(dex, mtime=0)).decode("ascii")
+    return (
+        f'umask 077; d=/data/local/tmp/maapjsk_ad_{uuid4().hex}; mkdir "$d" || exit 1; '
+        'trap \'rm -f "$d/window.dex" "$d/view.xml"; rmdir "$d"\' EXIT; '
+        'export CLASSPATH=/system/framework/uiautomator.jar:"$d/window.dex"; '
+        f'if echo {data} | base64 -d | gzip -d > "$d/window.dex" && chmod 400 "$d/window.dex" && '
+        'timeout 4 app_process /system/bin AdWindowDump "$d/view.xml" >/dev/null 2>&1 && test -s "$d/view.xml"; '
+        'then head -c 262145 "$d/view.xml"; else echo MAAPJSK_UI_PENDING; fi'
+    )
 
 
 def ad_focus(output, known):

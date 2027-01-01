@@ -138,7 +138,7 @@ public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
                     throw new InvalidDataException("完整演出截图开关必须为布尔值");
                 var retry = value["play_failure_retry_count"];
                 if (retry is not null && (retry.Type != JTokenType.Integer || retry.Value<long>() is < 0 or > 99))
-                    throw new InvalidDataException("中途失败重试次数必须为 0 到 99 的整数");
+                    throw new InvalidDataException("演出失败重试次数必须为 0 到 99 的整数");
                 var playFailureRetryCount = retry?.Value<int>() ?? 0;
                 if (touchOffsetMs is < -300 or > 300 || bonusIndex is < 0 or > 11)
                     throw new InvalidDataException("触控偏移或体力数量越界");
@@ -215,7 +215,7 @@ public sealed partial class PerformanceSettingsUserControlModel : ViewModelBase
         if (EngineIndex is < 0 or > 1 || TouchOffsetMs is < -300 or > 300 || BonusIndex is < 0 or > 11
             || PlayFailureRetryCount is < 0 or > 99)
         {
-            StatusText = "修改未保存：触控偏移须为 -300 到 300 ms，每局体力须沿用游戏设置或为 0 到 10，中途失败重试为 0 到 99。";
+            StatusText = "修改未保存：触控偏移须为 -300 到 300 ms，每局体力须沿用游戏设置或为 0 到 10，演出失败重试为 0 到 99。";
             return;
         }
         var previousLogging = MaaPjskDiagnostics.Disabled;

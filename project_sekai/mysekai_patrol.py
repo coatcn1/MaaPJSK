@@ -6,7 +6,7 @@ from pathlib import Path
 from .mysekai_atlas import OVERHEAD, Pose, TerrainAtlas, wrap
 from .mysekai_navigation import FieldNavigator
 from .mysekai_pages import SITES
-from .mysekai_resources import outside_controls, toolboxes
+from .mysekai_resources import RAIN, outside_controls, toolboxes
 from .mysekai_routes import TerrainGraph, retreat_point, short_retreat
 from .mysekai_supplies import FieldSupplies, supply_priority
 
@@ -15,9 +15,11 @@ MAPS = Path(__file__).resolve().parents[1]/"resource"/"mysekai"
 
 # 巡查区域的途经点。实际方向由落地视角和实测路网决定，随机采集物不存进固定地图。
 PATROLS = {
+    # 东侧矿石会同时封住两条相邻直线。由南岸进入东南角，西岸只走到河弯，
+    # 不穿过河边的灌木去找另一侧的旧观察点。
     "meadow": ((-1604, 553), (-2500, 717), (-1569, -363), (-1176, -227), (-735, -1363),
                (526, -994), (1234, -718), (1675, 107), (1350, -421), (42, -40), (308, 1046),
-               (1922, 873), (2193, 1287), (1504, 1171), (634, 1945), (-843, 2046), (-1148, 1505)),
+               (-843, 2046), (-1208, 1690), (634, 1945), (1504, 1171), (1922, 873), (2193, 1287)),
     # 先穿过南岸花丛，再沿外圈去北岛。仅走外圈时，摇杆和角色会挡住内侧的掉落。
     "flowers": ((-790, 896), (194, 1287), (-991, 836), (-1946, 487), (-1677, 1629), (-812, 2315),
                 (686, 2178), (2424, 1819), (2078, 923), (992, 1166), (154, 516), (-60, -349),
@@ -26,8 +28,19 @@ PATROLS = {
     "beach": ((1334, -943), (2399, -746), (2595, 691), (1663, 1642), (171, 1746), (87, 1007),
               (-961, 1537), (-1904, 877), (-1568, 96), (-2188, -999), (-1794, -2148), (-1146, -2700),
               (-293, -1490), (47, -274), (171, -1389), (249, -2512)),
-    "ruins": ((-1383, 700), (-1340, -498), (-196, -1320), (962, -749), (468, 330), (1158, 446), (1602, -584)),
+    # 西边两处废料堆在路网外侧。沿原路在最靠西的弯道停步，避开摇杆遮挡。
+    "ruins": ((-1383, 700), (-1508, 108), (-1340, -498), (-196, -1320), (962, -749), (468, 330),
+              (1158, 446), (1602, -584)),
 }
+
+
+def survey_goals(site, report):
+    route = PATROLS[site]
+    if report.get("mode") != "pickup" and report.get("weather") in RAIN:
+        # 实机见过虹光植株的是原野东南角、花田北岛。先看这两段，未确认收获再走余下路段。
+        start = {"meadow": 10, "flowers": 11}.get(site, 0)
+        return route[start:] + route[:start]
+    return route
 
 
 # 同一路线在不同朝向下的可见范围差别很大，按路网、摇杆和人物遮挡择取几组观察方向。
@@ -36,7 +49,7 @@ SURVEY_HEADINGS = {
     "meadow": (58., -74.),
     "flowers": (64., 120., -74.),
     "beach": (38., 126., -176., -58.),
-    "ruins": (53., -106.),
+    "ruins": (-155., -12.),
 }
 
 
@@ -220,14 +233,18 @@ class MappedPatrol:
                 return result
             if not self.ready():
                 return "done"
-            if result == "unconfirmed":
-                self.task.log("未能确认拾取提示，跳过这处掉落并继续巡路")
             # 偏离巡查道路时回到刚才的观测点，避免沿采集物连续追到未知区域。
             near = self.graph.nearest_lane(self.position)
             if result == "blocked" or not near or near[0] > 180.:
                 back = self.nav.travel([saved], radius=105., seconds=3.2)
                 if back not in ("arrived", "overshoot"):
                     return back
+                # 掉落可能落在回程方向，直到回到路上才被拾取。用松杆后的两帧核对，
+                # 原来的去重记录继续生效，不能因为没读到提示再次采集。
+                if self.task.note_materials(settle=True):
+                    result = "receipt"
+            if result == "unconfirmed":
+                self.task.log("未能确认拾取提示，跳过这处掉落并继续巡路")
         return "clear"
 
     def check_boxes(self):
@@ -312,7 +329,8 @@ class MappedPatrol:
     def survey(self, site, *, goals=None, resuming=False):
         if not self.ready():
             return
-        itinerary = PATROLS[site] if goals is None else tuple(goals)
+        plan = survey_goals(site, self.task.report)
+        itinerary = plan if goals is None else tuple(goals)
         if not self.enter(site):
             # 接续任务时可能站在浅海等无法和底图匹配的地方。先去下一区域，
             # 再从已知传送点重试一次，沿用巡路中途丢定位的次数与时间限制。
@@ -321,16 +339,20 @@ class MappedPatrol:
                 self.task.event("survey_deferred", planned=len(itinerary))
                 self.task.log(f"{SITES[site].label}起点未定位，稍后从传送点重新确认")
             return
-        # 雨中先把体力留给发光植株、海桶和音色。其余天气的地面光环本身就有天气限定素材。
-        self.priority = 0 if self.task.report.get("weather") in ("雨", "雨の夜") else 1
+        # 雨天先在两片草地找虹光植株。到遗迹、海滩后可以顺路采堆，减少来回传送。
+        weather = self.task.report.get("weather")
+        clover = site in ("meadow", "flowers") and weather in RAIN
+        tone = site == "ruins" and weather == "晴れ"
+        self.priority = 0 if clover or tone else 1
         start = self.harvest.actions
         reached = 0
         offset = 0
-        if resuming and itinerary and itinerary == PATROLS[site][-len(itinerary):]:
-            offset = len(PATROLS[site])-len(itinerary)
+        if resuming and itinerary and itinerary == plan[-len(itinerary):]:
+            offset = len(plan)-len(itinerary)
         nav = self.nav
         nav.allow_dash = not resuming and not self.forbidden
         self.task.event("itinerary", goals=itinerary, resuming=resuming)
+        first_event = len(self.task.report.get("events", ()))
         for index, goal in enumerate(itinerary):
             if not self.ready():
                 break
@@ -341,6 +363,11 @@ class MappedPatrol:
             self.task.event("waypoint", goal=goal, reason=result, pose=self.nav.pose.data())
             if result == "arrived":
                 reached += 1
+                if (clover and self.task.report.get("mode") != "pickup"
+                        and any(e["kind"] == "material" and e["name"] == "四葉のクローバー"
+                                for e in self.task.report.get("events", ())[first_event:])):
+                    self.task.log(f"{SITES[site].label}已确认拾取四叶草，结束本区优先巡查")
+                    break
             elif result in ("lost", "blocked", "limit", "done"):
                 if result != "done":
                     if not resuming and result in ("lost", "blocked"):
@@ -436,7 +463,7 @@ class MappedPatrol:
 
     def revisit_all(self, order):
         # 先跨区找天气素材和地面光环，再使用剩余体力。第二轮从刚才停下的区域优先选路。
-        for ceiling in (1, 3):
+        for ceiling in (1.5, 3):
             for site in self.revisit_order(order):
                 if not self.ready() or self.task.clock() >= self.task.deadline-120.:
                     return

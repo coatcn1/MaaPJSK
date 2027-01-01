@@ -337,6 +337,8 @@ class ReleaseUpdateTests(unittest.TestCase):
         interface = json.loads((repo / "interface.json").read_text(encoding="utf-8-sig"))
         release.write_json(source / "interface.json", {**interface, "version": "0.9.0"})
         put(source, "resource/pipeline/test.json", b"{}")
+        put(source, "resource/ad-window.dex", b"window-reader")
+        put(source, "resource/probe.dex", b"unrelated")
         for name in release_package.MYSEKAI_MAPS:
             put(source, name, name.encode())
         put(source, "resource/mysekai/probe.png", b"private")
@@ -362,7 +364,9 @@ class ReleaseUpdateTests(unittest.TestCase):
             put(mfa, name, b"private-user-state")
         runtime = Path(self.folder.name) / "python.zip"
         runtime.write_bytes(b"neutral-runtime-fixture")
-        with patch.object(release_package.subprocess, "check_output", side_effect=["", "a" * 40]), patch.object(release_package, "MODEL_HASHES", model_hashes):
+        with (patch.object(release_package.subprocess, "check_output", side_effect=["", "a" * 40]),
+              patch.object(release_package, "MODEL_HASHES", model_hashes),
+              patch("project_sekai.ad_android.AD_WINDOW_SHA256", hashlib.sha256(b"window-reader").hexdigest())):
             target = release_package.build(source, mfa, runtime, output, "0.9.0")
         expected = {"MaaPJSK-v0.9.0-win-x64.zip", "MaaPJSK-v0.9.0-win-x64-update.zip"}
         self.assertEqual({p.name for p in output.glob("*.zip")}, expected)
@@ -370,6 +374,8 @@ class ReleaseUpdateTests(unittest.TestCase):
             self.assertTrue((output / (name + ".sha256")).is_file())
         for name in expected:
             with zipfile.ZipFile(output / name) as package:
+                self.assertEqual(package.read("resource/ad-window.dex"), b"window-reader")
+                self.assertNotIn("resource/probe.dex", package.namelist())
                 for entry in ("scripts/live-launch-defaults.ps1", "scripts/live-launch-defaults.txt", "agent/server.py"):
                     self.assertEqual(package.read(entry), (repo / entry).read_bytes())
         with zipfile.ZipFile(output / "MaaPJSK-v0.9.0-win-x64-update.zip") as package:

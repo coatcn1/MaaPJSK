@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from .ad_android import APPLOVIN, ad_focus, read_native_layer, return_command, task_pair
-from .ad_controls import AdWindow, read_window, web_overlay_control
+from .ad_android import APPLOVIN, active_window_command, ad_focus, read_native_layer, return_command, task_pair
+from .ad_controls import UNITY_WEB_DISPLAY, AdWindow, read_window, web_overlay_control
 from .device import DeviceReadError
 from .uu_game_start import GAME, GAME_ACTIVITIES
 
@@ -72,6 +72,7 @@ class AdPlayback:
             self.native_video_seen = False
             self.pending_trees = 0
             self.needs_full_tree = False
+            self.active_tree = False
             self.compact = self.timer_active = False
             self.stalled_at = None
             self.return_candidate = None
@@ -339,20 +340,36 @@ class AdPlayback:
         # 计时阶段只做间隔探测。持续播放的动画可能让 UI Automator 等不到空闲，不能连发重试。
         if elapsed < MIN_PLAYBACK:
             self.next_read = min(MIN_PLAYBACK, elapsed+9.)
+        # Unity 网页的持续动画会让系统 dump 一直等不到空闲。仅在连续超时后改用短等待的完整树，
+        # 每轮仍只读一次，坏树、计时和失焦都回到常规读取。不同来源的按钮不能累计确认。
+        active = None
+        if (current[1] == "sdk:" + UNITY_WEB_DISPLAY and elapsed >= MIN_PLAYBACK
+                and not self.timer_active and (self.active_tree or self.pending_trees >= 2)):
+            active = active_window_command()
         compact_reader = getattr(task.device, "ad_compact_hierarchy", None)
-        compact = bool(compact_reader and not self.timer_active and not self.needs_full_tree and elapsed >= MIN_PLAYBACK
-                       and (self.compact or self.pending_trees >= 2))
+        compact = bool(not active and compact_reader and not self.timer_active and not self.needs_full_tree
+                       and elapsed >= MIN_PLAYBACK and (self.compact or self.pending_trees >= 2))
         self.attempt["ui_reads"] += 1
-        if compact:
+        if active:
+            self.attempt["active_reads"] = self.attempt.get("active_reads", 0) + 1
+            xml = task.device.checked_shell(active)
+            if xml.strip() == "MAAPJSK_UI_PENDING":
+                xml = None
+            method = "active_window"
+        elif compact:
             self.attempt["compact_reads"] = self.attempt.get("compact_reads", 0) + 1
-        xml = compact_reader() if compact else task.device.ad_hierarchy()
+            xml = compact_reader()
+            method = "compressed"
+        else:
+            xml = task.device.ad_hierarchy()
+            method = "uiautomator"
         if self.focus() != current:
             self.reset_detection()
             return
         self.last_player_at = task.clock()
         window = read_window(xml, current[1], compressed=compact,
                              native_video_seen=self.native_video_seen)
-        method = "compressed" if compact else "uiautomator"
+        self.active_tree = bool(active and window.size and not window.timer)
         # 动画可能只留出连续三次成功的读取窗口。已经知道需要父层的播放器不能让压缩树占掉首个样本。
         if (window.status in {"video", "native_video", "requires_full_tree", "unverified_native"}
                 or window.tiktok_layout or window.control and window.control.source.startswith(
@@ -360,7 +377,7 @@ class AdPlayback:
             self.needs_full_tree = True
         # 压缩树去掉了部分父容器，只能用明确 ID 或完整文字。出现有效候选后需从同一来源再确认。
         self.compact = compact and window.control is not None
-        self.pending_trees = self.pending_trees + 1 if xml is None and not compact else 0
+        self.pending_trees = self.pending_trees + 1 if xml is None and method == "uiautomator" else 0
         if window.timer or (window.size and not compact):
             self.timer_active = window.timer
         self.record_window("pending" if xml is None else window.status, window, elapsed)
@@ -438,7 +455,7 @@ class AdPlayback:
         task.device.tap(control.x, control.y)
         record["acknowledged"] = True
         task.persist()
-        channel = {"compressed": "压缩控件树", "activity_view": "安卓原生窗口",
+        channel = {"compressed": "压缩控件树", "activity_view": "安卓原生窗口", "active_window": "动态页面控件树",
                    "web_overlay": "网页悬浮层", "uiautomator": "界面树"}[method]
         task.log(f"广告第 {self.attempt['index']} 次，{channel}连续三次确认并已请求{action}")
         self.pause(1.2)
@@ -510,8 +527,8 @@ class AdPlayback:
                 state = self.task.observe_game_return(lambda: self.focus() == current)
             if state is not None:
                 self.attempt["game_return_state"] = state
-            if state == "reward_notice":
-                state = self.task.clear_reward_notice(self.attempt, self.deadline)
+            if state in ("reward_notice", "watch_incomplete"):
+                state = self.task.clear_reward_notice(self.attempt, self.deadline, state)
                 self.attempt["game_return_state"] = state
                 if state in {"home", "street", "street_cm"}:
                     # 只有收起已确认的提示并复核主页后，才离开播放器循环去找手机。普通意外退回仍拒绝。

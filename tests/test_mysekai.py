@@ -757,7 +757,16 @@ class TaskTests(unittest.TestCase):
         progress = patrol_progress(events, PATROLS)
         self.assertEqual(progress["meadow"], dict(planned=17, reached=16, missing=[17]))
         self.assertEqual(progress["ruins"]["reached"], 0)
-        self.assertEqual(progress_text(progress), "野外观察点到达 16/24　原野 16/17（未到 17 号），遗迹 0/7")
+        self.assertEqual(progress_text(progress), "野外观察点到达 16/25　原野 16/17（未到 17 号），遗迹 0/8")
+
+    def test_deferred_rain_survey_uses_its_actual_waypoint_numbers(self):
+        goals = PATROLS["meadow"]
+        order = goals[10:]+goals[:10]
+        events = [dict(kind="priority_order", areas=["meadow"]),
+                  dict(kind="survey_deferred", site="meadow", planned=len(goals)),
+                  dict(kind="itinerary", site="meadow", goals=order, resuming=True)]
+        events.extend(dict(kind="waypoint", site="meadow", goal=p, reason="arrived") for p in order[1:])
+        self.assertEqual(patrol_progress(events, PATROLS)["meadow"]["missing"], [1])
 
     def test_resumed_visit_keeps_the_original_number_and_updates_the_final_report(self):
         goals = PATROLS["meadow"]

@@ -52,18 +52,22 @@ public sealed class MaaPjskFailureSummary
         var value = JObject.Parse(File.ReadAllText(path))["play_failure_retry_count"];
         if (value is null) return 0;
         if (value.Type != JTokenType.Integer || value.Value<long>() is < 0 or > 99)
-            throw new InvalidDataException("中途失败重试次数无效，拒绝开始任务。");
+            throw new InvalidDataException("演出失败重试次数无效，拒绝开始任务。");
         return value.Value<int>();
     }
 
+    // 队列注册和实际写入必须查同一份入口表，避免新任务只在设置页或汇总中生效。
+    public static string? ModeFor(string entry) => entry switch
+    {
+        "SoloChartLive" => "solo",
+        "ChallengeChartLive" => "challenge",
+        "CooperativeChartLive" or "FiveVsFiveChartLive" => "cooperative",
+        _ => null
+    };
+
     public string? Prepare(string entry, string? parameters)
     {
-        var mode = entry switch
-        {
-            "SoloChartLive" => "solo",
-            "CooperativeChartLive" or "FiveVsFiveChartLive" => "cooperative",
-            _ => null
-        };
+        var mode = ModeFor(entry);
         if (mode is null) return parameters;
         lock (_sync)
         {
@@ -79,7 +83,7 @@ public sealed class MaaPjskFailureSummary
             var param = JToken.Parse(parameters ?? "{}");
             if (param is not JObject && param is not JArray)
                 throw new InvalidDataException("任务管线覆盖参数必须是对象或对象数组。");
-            var node = mode == "solo" ? "SoloChartLiveRun" : "CooperativeChartLiveRun";
+            var node = mode == "cooperative" ? "CooperativeChartLiveRun" : entry + "Run";
             JObject custom = new();
             var layers = param is JArray array ? array.ToArray() : [param];
             foreach (var layer in layers)
@@ -134,7 +138,7 @@ public sealed class MaaPjskFailureSummary
             var notices = new List<MaaPjskFailureNotice>();
             foreach (var (id, mode, configuredLimit) in _runs)
             {
-                var label = mode == "solo" ? "单人谱面演出" : "协力谱面演出";
+                var label = mode switch { "solo" => "单人谱面演出", "challenge" => "挑战演出", _ => "协力谱面演出" };
                 try
                 {
                     if (configuredLimit == 0) continue;

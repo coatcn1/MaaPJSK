@@ -361,6 +361,38 @@ class AdRewardsTests(unittest.TestCase):
         self.assertNotEqual(pages.observe(frame)["state"], "new_data")
         pages.ocr.read.assert_not_called()
 
+    def test_incomplete_cm_requires_the_entire_message_and_single_ok_without_game_conflicts(self):
+        pages = AdRewardPages.__new__(AdRewardPages)
+        pages.anchors = {}
+        pages.ocr = Mock()
+        pages.navigator = SimpleNamespace(templates={"life_hud": None, "playing": None}, threshold=.83)
+        first, last, ok = (294, 306, 986, 337), (600, 335, 680, 365), (608, 406, 672, 443)
+        line = "CM視聴を完了できなかったため、報酬を受け取ることができませんで"
+        for case in ("valid", "partial", "question", "low", "other", "purchase", "two_buttons",
+                     "life_hud", "playing", "title", "wrong_size"):
+            with self.subTest(case=case), patch("project_sekai.ad_rewards.title_screen_visible",
+                                                return_value=case == "title"):
+                pages.navigator.match = lambda _, name, *args: (float(name == case), (0, 0))
+                frame = np.zeros((720, 1280, 3), np.uint8)
+                top = 200 if case == "wrong_size" else 248
+                frame[top:720-top, 251:1029] = (235, 235, 240)
+                if case == "two_buttons":
+                    frame[398:450, 414:626] = frame[398:450, 654:866] = 255
+                else:
+                    frame[398:450, 534:746] = 255
+                labels = {first: line, last: "した。", ok: "OK"}
+                if case == "partial":
+                    labels[first] = line[4:]
+                if case == "question":
+                    labels[last] = "すか？"
+                if case == "other":
+                    labels[first] = "CM視聴を開始します。"
+                if case == "purchase":
+                    labels[ok] = "購入"
+                pages.ocr.read.side_effect = lambda _, box: Reading(
+                    labels.get(box, ""), .7 if case == "low" and box == first else .99)
+                self.assertEqual(pages.observe(frame)["state"], "watch_incomplete" if case == "valid" else "unknown")
+
     def test_reward_notice_requires_cm_game_banner_and_receipt_without_hud(self):
         pages = AdRewardPages.__new__(AdRewardPages)
         pages.anchors = {}
@@ -655,6 +687,87 @@ class AdRewardsTests(unittest.TestCase):
                 self.assertEqual(len(notices), {"stuck": 2, "interrupted": 1}.get(case, 0))
                 self.assertEqual(workflow.report["normal_returns"], 0)
                 self.assertEqual(workflow.report["started_ads"], 0)
+
+    def test_incomplete_cm_at_start_and_after_delay_only_continues_from_actual_list(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workflow, device, clock = self.workflow(Path(directory))
+            device.state = "watch_incomplete"
+            capture, tap = device.screenshot, device.tap
+            dismissed, old_list = [], []
+
+            def receive():
+                if device.returned == 1 and len(dismissed) == 1:
+                    if old_list:
+                        device.state = "watch_incomplete"
+                    else:
+                        old_list.append(clock.now)
+                return capture()
+
+            def send(x, y):
+                if (x, y) == (640, 424):
+                    self.assertEqual(device.state, "watch_incomplete")
+                    self.assertEqual(workflow.report["normal_returns"], 0)
+                    dismissed.append((device.starts, clock.now))
+                    device.state = "rewards"
+                    raise RuntimeError("确认已生效但回执丢失")
+                if (x, y) == REWARD_POINT:
+                    self.assertEqual(device.state, "rewards")
+                tap(x, y)
+
+            device.screenshot, device.tap = receive, send
+            report = workflow.run()
+            self.assertEqual([count for count, _ in dismissed], [0, 1])
+            self.assertGreaterEqual(dismissed[1][1] - old_list[0], 1.5)
+            self.assertEqual((device.starts, report["started_ads"], report["normal_returns"]), (7, 7, 7))
+            self.assertEqual(report["incomplete_notice_requests"], 1)
+            self.assertEqual([item.get("reward_denied") for item in report["ads"]], [True] + [None] * 6)
+            self.assertNotIn("reward_denied", report)
+            self.assertIsNone(report["rewards_claimed"])
+            self.assertTrue(report["completed"])
+
+    def test_incomplete_cm_never_repeats_ok_or_proceeds_from_an_unconfirmed_page(self):
+        for case in ("changed", "store", "stop", "expired", "stuck", "unknown", "gone", "interrupted"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                workflow, device, clock = self.workflow(Path(directory), popups=False)
+                device.state = "watch_incomplete"
+                capture, tap = device.screenshot, device.tap
+                clicks = []
+
+                def receive():
+                    frame = capture()
+                    if device.screenshots == 2:
+                        if case == "store":
+                            device.store = True
+                        if case == "changed":
+                            device.state = "watch_confirm"
+                        if case == "gone":
+                            device.state = "rewards"
+                        if case == "expired":
+                            clock.now += 9.
+                    return frame
+
+                def send(x, y):
+                    if (x, y) == (640, 424):
+                        clicks.append(clock.now)
+                        if case == "unknown":
+                            device.state = "unrecognized"
+                        if case == "interrupted":
+                            raise InterruptedError()
+                        return
+                    tap(x, y)
+
+                device.screenshot, device.tap = receive, send
+                workflow.stop_requested = lambda: case == "stop" and device.screenshots >= 2
+                if case == "gone":
+                    workflow.run()
+                else:
+                    with self.assertRaises((InterruptedError, TimeoutError, RuntimeError)):
+                        workflow.run()
+                    self.assertFalse(device.events)
+                self.assertEqual(len(clicks), int(case in ("stuck", "unknown", "interrupted")))
+                self.assertEqual(device.starts, 0)
+                self.assertEqual(workflow.report["normal_returns"], 0)
+                self.assertLess(clock.now, 10.)
 
     def game_update_workflow(self, directory, *, starting=False):
         workflow, device, clock = self.workflow(Path(directory), max_popup_starts=2)

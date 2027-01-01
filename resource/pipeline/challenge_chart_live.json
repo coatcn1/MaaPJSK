@@ -134,7 +134,7 @@
     "custom_action_param": {},
     "focus": {
       "Node.Action.Starting": {
-        "content": "检查今日挑战与角色，最多演奏一曲",
+        "content": "检查今日挑战资格与角色，每日完成一曲",
         "display": [
           "log"
         ]

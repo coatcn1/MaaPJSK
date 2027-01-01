@@ -32,7 +32,7 @@ class FailureRetryBudget:
         self._publish()
 
     def record_failure(self, event_id, *, publish=True):
-        # 身份来自本轮内存事件，禁日志或报告换目录都不会重复计入同一次真实死亡。
+        # 同一局的开场拒绝与后续生命归零共用内存身份，禁日志或报告换目录都不重复计数。
         if event_id not in self._failures:
             self._failures.add(event_id)
             self.failure_count += 1
@@ -42,7 +42,7 @@ class FailureRetryBudget:
 
     def reserve_retry(self, event_id):
         if event_id not in self._failures:
-            raise ValueError('未确认真实死亡，不能预约重试')
+            raise ValueError('未确认本局失败，不能预约重试')
         if event_id in self._reserved or self.retries_used >= self.limit:
             return False
         self._reserved.add(event_id)
