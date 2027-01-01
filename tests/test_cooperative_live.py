@@ -15,6 +15,7 @@ import cooperative_live as agent
 import solo_live as solo_agent
 from project_sekai.cooperative_live import PAGE_AREAS, CooperativeLive, MissingCooperativeChart, RoomDisbanded, RoomMatchingTimeout
 from project_sekai.five_vs_five import FiveVsFivePages
+from project_sekai.device import DeviceReadError
 from project_sekai.maa_device import MaaDevice
 from project_sekai.live_end import LIFE_HUD_AREA
 from project_sekai.life_monitor import LifeDepleted, LifeGuard, ZeroLifeTemplate
@@ -2384,6 +2385,32 @@ class CooperativeTests(unittest.TestCase):
             self.assertIn('release_error',workflow.last_report)
             for name in ['home','back','tap']:getattr(workflow.device,name).assert_not_called()
             workflow.collect.assert_not_called()
+
+    def test_pending_capture_cannot_queue_another_capture_via_progress_or_abort_log(self):
+        workflow, clock, _ = self.ui_workflow(["home"])
+        context = SimpleNamespace(tasker=SimpleNamespace(stopping=False), run_task=Mock(),
+                                  run_action=Mock(return_value=SimpleNamespace(success=True)))
+        workflow.log = lambda content: agent.visible_log(context, content)
+        workflow.device.screenshot.side_effect = DeviceReadError("MFA 控制器 post_screencap 仍未结束")
+        report = {"phase": "settlement", "error": "原始异常", "playback": {"release_confirmed": True}}
+        with tempfile.TemporaryDirectory() as directory, patch("builtins.print"), \
+                patch("project_sekai.cooperative_live.append_cooperative_result_index"), \
+                patch("project_sekai.cooperative_live.time.monotonic", lambda: clock.now):
+            workflow.report_root = Path(directory)
+            with self.assertRaisesRegex(RuntimeError, "120"):
+                workflow.recover_runtime_failure(report, Path(directory), OSError("截图超时"))
+            saved = json.loads((Path(directory) / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["task_state"], "runtime_recovery_exhausted")
+            self.assertEqual(saved["error"], "原始异常")
+            self.assertEqual(saved["runtime_recovery"]["state"], "waiting_connection")
+            self.assertFalse(saved["completed"])
+            self.assertEqual(clock.now, 121.)
+            agent.visible_log(context, "协力中止")
+        context.run_task.assert_not_called()
+        self.assertGreaterEqual(context.run_action.call_count, 2)
+        self.assertEqual(context.run_action.call_args.args, ("CooperativeChartLiveLog",))
+        for name in ("home", "back", "tap"):
+            getattr(workflow.device, name).assert_not_called()
 
     def test_connection_wait_is_cancellable_and_never_counts_as_release_proof(self):
         workflow,clock,_=self.ui_workflow(['home'])

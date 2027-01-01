@@ -22,6 +22,16 @@ def framework_logging_enabled():
     return _framework_logging_enabled
 
 
+def send_task_log(context, node, content):
+    print(content, flush=True)
+    if context.tasker.stopping:
+        return True
+    # DirectHit 走 run_task 仍会排队截图。断连时只执行 DoNothing，让进度和中止通知不依赖截图回执。
+    focus = {"Node.Action.Succeeded": {"content": content, "display": ["log"]}}
+    detail = context.run_action(node, pipeline_override={node: {"focus": focus}})
+    return bool(detail and detail.success)
+
+
 def _warn(message):
     try:
         print(f"警告：{message}", flush=True)

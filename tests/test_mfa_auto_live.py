@@ -650,10 +650,12 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(messages, ["自动演出：已完成 0 / 总数 3", "自动演出：已完成 1 / 总数 3"])
 
     def test_progress_is_sent_to_mfa_log_without_toast(self) -> None:
-        context = SimpleNamespace(tasker=SimpleNamespace(stopping=False), run_task=Mock(
-            return_value=SimpleNamespace(status=SimpleNamespace(succeeded=True))))
+        context = SimpleNamespace(tasker=SimpleNamespace(stopping=False), run_task=Mock(),
+                                  run_action=Mock(return_value=SimpleNamespace(success=True)))
         auto_live._visible_log(context, "自动演出：已完成 2 / 总数 3")
-        entry, override = context.run_task.call_args.args
+        context.run_task.assert_not_called()
+        entry, = context.run_action.call_args.args
+        override = context.run_action.call_args.kwargs["pipeline_override"]
         self.assertEqual(entry, "AutoLiveLog")
         focus = override[entry]["focus"]["Node.Action.Succeeded"]
         self.assertEqual(focus["display"], ["log"])

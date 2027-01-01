@@ -4,7 +4,7 @@ import traceback
 from maa.agent.agent_server import AgentServer
 from maa.custom_action import CustomAction
 
-from project_sekai.diagnostics import load_policy
+from project_sekai.diagnostics import load_policy, send_task_log
 from project_sekai.game_login import login_at_task_start
 
 
@@ -12,10 +12,7 @@ from project_sekai.game_login import login_at_task_start
 class ProjectSekaiReturnHome(CustomAction):
     def run(self, context, argv):
         def log(message):
-            print(message, flush=True)
-            if not context.tasker.stopping:
-                context.run_task("ReturnHomeLog", {"ReturnHomeLog": {"focus": {
-                    "Node.Action.Succeeded": {"content": message, "display": ["log"]}}}})
+            send_task_log(context, "ReturnHomeLog", message)
 
         try:
             if context.tasker.stopping:

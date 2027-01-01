@@ -9,6 +9,7 @@ from maa.agent.agent_server import AgentServer
 from maa.context import Context
 from maa.custom_action import CustomAction
 
+from project_sekai.diagnostics import send_task_log
 from project_sekai.maa_device import MaaDevice
 from project_sekai.game_login import login_at_task_start
 from project_sekai.navigator import Navigator
@@ -40,15 +41,7 @@ def _round_count(raw: object) -> int:
 
 
 def _visible_log(context: Context, content: str) -> None:
-    print(content, flush=True)
-    if context.tasker.stopping:
-        return
-    detail = context.run_task("AutoLiveLog", {
-        "AutoLiveLog": {"focus": {"Node.Action.Succeeded": {
-            "content": content, "display": ["log"],
-        }}}
-    })
-    if not detail or not detail.status.succeeded:
+    if not send_task_log(context, "AutoLiveLog", content):
         raise RuntimeError("MFA 任务日志节点执行失败")
 
 
