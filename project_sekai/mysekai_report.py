@@ -15,6 +15,8 @@ MATERIAL_NAMES = {
     "雷光石": "雷光石", "想いの木材": "心意木材", "想いの石ころ": "心意石子",
     "設計図のきれはし": "设计图碎片", "四葉のクローバー": "四叶草", "まっさらな音色": "纯净音色",
     "流れ星のかけら": "流星碎片", "月光石": "月光石", "雪の結晶": "雪结晶", "あおぞらシーグラス": "蓝天海玻璃",
+    "ふわもこわたぐも": "蓬松棉云", "セカイビッツ": "世界碎粒", "スペースコンポーネント": "太空部件",
+    "シャボンバブル": "肥皂泡", "みずたま真珠": "水珠珍珠",
     "電池": "电池", "ライト": "灯", "電子基板": "电路板", "モーター": "马达", "ねじ": "螺丝",
     "最高のツルハシの先端": "顶级镐头", "最高のオノの刃": "顶级斧刃",
     "あじさいの種": "绣球花种子", "彩虹のビードロ": "彩虹玻璃",
@@ -42,7 +44,9 @@ def patrol_progress(events, plans):
                if e["kind"] == "waypoint" and e.get("goal") and e.get("reason") == "arrived"}
     result = {}
     for site in order:
-        goals = plans[site]
+        # 雨天会调整起点。若首次进区没能定位，第一次接续时才写入完整行程。
+        goals = next((e["goals"] for e in events if e["kind"] == "itinerary" and e["site"] == site
+                      and (not e.get("resuming") or len(e["goals"]) == len(plans[site]))), plans[site])
         missing = [i for i, p in enumerate(goals, 1) if (site, tuple(p)) not in arrived]
         result[site] = dict(reached=len(goals)-len(missing), planned=len(goals), missing=missing)
     return result

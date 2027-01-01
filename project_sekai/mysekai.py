@@ -15,7 +15,7 @@ from .mysekai_motion import GroundTracker, MapMemoryError, PatrolPath
 from .mysekai_pages import MySekaiPages, PageWaitTimeout, SITES, field_hud
 from .mysekai_patrol import PATROLS, MappedPatrol
 from .mysekai_report import MATERIAL_NAMES, confirmed_items, patrol_progress, progress_text, write_route
-from .mysekai_resources import field_order
+from .mysekai_resources import WEATHER_MATERIALS, field_order
 from .mysekai_vision import MENU_ENERGY_CENTER, energy, held_joystick
 from .mysekai_visitors import VisitorPatrol
 from .navigator import ENTRY_RESTART_AFTER
@@ -425,7 +425,11 @@ class MySekai:
         if weather and self.report.get("weather") != weather:
             self.report["weather"] = weather
             self.event("weather", name=weather)
-            self.log(f"家园天气为{weather}，按地物轮廓寻路")
+            material = WEATHER_MATERIALS.get(weather)
+            if material and self.report.get("mode") in ("daily", "gather", "gather_reserve"):
+                self.log(f"家园天气为{weather}，优先寻找可能掉落{MATERIAL_NAMES[material]}的发光堆")
+            else:
+                self.log(f"家园天气为{weather}，按地物轮廓寻路")
 
     def travel(self, destination):
         if destination == self.site:

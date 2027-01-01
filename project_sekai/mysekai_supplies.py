@@ -5,7 +5,7 @@ import math
 
 from .mysekai_atlas import OVERHEAD
 from .mysekai_drops import loose_drops, overhead_drops
-from .mysekai_resources import (cottons, hydrangeas, luminous_plants, overhead_barrels,
+from .mysekai_resources import (WEATHER_MATERIALS, cottons, luminous_plants, overhead_barrels,
                                 overhead_rings, overhead_spots, toolboxes)
 from .mysekai_vision import hand_button
 
@@ -20,24 +20,50 @@ class Supply:
         return math.hypot(*pose.local(*self.point))
 
 
+# 满月、彩虹的实测收获和雨夜仍在的零件堆。位置仅给本帧看见的光环排序，
+# 不据此生成目标、推断到账，未采样的地点保留为一般发光地面。
+_WEATHER_SPOTS = {
+    "meadow": ((-1940, 990), (846, -136), (1113, 1551)),
+    "ruins": ((-965, -383), (1890, 76)),
+}
+_PARTS_SPOTS = {
+    "meadow": ((272, -698), (177, 1992)),
+    "ruins": ((-85, 300), (-777, -975), (-594, -1359), (-283, -1270),
+              (-83, -1066), (210, -1368), (1197, 191), (1595, 192)),
+}
+
+
+def ground_kind(site, point, weather):
+    if weather in WEATHER_MATERIALS:
+        if site == "flowers" or any(math.dist(point, p) < 65. for p in _WEATHER_SPOTS.get(site, ())):
+            return "天气素材堆候选"
+        if any(math.dist(point, p) < 65. for p in _PARTS_SPOTS.get(site, ())):
+            return "零件堆候选"
+    return "发光地面"
+
+
 def scan_supplies(frame, pose, site, weather=None, *, loose_only=False):
+    for t in loose_drops(frame):
+        yield Supply("遗留掉落", pose.project(t.x, t.y, OVERHEAD), t.score)
     if loose_only:
-        for t in loose_drops(frame):
-            yield Supply("遗留掉落", pose.project(t.x, t.y, OVERHEAD), t.score)
         return
-    sources = [("遗留掉落", loose_drops), ("发光地面", overhead_spots), ("工具箱", toolboxes)]
+    spots = overhead_spots(frame, sunset=site == "ruins" and weather == "夕焼け")
+    for t in spots:
+        point = pose.project(t.x, t.y, OVERHEAD)
+        yield Supply(ground_kind(site, point, weather), point, t.score)
     if site in ("meadow", "flowers"):
-        rainy = weather in ("雨", "雨の夜")
-        # 雨天更常出现发光植株，其他天气同样可能遇到。绣球花仍要求雨天和花田。
-        rare = luminous_plants(frame)
+        # 同一处同时看到花团和花瓣堆光环时按堆处理。花田雨夜的绣球也有白棉的轮廓，
+        # 只在原野补采普通棉花，花田保留发光植物、素材堆及已掉落物。
+        rare = [t for t in luminous_plants(frame)
+                if all(math.hypot(t.x-s.x, t.y-s.y) > 72. for s in spots)]
         for t in rare:
             yield Supply("发光植株", pose.project(t.x, t.y, OVERHEAD), t.score)
-        flowers = hydrangeas(frame) if site == "flowers" and rainy else []
-        for t in flowers:
-            yield Supply("绣球花", pose.project(t.x, t.y, OVERHEAD), t.score)
+        if site == "flowers":
+            return
         for t in cottons(frame):
-            if all(math.hypot(t.x-h.x, t.y-h.y) > 72. for h in flowers+rare):
+            if all(math.hypot(t.x-h.x, t.y-h.y) > 72. for h in rare+spots):
                 yield Supply("棉花", pose.project(t.x, t.y, OVERHEAD), t.score)
+    sources = [("工具箱", toolboxes)]
     if site == "beach":
         sources.append(("漂流桶", overhead_barrels))
     if site == "ruins":
@@ -48,7 +74,8 @@ def scan_supplies(frame, pose, site, weather=None, *, loose_only=False):
 
 
 PRIORITY = {"遗留掉落": 0, "漂流桶": 0, "发光植株": 0, "音色波纹": 0,
-            "绣球花": .5, "发光地面": 1, "工具箱": 2, "棉花": 3}
+            "天气素材堆候选": .5, "发光地面": 1, "零件堆候选": 1.5, "工具箱": 2, "棉花": 3}
+COST = {"天气素材堆候选": 5, "发光地面": 5, "零件堆候选": 5, "漂流桶": 5, "音色波纹": 10}
 
 
 def supply_priority(report, name):
@@ -58,17 +85,18 @@ def supply_priority(report, name):
         return priority
     if report.get("mode") == "pickup":
         return math.inf
+    if name == "漂流桶" and report.get("weather") in WEATHER_MATERIALS:
+        priority = 1.5
     remaining = report.get("energy_percent")
     if type(remaining) is not int:
         return priority
     reserve = 10 if report.get("mode") == "gather_reserve" else 0
     budget = remaining - reserve
-    cost = {"发光地面": 5, "漂流桶": 5, "音色波纹": 10}.get(name, 2)
-    if cost > budget + 1:
+    if COST.get(name, 2) > budget + 1:
         return math.inf
     # 奇数余量至少留给一次 5% 的光环，其余可由 2% 的植物或工具箱补齐。
     # 优先级始终低于四叶草、木桶和音色，不为凑整放弃这些目标。
-    if name == "发光地面" and budget in (5, 7, 9, 11, 13):
+    if name == "发光地面" and budget in (5, 7, 9, 11, 13) and report.get("weather") not in WEATHER_MATERIALS:
         return .25
     return priority
 
@@ -238,7 +266,7 @@ class FieldSupplies:
                 return self.pickup(supply) if harvest.wait_in_ring() else "skip"
             # 人物会挡住脚下的物品，走近后沿用之前经两帧确认的地面位置，同时必须有徒手按钮。
             # 同一丛中相邻两株只隔约 140 个地面单位。进入目标近侧后才允许用手，避免摘到旁边的普通植株。
-            reach = 65. if supply.name in ("发光植株", "绣球花") else 149.
+            reach = 65. if supply.name in ("发光植株", "棉花") else 149.
             if distance <= reach and hand_button(task.previous_frame) and hand_button(task.last_frame):
                 task.evidence(f"gather-{harvest.actions+1}-near")
                 harvest.interact(hand_button, "徒手采集" + supply.name)
@@ -249,7 +277,7 @@ class FieldSupplies:
             if result in ("lost", "blocked"):
                 return interrupted(result)
         task.event("missed", resource=supply.name, pose=nav.pose.data())
-        if (distance <= 85. and supply.name in ("工具箱", "棉花", "绣球花", "发光植株")
+        if (distance <= 85. and supply.name in ("工具箱", "棉花", "发光植株")
                 and not hand_button(task.last_frame) and not hand_button(task.previous_frame)):
             harvest.missing_hand(supply.point)
         return "skip"

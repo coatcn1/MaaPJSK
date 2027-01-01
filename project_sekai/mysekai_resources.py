@@ -9,10 +9,23 @@ import numpy as np
 from .mysekai_vision import Target
 
 
+RAIN = ("雨", "雨の夜")
+WEATHER_MATERIALS = {
+    "夏日": "あおぞらシーグラス", "満月": "月光石", "流星群": "流れ星のかけら",
+    "雪": "雪の結晶", "雪降る夜": "雪の結晶", "雷": "雷光石", "虹": "彩虹のビードロ",
+    "雲": "ふわもこわたぐも", "セカイ": "セカイビッツ", "宇宙": "スペースコンポーネント",
+    "シャボン": "シャボンバブル", "水中": "みずたま真珠",
+}
+
+
 def field_order(weather):
-    # 雨天优先找原野和花田的发光植物。其他天气先走海岸，最后再用遗迹常见的采集点补足。
-    if weather in ("雨", "雨の夜"):
+    if weather in RAIN:
         return ("meadow", "flowers", "beach", "ruins")
+    # 花田没有混在天气素材堆中的零件堆。晴天先找音色，夕照先找遗迹的零件堆。
+    if weather in WEATHER_MATERIALS:
+        return ("flowers", "meadow", "beach", "ruins")
+    if weather in ("晴れ", "夕焼け"):
+        return ("ruins", "beach", "meadow", "flowers")
     return ("beach", "meadow", "flowers", "ruins")
 
 
@@ -46,6 +59,13 @@ def barrels(frame):
     return targets
 
 
+def _paired_hoops(first, hoop, center, other, last):
+    upper = np.minimum(first, center) - hoop
+    lower = np.minimum(last, center) - other
+    return bool(np.any(((upper > 11).sum(axis=1) >= 6) & ((lower > 11).sum(axis=1) >= 6)
+                       & ((center - np.maximum(hoop, other)).mean(axis=1) > 15)))
+
+
 def barrel_stripes(red, x, y, diameter):
     # 漂流桶转向不固定。沿不同轴向同时检验两道暗色桶箍，以及每道箍内外的亮木板。
     angles = np.arange(0, np.pi, np.pi/18, dtype=np.float32)[:, None, None]
@@ -59,11 +79,24 @@ def barrel_stripes(red, x, y, diameter):
     dx = diameter*(across*np.cos(angles) - along*np.sin(angles))
     dy = diameter*(across*np.sin(angles) + along*np.cos(angles))
     rows = cv2.remap(red, (x+dx).reshape(-1, 9), (y+dy).reshape(-1, 9), cv2.INTER_LINEAR)
-    first, hoop, center, other, last = rows.reshape(-1, 5, 9).transpose(1, 0, 2)
-    upper = np.minimum(first, center) - hoop
-    lower = np.minimum(last, center) - other
-    return bool(np.any(((upper > 11).sum(axis=1) >= 6) & ((lower > 11).sum(axis=1) >= 6)
-                       & ((center - np.maximum(hoop, other)).mean(axis=1) > 15)))
+    if _paired_hoops(*rows.reshape(-1, 5, 9).transpose(1, 0, 2)):
+        return True
+
+    # 桶盖朝镜头时，露在一侧的桶身只有半个桶长。两道箍挤在同一半边，
+    # 亮木板有时只剩两个像素宽，允许沿轴线偏移一像素再比较明暗。
+    across = np.linspace(-.18, .18, 9, dtype=np.float32)[None, None, :]
+    along = np.array([.43, .36, .24, .11, .03], np.float32)[None, :, None]
+    along = np.concatenate((along, -along), axis=1)
+    dx = diameter*(across*np.cos(angles) - along*np.sin(angles))
+    dy = diameter*(across*np.sin(angles) + along*np.cos(angles))
+    samples = np.stack([
+        cv2.remap(red, (x+dx-d*np.sin(angles)).reshape(-1, 9),
+                  (y+dy+d*np.cos(angles)).reshape(-1, 9), cv2.INTER_LINEAR)
+        for d in (-1., 0., 1.)
+    ]).reshape(3, -1, 5, 9)
+    first, _, center, _, last = samples.max(axis=0).transpose(1, 0, 2)
+    _, hoop, _, other, _ = samples.min(axis=0).transpose(1, 0, 2)
+    return _paired_hoops(first, hoop, center, other, last)
 
 
 def overhead_barrels(frame):
@@ -158,15 +191,17 @@ def _spot_peaks(gray, radius, small):
                 yield x, y, float(score[yy, xx])
 
 
-def _open_blueprint_box(frame, x, y, radius):
-    # 夕照会压低整个箱子的蓝色亮度。开箱后，蓝紫色的矩形内腔上方仍有一片翻起的箱盖，
-    # 二者之间隔着高亮横边。只看中心颜色会把夜间的普通光环或还未打开的箱子一起滤掉。
+def _blueprint_box(frame, x, y, radius):
+    # 夕照会压低整个箱子的蓝色亮度。闭合的箱盖有大片连续的紫色，
+    # 打开后则检查蓝紫色的矩形内腔和翻起的箱盖，中间隔着高亮横边。
     extent = round(1.55 * radius)
     if y < extent or x < radius or y+radius > frame.shape[0] or x+radius > frame.shape[1]:
         return False
     tile = frame[y-extent:y+radius, x-radius:x+radius].astype(np.int16)
     blue, green, red = cv2.split(tile)
     purple = ((blue > 153) & (blue-green >= 49) & (blue-red >= 27)).astype(np.uint8)
+    if np.mean(purple[extent-28:extent+28, radius-28:radius+28]) > .90:
+        return True
     width = round(.45 * radius)
     strip = slice(radius-width, radius+width)
     if np.mean(purple[:extent-round(1.1*radius), strip]) < .55:
@@ -184,10 +219,12 @@ def _open_blueprint_box(frame, x, y, radius):
     return False
 
 
-def overhead_spots(frame):
+def overhead_spots(frame, *, sunset=False):
     # 俯拍时光柱缩成一个亮环，环内的物品可明可暗。沿圆周比较内缘、外缘与地面，
     # 使浅色沙滩和深色草地使用同一判据。排除人物和右下角的圆形控件。
-    gray = cv2.cvtColor(cv2.resize(frame, (640, 360), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+    scene = cv2.resize(frame, (640, 360), interpolation=cv2.INTER_AREA)
+    # 夕照下废料和地面都偏红，蓝色通道能保留浅蓝光环和砖块的对比。
+    gray = scene[:, :, 0] if sunset else cv2.cvtColor(scene, cv2.COLOR_BGR2GRAY)
     gray = cv2.GaussianBlur(gray, (3, 3), .65).astype(np.float32)
     small = cv2.resize(gray, (160, 90), interpolation=cv2.INTER_AREA)
     peaks = []
@@ -224,7 +261,7 @@ def overhead_spots(frame):
         if all((t.x-p.x)**2+(t.y-p.y)**2 > 71**2 for p, _ in found):
             found.append((t, radius))
     # 同一物体在不同半径上会形成多个峰，只用拟合最好的一个核对形状。
-    return [t for t, radius in found if not _open_blueprint_box(frame, t.x, t.y, radius)]
+    return [t for t, radius in found if not _blueprint_box(frame, t.x, t.y, radius)]
 
 
 def outside_controls(x, y):
@@ -314,6 +351,39 @@ def _on_receipt(scene, x, y):
     return False
 
 
+def _dim_plants(scene):
+    # 雨夜整株会在粉、蓝之间变色，亮部甚至比白天的草地暗。用实心花冠、
+    # 周围暗边和分散的亮团区分中空的白棉、绣球花、足迹和石头。
+    mask = cv2.inRange(scene, (114, 91, 80), (205, 153, 159))
+    if cv2.countNonZero(mask) < 800:
+        return
+    density = cv2.GaussianBlur(cv2.blur(mask.astype(np.float32)/255., (39, 39)), (11, 11), 2.)
+    peaks = (density > .66) & (density == cv2.dilate(density, np.ones((39, 39), np.uint8)))
+    if not peaks.any():
+        return
+    v, u = np.mgrid[-35:36, -35:36]
+    radii = np.hypot(u, v)
+    for x0, y0, w, h, _ in cv2.connectedComponentsWithStats(peaks.astype(np.uint8))[2][1:]:
+        x, y = int(x0+w//2), int(y0+h//2)
+        if (not outside_controls(x*2, y*2) or not (35 <= y < 325 and 35 <= x < 574)
+                or x > 463 and y > 200 or _on_receipt(scene, x, y)):
+            continue
+        radius = radii/(1.+.00032*(y*2-376))
+        tile = mask[y-35:y+36, x-35:x+36] > 0
+        if tile[radius < 6].mean() < .52 or tile[radius < 23].mean() < .65 or tile[radius > 31].mean() > .26:
+            continue
+        patch = scene[y-35:y+36, x-35:x+36]
+        crown = (radius < 26) & tile
+        delta = np.median(patch[crown], axis=0) - np.median(patch[radius > 31], axis=0)
+        if delta[0] <= 26 or delta[1] <= 8:
+            continue
+        blue = patch[:, :, 0].astype(np.float32)
+        heads = (blue-cv2.blur(blue, (13, 13)) > 11.) & crown
+        areas = cv2.connectedComponentsWithStats(heads.astype(np.uint8))[2][1:, -1]
+        if np.count_nonzero(areas > 10) >= 6:
+            yield Target(x*2, y*2+12, .92)
+
+
 def luminous_plants(frame):
     # 发光植株的亮片在蓝、粉、橙之间循环。用浅色光晕和花团分布识别，排除单次雨滴和亮地面。
     scene = cv2.resize(frame, (640, 360), interpolation=cv2.INTER_AREA)
@@ -324,7 +394,7 @@ def luminous_plants(frame):
     smooth = cv2.blur(bright.astype(np.float32), (36, 36))
     smooth = cv2.GaussianBlur(smooth, (13, 13), 3.)
     peaks = (smooth > .44) & (cv2.dilate(smooth, np.ones((37, 37), np.uint8)) == smooth)
-    targets = []
+    targets = list(_dim_plants(scene))
     v, u = np.mgrid[-35:36, -35:36]
     radius = np.hypot(u, v)
     for x0, y0, w, h, _ in cv2.connectedComponentsWithStats(peaks.astype(np.uint8))[2][1:]:
@@ -365,47 +435,6 @@ def luminous_plants(frame):
         if np.count_nonzero(lower.sum(axis=1) >= 10) < 4:
             continue
         targets.append(Target(x*2, y*2+12, .92))
-    return targets
-
-
-def hydrangeas(frame):
-    # 雨天绣球花的中央花团和外围花团都偏蓝，叶片间有空隙。排除路边的小花、界面和整片水面。
-    scene = cv2.resize(frame, (640, 360), interpolation=cv2.INTER_AREA)
-    b, g, r = cv2.split(scene.astype(np.int16))
-    mask = (b > 149) & (r > 70) & (b-g > 15) & (b-r > 19)
-    density = cv2.blur(mask.astype(np.float32), (33, 33))
-    density = cv2.GaussianBlur(density, (9, 9), 2.)
-    high = (density > .36) & (density == cv2.dilate(density, np.ones((27, 27), np.uint8)))
-    if not np.any(high):
-        return []
-    v, u = np.mgrid[-30:31, -30:31]
-    radius = np.hypot(u, v)
-    # 平坦的水面可能有上万个并列峰值。有效画面内的外圈起始半径不超过 29，
-    # 即使其中全是蓝色，外围仍最多允许 23%。用整块计数先排除必定不合格的水面。
-    pixels = cv2.boxFilter(mask.astype(np.uint8), cv2.CV_16U, (61, 61), normalize=False)
-    high &= pixels <= radius.size - .77*np.count_nonzero(radius > 29)
-    targets = []
-    for y, x in zip(*np.nonzero(high)):
-        x, y = int(x), int(y)
-        if not outside_controls(2*x, 2*y) or x > 471 and y > 182:
-            continue
-        size = 1.+.00032*(y*2-376)
-        tile = mask[y-30:y+31, x-30:x+31]
-        if tile.shape != radius.shape:
-            continue
-        inner = radius < 21*size
-        if not .36 < tile[inner].mean() < .86 or tile[radius > 26*size].mean() > .23:
-            continue
-        if tile[radius < 5*size].mean() < .4:
-            continue
-        blobs = tile & (radius < 22*size) & (radius > 10*size)
-        circle = np.histogram(np.arctan2(v[blobs], u[blobs]), bins=np.linspace(-np.pi, np.pi, 13))[0]
-        if np.sum(circle >= 14*size*size) < 9:
-            continue
-        color = scene[y-30:y+31, x-30:x+31][inner & tile].astype(np.int16)
-        if np.median(color[:, 0]-color[:, 1]) < 29:
-            continue
-        targets.append(Target(x*2, y*2+12, .84))
     return targets
 
 

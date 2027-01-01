@@ -368,9 +368,15 @@ class MySekaiPages:
             if text in ("😊夕焼け", "の夕焼け"):
                 return "夕焼け"
             return text
-        # 单字「雨」旁边留白多，雨滴飘过时宽框读数会不稳定。缩小框后同时核对下方英文。
-        if self.reads(frame, (615, 5, 692, 35), "雨", .94) and self.reads(frame, (610, 33, 668, 55), "RAIN", .94):
+        # 屏幕顶端的天气图标有时会拉低整行置信度。去掉图标后同时核对下方英文，
+        # 避免把较长标题的一部分当成单字天气。
+        title = self.ocr.read(frame, (615, 5, 692, 35))
+        if title.confidence < .94:
+            return None
+        if title.text.strip() == "雨" and self.reads(frame, (610, 33, 668, 55), "RAIN", .94):
             return "雨"
+        if title.text.strip() == "夕焼け" and self.reads(frame, (586, 33, 694, 55), "EVENING", .94):
+            return "夕焼け"
         return None
 
     def map_back(self, frame, site):

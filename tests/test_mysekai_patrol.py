@@ -16,12 +16,13 @@ from project_sekai.mysekai_chest import station_camera
 from project_sekai.mysekai_drops import loose_drops, overhead_drops
 from project_sekai.mysekai_footprint import Footprint, route_visibility
 from project_sekai.mysekai_patrol import (MAPS, PATROLS, MappedPatrol, batch_points, clear_sight,
-                                          overhead_camera, revisit_stops, survey_camera)
+                                          overhead_camera, revisit_stops, survey_camera, survey_goals)
 from project_sekai.mysekai_report import write_route
-from project_sekai.mysekai_resources import (cottons, hydrangeas, luminous_plants, overhead_barrels,
+from project_sekai.mysekai_resources import (cottons, luminous_plants, overhead_barrels,
                                             overhead_rings, overhead_spots, toolboxes)
 from project_sekai.mysekai_routes import TerrainGraph, retreat_point, short_retreat, simplify
-from project_sekai.mysekai_supplies import FieldSupplies, Sightings, Supply, settled_drops, supply_priority
+from project_sekai.mysekai_supplies import (FieldSupplies, Sightings, Supply, ground_kind, scan_supplies,
+                                          settled_drops, supply_priority)
 from project_sekai.mysekai_vision import dash_state
 from scripts.check_mysekai_routes import inspect_route, visible_nodes
 
@@ -87,7 +88,7 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(len(graph.points), original+3)
         self.assertEqual(len(graph.roads), len(atlas.edges)+4)
         self.assertTrue(all(len(graph.adjacency[i]) == 2 for i in range(original, original+3)))
-        goal = PATROLS["meadow"][-1]
+        goal = (-1148., 1505.)
         bend = (-1208., 1690.)
         closed = {(69, 70), (187, 188)}
         for here in ((-858.4, 2044.6), (-897., 2067.), (-1034.4, 1916.8), (0., 0.)):
@@ -301,6 +302,22 @@ class PatrolTests(unittest.TestCase):
             with self.subTest(angle=angle, exposure=exposure):
                 self.assertEqual(overhead_spots(view), [])
 
+    def test_sunset_glint_keeps_the_blue_rim_but_not_a_solid_purple_lid(self):
+        frame = np.full((720, 1280, 3), (89, 153, 199), np.uint8)
+        cv2.ellipse(frame, (820, 276), (53, 48), 0, 0, 360, (211, 145, 180), 7)
+        self.assertFalse(overhead_spots(frame))
+        memory = Sightings("ruins")
+        self.assertFalse(memory.observe(frame, Pose(0, 0, 0), "夕焼け"))
+        confirmed = memory.observe(frame.copy(), Pose(0, 0, 0), "夕焼け")
+        self.assertEqual([s.name for s in confirmed], ["发光地面"])
+        cv2.rectangle(frame, (784, 242), (856, 310), (203, 109, 137), -1)
+        self.assertFalse(overhead_spots(frame, sunset=True))
+
+    def test_pink_navigation_arrow_on_warm_sand_is_not_loot(self):
+        frame = np.full((720, 1280, 3), (134, 156, 195), np.uint8)
+        cv2.fillConvexPoly(frame, np.array([[864, 130], [840, 170], [887, 173]], np.int32), (247, 173, 213))
+        self.assertFalse(loose_drops(frame))
+
     def test_arrival_reuses_only_the_registered_pair_for_observation(self):
         task = Mock(site="meadow", previous_frame=object(), last_frame=object())
         nav = Mock(pose=Pose(10., 50., 0.))
@@ -335,10 +352,69 @@ class PatrolTests(unittest.TestCase):
     def test_odd_energy_can_pair_ground_light_with_a_plant_without_hiding_rare_items(self):
         report = {"energy_percent": 7}
         self.assertLess(supply_priority(report, "发光植株"), supply_priority(report, "发光地面"))
-        self.assertLess(supply_priority(report, "发光地面"), supply_priority(report, "绣球花"))
+        self.assertLess(supply_priority(report, "发光地面"), supply_priority(report, "棉花"))
         report["energy_percent"] = 2
         self.assertTrue(math.isinf(supply_priority(report, "发光地面")))
-        self.assertTrue(math.isfinite(supply_priority(report, "绣球花")))
+        self.assertTrue(math.isfinite(supply_priority(report, "棉花")))
+
+    def test_ground_hints_require_weather_and_never_create_supplies_by_themselves(self):
+        report = {"weather": "満月", "energy_percent": 7}
+        weather = ground_kind("ruins", (-966, -380), "満月")
+        parts = ground_kind("ruins", (-85, 300), "満月")
+        self.assertEqual(ground_kind("flowers", (10, 20), "雷"), weather)
+        self.assertEqual(ground_kind("ruins", (-966, -380), "雨の夜"), "发光地面")
+        self.assertEqual(ground_kind("ruins", (900, -500), "満月"), "发光地面")
+        self.assertLess(supply_priority(report, weather), supply_priority(report, "发光地面"))
+        self.assertLess(supply_priority(report, "发光地面"), supply_priority(report, parts))
+        self.assertLess(supply_priority(report, weather), supply_priority(report, "漂流桶"))
+        report.update(mode="gather_reserve", energy_percent=13)
+        self.assertTrue(all(math.isinf(supply_priority(report, n)) for n in (weather, parts)))
+        blank = np.zeros((720, 1280, 3), np.uint8)
+        self.assertFalse(list(scan_supplies(blank, Pose(-966, -380, 0.), "ruins", "満月")))
+
+    def test_rain_visits_clover_sectors_first_without_losing_fallback_or_changing_pickup(self):
+        for site, start in (("meadow", (308, 1046)), ("flowers", (-60, -349))):
+            plan = survey_goals(site, {"weather": "雨の夜", "mode": "daily"})
+            self.assertEqual(plan[0], start)
+            self.assertCountEqual(plan, PATROLS[site])
+            self.assertEqual(survey_goals(site, {"weather": "雨", "mode": "pickup"}), PATROLS[site])
+            self.assertEqual(survey_goals(site, {"weather": "水中"}), PATROLS[site])
+
+    def test_only_new_clover_receipt_ends_priority_survey(self):
+        for mode, expected in (("gather", 2), ("pickup", 3)):
+            receipt = dict(kind="material", name="四葉のクローバー", amount=1)
+            task = Mock(site="meadow", deadline=500., report=dict(weather="雨", mode=mode, events=[receipt]))
+            task.clock.return_value = 12.
+            patrol = MappedPatrol(task, Mock(actions=0, end_search=False))
+            patrol.history["meadow"] = Sightings("meadow")
+            patrol.nav = Mock(pose=Pose(0., 0., 0.))
+            goals = PATROLS["meadow"][:3]
+
+            def navigate(goal):
+                if goal == goals[1]:
+                    task.report["events"].append(receipt.copy())
+                return "arrived"
+
+            with patch.object(patrol, "enter", return_value=True), patch.object(patrol, "navigate", side_effect=navigate) as go:
+                patrol.survey("meadow", goals=goals)
+                self.assertEqual(go.call_count, expected)
+
+    def test_late_receipt_on_return_to_road_never_repeats_the_interaction(self):
+        task = Mock(site="meadow", deadline=500.)
+        task.clock.return_value = 10.
+        patrol = MappedPatrol(task, Mock(actions=0, end_search=False))
+        patrol.nav = Mock(pose=Pose(0., 0., 0.))
+        patrol.nav.travel.return_value = "arrived"
+        patrol.graph = Mock()
+        patrol.graph.nearest_lane.return_value = (209.,)
+        patrol.supplies = Mock()
+        patrol.supplies.near.side_effect = [[Supply("发光植株", (0., 17.), .9)], []]
+        patrol.supplies.collect.return_value = "unconfirmed"
+        task.note_materials.return_value = True
+        self.assertEqual(patrol.gather_nearby(), "clear")
+        patrol.supplies.collect.assert_called_once()
+        task.note_materials.assert_called_once_with(settle=True)
+        task.log.assert_not_called()
 
     def test_unknown_start_waits_for_departure_then_retries_once_without_blind_walking(self):
         task = Mock(site="beach", deadline=500.)
@@ -662,7 +738,7 @@ class PatrolTests(unittest.TestCase):
 
     def test_skipping_a_plant_does_not_hide_new_drops_at_its_foot(self):
         seen = Sightings("flowers")
-        plant = Supply("绣球花", (51., -20.), .85)
+        plant = Supply("发光植株", (51., -20.), .85)
         orb = Supply("遗留掉落", (39., -7.), .93)
         seen.skip(plant.point)
         with patch("project_sekai.mysekai_supplies.scan_supplies", return_value=[plant, orb]):
@@ -673,9 +749,9 @@ class PatrolTests(unittest.TestCase):
             seen.observe(None, None)
             self.assertFalse(seen.pending)
 
-    def test_rain_flower_memory_precedes_ordinary_ground_on_return(self):
+    def test_weather_pile_memory_precedes_ordinary_ground_on_return(self):
         patrol = MappedPatrol(Mock(site="ruins"), Mock())
-        for site, name in [("meadow", "棉花"), ("flowers", "绣球花"), ("ruins", "发光地面")]:
+        for site, name in [("meadow", "棉花"), ("flowers", "天气素材堆候选"), ("ruins", "发光地面")]:
             patrol.history[site] = Sightings(site)
             patrol.history[site].pending.append(Supply(name, (20., 10.), .91))
         self.assertEqual(patrol.revisit_order(("meadow", "flowers", "beach", "ruins")),
@@ -687,7 +763,7 @@ class PatrolTests(unittest.TestCase):
         patrol = MappedPatrol(task, Mock(end_search=False, actions=0))
         patrol.nav = Mock(pose=Pose(0., 0., 0.))
         f, r = Sightings("flowers"), Sightings("ruins")
-        f.pending = [Supply("绣球花", (250., 4.), .87), Supply("棉花", (0., 8.), .99)]
+        f.pending = [Supply("天气素材堆候选", (250., 4.), .87), Supply("棉花", (0., 8.), .99)]
         r.pending = [Supply("发光地面", (50., 0.), .91)]
         patrol.history = {"flowers": f, "ruins": r}
         visited = []
@@ -962,21 +1038,62 @@ class PatrolTests(unittest.TestCase):
 
     def test_uniform_water_does_not_generate_plant_candidates(self):
         frame = np.full((720, 1280, 3), (217, 157, 105), np.uint8)
-        # 大片水面会出现并列峰值，不能对每个像素逐一检查花瓣。
-        with patch("project_sekai.mysekai_resources.outside_controls") as candidate:
-            self.assertFalse(hydrangeas(frame))
-            candidate.assert_not_called()
+        self.assertFalse(luminous_plants(frame))
+        self.assertFalse(list(scan_supplies(frame, Pose(0, 0, 0), "flowers", "水中")))
+
+    def test_angled_barrel_needs_two_hoops_on_the_visible_half(self):
+        for bands, count in (((), 0), ((-14,), 0), ((-14, -4), 1), ((-10, -6), 0)):
+            scene = np.full((360, 640, 3), (132, 85, 50), np.uint8)
+            cv2.ellipse(scene, (410, 141), (19, 14), 0, 0, 360, (82, 80, 88), -1)
+            for offset in bands:
+                cv2.rectangle(scene, (409+offset, 131), (411+offset, 151), (76, 68, 61), -1)
+            for view in (scene, cv2.flip(scene, 1)):
+                self.assertEqual(len(overhead_barrels(view.repeat(2, 0).repeat(2, 1))), count)
+
+    def test_dim_plant_needs_filled_crown_with_separate_highlights(self):
+        scene = np.full((360, 640, 3), (82, 64, 55), np.uint8)
+        cv2.circle(scene, (410, 141), 24, (130, 110, 114), -1)
+        self.assertFalse(luminous_plants(scene.repeat(2, 0).repeat(2, 1)))
+        for angle in np.arange(8)*np.pi/4:
+            center = (410+round(15*math.cos(angle)), 141+round(15*math.sin(angle)))
+            cv2.circle(scene, center, 4, (174, 122, 107), -1)
+        found = luminous_plants(scene.repeat(2, 0).repeat(2, 1))
+        self.assertEqual([(p.x, p.y) for p in found], [(820, 294)])
+        cv2.circle(scene, (410, 141), 10, (82, 64, 55), -1)
+        self.assertFalse(luminous_plants(scene.repeat(2, 0).repeat(2, 1)))
+
+    def test_dim_loot_requires_a_gold_rim_or_two_distinct_blue_rings(self):
+        for detector in (overhead_drops, loose_drops):
+            for core, edge, radius in (((187, 118, 108), (86, 105, 141), 18),
+                                       ((204, 124, 152), (182, 122, 136), 27)):
+                scene = np.full((360, 640, 3), (86, 83, 68), np.uint8)
+                cv2.circle(scene, (410, 141), 10, core, -1)
+                self.assertFalse(detector(scene.repeat(2, 0).repeat(2, 1)))
+                cv2.circle(scene, (410, 141), radius, edge, 4)
+                self.assertEqual(len(detector(scene.repeat(2, 0).repeat(2, 1))), 1)
+                # 树荫下的蓝帽顶在相同位置有一整片蓝色，中间没有暗带。
+                cv2.circle(scene, (410, 141), 26, (184, 121, 95), -1)
+                self.assertFalse(detector(scene.repeat(2, 0).repeat(2, 1)))
+
+    def test_petal_pile_precedes_plant_and_flower_field_skips_cotton_lookalikes(self):
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        target = Mock(x=845, y=482, score=.91)
+        with patch("project_sekai.mysekai_supplies.luminous_plants", return_value=[target]), \
+                patch("project_sekai.mysekai_supplies.overhead_spots", return_value=[target]), \
+                patch("project_sekai.mysekai_supplies.cottons") as cotton:
+            items = list(scan_supplies(frame, Pose(0, 0, 0), "flowers", "雪"))
+            self.assertEqual([s.name for s in items], ["天气素材堆候选"])
+            self.assertFalse(list(scan_supplies(frame, Pose(0, 0, 0), "flowers", "雨", loose_only=True)))
+            cotton.assert_not_called()
 
     def test_luminous_plant_is_sought_even_outside_rain(self):
         frame = np.zeros((720, 1280, 3), np.uint8)
         memory = Sightings("meadow")
         plant = Mock(x=845, y=482, score=.91)
-        with patch("project_sekai.mysekai_supplies.luminous_plants", return_value=[plant]), \
-                patch("project_sekai.mysekai_supplies.hydrangeas") as flowers:
+        with patch("project_sekai.mysekai_supplies.luminous_plants", return_value=[plant]):
             for f in (frame, frame.copy()):
                 memory.observe(f, Pose(0, 0, 0), "夕焼け")
         self.assertEqual([s.name for s in memory.pending], ["发光植株"])
-        flowers.assert_not_called()
 
     def test_observed_terrain_only_exists_with_diagnostics_and_has_transparent_gaps(self):
         footprint = Footprint()
@@ -1182,7 +1299,7 @@ class SampleTests(unittest.TestCase):
     def test_rain_scans_recover_one_rare_plant_and_distinguish_hydrangeas(self):
         for tag, prefix, indices, name, count in [
             ("petalLaneA", "frame", range(51, 67), "发光植株", 1),
-            ("rainWideA", "flowers", range(72, 82), "绣球花", 5),
+            ("rainWideA", "flowers", range(72, 82), "绣球花", 0),
         ]:
             self.frame(f"{tag}/{prefix}-{indices[0]:03d}")
             source = "survey.json" if prefix == "frame" else "flowers-survey.json"
@@ -1196,6 +1313,7 @@ class SampleTests(unittest.TestCase):
             if name == "发光植株":
                 self.assertLess(math.dist(found[0].point, (1670., -2120.)), 12.)
             else:
+                self.assertFalse([s for s in sightings.pending if s.name == "棉花"])
                 self.assertFalse([s for s in sightings.pending if s.name == "发光植株"])
 
     def test_southeast_tree_edge_recovery_requires_correct_motion_and_displacement(self):
