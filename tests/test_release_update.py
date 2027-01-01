@@ -4,6 +4,7 @@ from io import StringIO
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -55,7 +56,7 @@ class ReleaseUpdateTests(unittest.TestCase):
     def prepare(self, **kwargs):
         archive, sidecar = self.archive(**kwargs)
         plan = release.prepare_update(self.root, archive, sidecar)
-        self.addCleanup(lambda: __import__("shutil").rmtree(plan.parent, ignore_errors=True))
+        self.addCleanup(shutil.rmtree, plan.parent, ignore_errors=True)
         return plan
 
     def apply(self, plan):
@@ -63,6 +64,39 @@ class ReleaseUpdateTests(unittest.TestCase):
         with patch.object(release.subprocess, "run") as run:
             run.return_value.stdout = "0"
             return release.apply_update(plan)
+
+    def test_update_cannot_remove_local_or_packaged_live_defaults(self):
+        name = "scripts/live-launch-defaults.txt"
+        defaults = b"MAAPJSK_STANDALONE_FLICK_GUARD\nMAAPJSK_TAP_FIT_OUTLIER_GUARD\n"
+        (self.root / name).write_bytes(defaults)
+        files = {name: defaults, "agent/server.py": b"new", "scripts/live-launch-defaults.ps1": b"launcher"}
+        # 本机补丁先于发行清单落地。旧清单未登记的文件也不能被新版入口悄悄绕开。
+        for managed in (False, True):
+            if managed:
+                self.old["managed_files"][name] = release.digest(self.root / name)
+                release.write_json(self.root / release.MANIFEST, self.old)
+            for missing in files:
+                with self.subTest(managed=managed, missing=missing), self.assertRaisesRegex(ValueError, "演出默认项"):
+                    self.prepare(files={key: data for key, data in files.items() if key != missing})
+            for invalid in (b"", b"PATH\n", b"MAAPJSK_TAP_FIT_OUTLIER_GUARD\n"):
+                with self.subTest(managed=managed, invalid=invalid), self.assertRaisesRegex(ValueError, "演出默认项"):
+                    self.prepare(files={**files, name: invalid})
+        self.assertEqual((self.root / "agent/server.py").read_bytes(), b"old")
+        self.assertEqual((self.root / name).read_bytes(), defaults)
+        self.assertFalse(any((self.root / "scripts").glob("*.update-partial")))
+        extended = b"\xef\xbb\xbfMAAPJSK_TAP_FIT_OUTLIER_GUARD\r\nMAAPJSK_STANDALONE_FLICK_GUARD\r\nMAAPJSK_NEW_GUARD\r\n"
+        plan = self.prepare(files={**files, name: extended})
+        self.assertTrue(self.apply(plan)["updated"])
+        self.assertEqual((self.root / name).read_bytes(), extended)
+
+    def test_live_defaults_added_after_prepare_prevent_apply_before_first_write(self):
+        plan = self.prepare()
+        (self.root / "scripts/live-launch-defaults.txt").write_text("MAAPJSK_STANDALONE_FLICK_GUARD\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "演出默认项"):
+            self.apply(plan)
+        self.assertFalse((plan.parent / "backup").exists())
+        self.assertEqual((self.root / "agent/server.py").read_bytes(), b"old")
+        self.assertEqual(json.loads((self.root / release.MANIFEST).read_text()), self.old)
 
     def test_update_preserves_users_charts_runtime_and_old_managed(self):
         preserved = ["config/instances/default.json", "config/performance-settings.json", "profiles/user.json",
@@ -282,19 +316,29 @@ class ReleaseUpdateTests(unittest.TestCase):
             target = root / name
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content)
-        for name in ["agent/server.py", "project_sekai/__init__.py", "project_sekai/native/maapjsk_native.pyd",
+        for name in ["project_sekai/native/maapjsk_native.pyd",
                      "project_sekai/native/vendor/minitouch/LICENSE", "mfa-chart-ui/MaaPjskReleaseUpdate.cs",
                      "mfa-chart-ui/MaaPjskReleaseDownload.cs",
-                     "scripts/start-release.ps1", "scripts/live-launch-defaults.ps1", "scripts/apply-release-update.ps1", "scripts/update-release.py", "scripts/sync_sekai_catalog.py",
-                     "packaging/MaaPJSK.cmd", "packaging/PP-OCRv5-NOTICE.md", "runtime-compatibility.json", "README.md", "THIRD-PARTY-NOTICES.md",
+                     "scripts/start-release.ps1",
+                     "scripts/apply-release-update.ps1", "scripts/update-release.py", "scripts/sync_sekai_catalog.py",
+                     "packaging/MaaPJSK.cmd", "packaging/PP-OCRv5-NOTICE.md", "README.md", "THIRD-PARTY-NOTICES.md",
                      "docs/release-package.md", "docs/release-notes-v0.9.0.md", "third_party/maabangdream/LICENSE",
                      "packaging/licenses/MFAAvalonia-GPL-3.0.txt", "packaging/licenses/MaaFramework-LGPL-3.0.txt", "packaging/licenses/PaddleOCR-Apache-2.0.txt"]:
             put(source, name)
-        put(source, "interface.json", b'{"version":"0.9.0","agent":{"child_exec":"python"}}')
+        # 使用实际入口和任务模块，防止 ZIP 里清单齐全但升级后的 Agent 没有读取它。
+        repo = Path(__file__).resolve().parents[1]
+        for directory in ("agent", "project_sekai"):
+            for module in (repo / directory).glob("*.py"):
+                put(source, module.relative_to(repo), module.read_bytes())
+        for name in ("scripts/live-launch-defaults.ps1", "scripts/live-launch-defaults.txt", "scripts/task_wake.py"):
+            put(source, name, (repo / name).read_bytes())
+        for root in (source, self.root):
+            release.write_json(root / "runtime-compatibility.json", self.compatibility())
+        interface = json.loads((repo / "interface.json").read_text(encoding="utf-8-sig"))
+        release.write_json(source / "interface.json", {**interface, "version": "0.9.0"})
         put(source, "resource/pipeline/test.json", b"{}")
         put(source, "resource/ad-window.dex", b"window-reader")
         put(source, "resource/probe.dex", b"unrelated")
-        put(source, "scripts/task_wake.py", (Path(__file__).resolve().parents[1] / "scripts/task_wake.py").read_bytes())
         for name in release_package.MYSEKAI_MAPS:
             put(source, name, name.encode())
         put(source, "resource/mysekai/probe.png", b"private")
@@ -328,12 +372,12 @@ class ReleaseUpdateTests(unittest.TestCase):
         self.assertEqual({p.name for p in output.glob("*.zip")}, expected)
         for name in expected:
             self.assertTrue((output / (name + ".sha256")).is_file())
+        for name in expected:
             with zipfile.ZipFile(output / name) as package:
                 self.assertEqual(package.read("resource/ad-window.dex"), b"window-reader")
                 self.assertNotIn("resource/probe.dex", package.namelist())
-        for name in expected:
-            with zipfile.ZipFile(output / name) as package:
-                self.assertEqual(package.read("scripts/live-launch-defaults.ps1"), b"fixture")
+                for entry in ("scripts/live-launch-defaults.ps1", "scripts/live-launch-defaults.txt", "agent/server.py"):
+                    self.assertEqual(package.read(entry), (repo / entry).read_bytes())
         with zipfile.ZipFile(output / "MaaPJSK-v0.9.0-win-x64-update.zip") as package:
             self.assertIn("resource/models/song_title_ocr/NOTICE.md", package.namelist())
             self.assertIn("docs/release-notes-v0.9.0.md", package.namelist())

@@ -19,6 +19,7 @@ import zipfile
 
 REPOSITORY = "coatcn1/MaaPJSK"
 MANIFEST = "package-manifest.json"
+LIVE_DEFAULTS = "scripts/live-launch-defaults.txt"
 PACKAGE = "MaaPJSK"
 PRESERVED = {"config", "profiles", "debug", "logs", "log", "screencap", "runtime", ".update", ".git", ".local"}
 MANAGED_ROOTS = {"agent", "project_sekai", "resource", "scripts", "packaging", "libs", "runtimes", "plugins", "licenses", "docs", "cs", "de", "en-us", "es", "fr", "it", "ja", "ja-jp", "ko", "pl", "pt-br", "ru", "tr", "zh-hans", "zh-hant"}
@@ -91,6 +92,31 @@ def validate_manifest(value: dict) -> dict:
     return value
 
 
+def validate_live_launch(root: Path, manifest: dict) -> set[str]:
+    # 必须由新包自己携带并校验，安装目录残留的同名清单不能证明新版入口可用。
+    required = {LIVE_DEFAULTS, "agent/server.py", "scripts/live-launch-defaults.ps1"}
+    if not required.issubset(manifest["managed_files"]):
+        raise ValueError("发行包缺少演出默认项清单或启动入口，请使用包含完整修复的版本。")
+    names = target_path(root, LIVE_DEFAULTS).read_text(encoding="utf-8-sig").splitlines()
+    if not names or any(not re.fullmatch(r"MAAPJSK_[A-Z0-9_]+", name) for name in names):
+        raise ValueError("发行包的演出默认项清单无效。")
+    return set(names)
+
+
+def _check_live_upgrade(root: Path, current: dict, payload: Path, incoming: dict) -> None:
+    # 本机补丁可能早于正式版本，旧发行清单里还没有这个文件。更新助手独立运行，不导入新包代码。
+    installed = target_path(root, LIVE_DEFAULTS)
+    if (not installed.is_file() and LIVE_DEFAULTS not in current["managed_files"]
+            and LIVE_DEFAULTS not in incoming["managed_files"]):
+        return
+    available = validate_live_launch(payload, incoming)
+    if installed.is_file():
+        names = installed.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+        missing = {name for name in names if re.fullmatch(r"MAAPJSK_[A-Z0-9_]+", name)} - available
+        if missing:
+            raise ValueError("更新包遗漏已有演出默认项，已停止更新：" + "、".join(sorted(missing)))
+
+
 def verify_sidecar(archive: Path, sidecar: Path) -> str:
     text = sidecar.read_text(encoding="utf-8-sig").strip()
     match = re.fullmatch(r"([0-9a-fA-F]{64})(?:\s+\*?([^\r\n]+))?", text)
@@ -156,6 +182,7 @@ def prepare_update(root: Path, archive: Path, sidecar: Path, *, expected_version
                 raise ValueError("便携 Python 依赖变更，请使用新的完整包")
         if tuple(map(int, value["version"].split("."))) <= tuple(map(int, current["version"].split("."))):
             raise ValueError("只允许更新到更高版本")
+        _check_live_upgrade(root, current, stage / "payload", value)
         for name in value["managed_files"]:
             target_path(root, name)
         plan = stage / "plan.json"
@@ -187,6 +214,8 @@ def apply_update(plan_path: Path) -> dict:
         target_path(root, name)
         if digest(payload / name) != checksum:
             raise ValueError("准备后的文件被修改，拒绝更新")
+    # 下载与退出交接之间可能刚装了本机修复，落盘前按当前目录再核对一次。
+    _check_live_upgrade(root, old, payload, value)
     backup = plan_path.parent / "backup"
     written = []
     partials = []

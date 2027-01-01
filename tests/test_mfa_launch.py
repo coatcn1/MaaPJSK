@@ -41,11 +41,14 @@ assert 'mysekai' in loaded
 
     def probe_launch_environment(self, easing=None, hidden_chain=None, trace_contacts=None, *, title_gray=None,
                                  gold_pair=None, single_follower=None, blue_context=None, standalone_flick=None,
-                                 shared_cover=None, tap_fit=None, portable=False):
+                                 shared_cover=None, tap_fit=None, flick_chord=None, horizon=None, wait_recovery=None,
+                                 portable=False, direct_agent=False, visual_clock=False, visual_env=None):
         probe = """import json
 from types import SimpleNamespace
-from project_sekai import sus_chart, chart_player
+from project_sekai import sus_chart, chart_player, calibration, native_engine
 from project_sekai.song_identity import SongMatcher
+assert calibration.START_ANCHOR_VERSION == chart_player.START_ANCHOR_VERSION
+assert calibration.TOUCH_PLAN_VERSION == chart_player.TOUCH_PLAN_VERSION
 chart = sus_chart.parse_sus('#REQUEST "ticks_per_beat 480"\\n#00002:4\\n#BPM01:120\\n#00008:01\\n#00017:12\\n#00057:22\\n#00157:0015')
 matcher = SongMatcher(SimpleNamespace(songs={}), None)
 print(json.dumps({'easing': sus_chart.SUS_EASING_DIRECTION_GUARD,
@@ -106,11 +109,28 @@ if (PJSK_PORTABLE) {
                             ("MAAPJSK_GOLD_TAP_BLUE_CONTEXT_GUARD", blue_context),
                             ("MAAPJSK_SHARED_COVER_OPENING_IDENTITY", shared_cover),
                             ("MAAPJSK_STANDALONE_FLICK_GUARD", standalone_flick),
-                            ("MAAPJSK_TAP_FIT_OUTLIER_GUARD", tap_fit)):
+                            ("MAAPJSK_TAP_FIT_OUTLIER_GUARD", tap_fit),
+                            ("MAAPJSK_FLICK_CHORD_FIT_GUARD", flick_chord),
+                            ("MAAPJSK_ANCHOR_HORIZON_GUARD", horizon),
+                            ("MAAPJSK_NATIVE_WAIT_RECOVERY", wait_recovery),
+                            ("MAAPJSK_NATIVE_VISUAL_CLOCK", visual_env)):
             if value is not None:
                 env[name] = value
-        result = subprocess.run(["powershell", "-NoProfile", "-Command", script], cwd=ROOT,
-                                env=env, capture_output=True, encoding="utf-8", timeout=20)
+        if direct_agent:
+            # 模拟直接启动 EXE 时的干净环境。执行真实注册路径，不启动服务或连接设备。
+            entry = """import runpy, sys
+from pathlib import Path
+server = Path(sys.argv[1])
+sys.path.insert(0, str(server.parent))
+runpy.run_path(str(server), run_name="agent_probe")
+"""
+            with tempfile.TemporaryDirectory() as cwd:
+                result = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", entry + probe,
+                                         str(ROOT / "agent/server.py")], cwd=cwd,
+                                        env=env, capture_output=True, encoding="utf-8", timeout=20)
+        else:
+            result = subprocess.run(["powershell", "-NoProfile", "-Command", script], cwd=ROOT,
+                                    env=env, capture_output=True, encoding="utf-8", timeout=20)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout.splitlines()[-1])
 
@@ -151,14 +171,41 @@ if (PJSK_PORTABLE) {
         self.assertEqual(pair_off["start_anchor_version"], 37)
         self.assertEqual((grayscale_off["version"], pair_off["version"]), (178, 178))
 
+    def test_direct_agent_matches_verified_plan_before_task_imports(self):
+        self.assertEqual(self.probe_launch_environment(direct_agent=True),
+                         self.probe_launch_environment(wait_recovery="0", visual_env="0"))
+        self.assertEqual(self.probe_launch_environment(direct_agent=True, wait_recovery="1", visual_env="1"),
+                         self.probe_launch_environment())
+
+    def test_invalid_defaults_stop_both_entries_before_registration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "agent").mkdir()
+            (root / "scripts").mkdir()
+            server = root / "agent/server.py"
+            launcher = root / "scripts/live-launch-defaults.ps1"
+            shutil.copyfile(ROOT / "agent/server.py", server)
+            shutil.copyfile(ROOT / "scripts/live-launch-defaults.ps1", launcher)
+            for content in ("", "MAAPJSK_STANDALONE_FLICK_GUARD\nPATH\n"):
+                (root / "scripts/live-launch-defaults.txt").write_text(content, encoding="utf-8")
+                commands = ([sys.executable, "-B", "-X", "utf8", str(server)],
+                            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher)])
+                for command in commands:
+                    with self.subTest(content=content, command=command[0]):
+                        result = subprocess.run(command, cwd=root, capture_output=True, timeout=20)
+                        self.assertNotEqual(result.returncode, 0)
+                        if command[0] == sys.executable:
+                            self.assertIn("演出默认项清单无效", result.stderr.decode("utf-8"))
+
     def test_portable_launcher_matches_development_defaults_and_rollbacks(self):
         self.assertEqual(self.probe_launch_environment(portable=True), self.probe_launch_environment())
         for override in ("easing", "hidden_chain", "trace_contacts", "standalone_flick", "gold_pair",
                          "single_follower", "blue_context", "title_gray", "shared_cover", "tap_fit"):
             with self.subTest(override=override):
                 flags = {override: "0"}
-                self.assertEqual(self.probe_launch_environment(portable=True, **flags),
-                                 self.probe_launch_environment(**flags))
+                expected = self.probe_launch_environment(wait_recovery="0", visual_env="0", **flags)
+                self.assertEqual(self.probe_launch_environment(portable=True, **flags), expected)
+                self.assertEqual(self.probe_launch_environment(direct_agent=True, **flags), expected)
 
     def check_guard(self, stage_only, processes, *, guard=None):
         script = r"""[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding
