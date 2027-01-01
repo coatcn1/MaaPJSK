@@ -215,11 +215,12 @@ class CalibrationRunner:
                                             engine="native", latency_offsets=latency, _bonus_snapshot=bonus_snapshot)
                 report = reports[-1]
                 session.setdefault("original_bonus_consumption", report.get("bonus", {}).get("original_consumption"))
-                if index == 2 and report["preparation_identity"]["song_id"] != session["rounds"][0]["song_id"]:
+                song_id = (report.get("final_identity") or report["preparation_identity"])["song_id"]
+                if index == 2 and song_id != session["rounds"][0]["song_id"]:
                     raise RuntimeError("排练与正式验证歌曲不同，不能接受校准配置")
                 latency = report["playback"].get("latency_offsets", {})
                 session["rounds"].append({"stage": stage, "offset_ms": offset, "report": report["report_path"],
-                                          "song_id": report["preparation_identity"]["song_id"], "judgements": report["judgements"]})
+                                          "song_id": song_id, "judgements": report["judgements"]})
                 self.workflow.log(f"Native 校准：已完成 {index} / 总数 2；{stage}")
                 if index == 1:
                     offset = adjusted_offset(offset, report["judgements"])

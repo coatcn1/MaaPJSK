@@ -29,7 +29,7 @@ from .game_timing import GameTimingTemplates
 from .navigator import Navigator, read_available_bonus, recovery_bottles, request_live_entry
 from .ocr import LineOcr, Reading
 from .performance_trace import PerformanceTrace
-from .song_identity import SongMatcher, normalize_title, write_image
+from .song_identity import SongMatcher, UnconfirmedSong, normalize_title, write_image
 from .sus_chart import parse_sus
 from .title_screen import TitleScreenDetected, title_screen_visible
 
@@ -89,7 +89,7 @@ def is_light_mode(reading: Reading) -> bool:
 def append_result_index(root: Path, directory: Path, report: dict):
     if not enabled() or "judgements" not in report:
         return
-    identity = report.get("preparation_identity", {})
+    identity = report.get("final_identity") or report.get("preparation_identity", {})
     values = report["judgements"]
     row = {"run": directory.name, "started_at": report["started_at"], "song_id": identity.get("song_id"),
            "title": identity.get("title"), "difficulty": report["requested_difficulty"],
@@ -389,9 +389,10 @@ class SoloLive:
         title = self.repository.songs[song_id]['title']
         self.select_all_search_category()
         self.submit_song_search(title)
-        selected = None
+        confirmed = 0
+        deadline = time.monotonic() + 4.
         # 完整曲名查询通常自动选中唯一结果；只接受真实选中身份，不猜第一张卡的位置。
-        for index in range(2):
+        while time.monotonic() < deadline:
             frame = self.checked_search_page()
             readings = self.search_query_readings(frame)
             confirm = self.ocr.read(frame, (1180, 644, 1254, 693))
@@ -405,16 +406,23 @@ class SoloLive:
                     'native_open': native_open, 'query_x_visible': committed, 'target_confirmed': False}
             if not committed:
                 raise RuntimeError("提交后的指定歌曲查询词或提交状态未确认")
-            identity = self.matcher.match(frame, difficulty, 'song_select')
+            identity = self.match_before_opening(frame, difficulty, "song_select", "search")
+            if identity is None:
+                confirmed = 0
+                self.pause(.2)
+                continue
             if isinstance(report, dict):
                 report['search_result_query_verification']['actual_song_id'] = identity.song_id
             if identity.song_id != song_id:
                 raise RuntimeError("搜索结果未选中指定歌曲，拒绝演出其他歌曲")
+            confirmed += 1
             if isinstance(report, dict):
-                report['search_result_query_verification'].update(target_confirmed=True, target_confirmation_frames=index + 1)
-            selected = identity
+                report['search_result_query_verification'].update(target_confirmed=confirmed == 2,
+                                                                  target_confirmation_frames=confirmed)
+            if confirmed == 2:
+                return identity
             self.pause(.2)
-        return selected
+        raise RuntimeError("搜索结果未连续两帧确认指定歌曲，不重复提交搜索")
 
     @staticmethod
     def selected_card_padlock(frame) -> bool:
@@ -466,10 +474,26 @@ class SoloLive:
     def wait_preparation(self):
         return self.navigator.wait("prepare")
 
+    def match_before_opening(self, frame, difficulty, phase, stage):
+        # 标题会滚出画面，后一次空读不能抹掉已确认的身份。只有无唯一曲名可以延后。
+        report = getattr(self, "last_report", None)
+        try:
+            identity = self.matcher.match(frame, difficulty, phase)
+        except ValueError as error:
+            if report is not None:
+                self.record_identity_check(report, stage, error=str(error))
+            if not isinstance(error, UnconfirmedSong):
+                raise
+            return None
+        if report is not None:
+            self.record_identity_check(report, stage)
+        return identity
+
     def select(self, difficulty: str, song_mode: str, *, song_name: str | None = None):
         expected_song_id = self.resolve_specified_song(song_name, difficulty) if song_mode == 'specified' else None
         frame = self.open_song_select()
-        selected = self.matcher.match(frame, difficulty, "song_select") if song_mode == "current" else None
+        selected = (self.match_before_opening(frame, difficulty, "song_select", "selection")
+                    if song_mode == "current" else None)
         if song_mode == 'specified':
             # 先确认目标歌曲，再切换该歌曲的难度组；上一首没有APPEND不能阻止有APPEND的指定目标。
             selected = self.search_specified_song(expected_song_id, difficulty)
@@ -495,8 +519,9 @@ class SoloLive:
         self.pause(.4)
         if expected_song_id is not None:
             frame = self.checked_search_page()
-            actual = self.matcher.match(frame, difficulty, 'song_select')
-            if actual.song_id != expected_song_id:
+            # 搜索结果已经两帧确认目标，这一帧仍核对明确的变化和决定按钮。
+            actual = self.match_before_opening(frame, difficulty, "song_select", "after_difficulty")
+            if actual is not None and actual.song_id != expected_song_id:
                 raise RuntimeError("指定歌曲在切换难度后发生变化")
             state = self.specified_decide_state(frame)
             if state == 'locked':
@@ -505,12 +530,13 @@ class SoloLive:
                 raise RuntimeError("指定歌曲的决定按钮未确认可用，拒绝点击")
         self.navigator.tap(1007, 590, "选曲确认")
         frame = self.wait_preparation()
-        prepared = self.matcher.match(frame, difficulty, "prepare")
-        if selected is not None and selected.song_id != prepared.song_id:
-            raise RuntimeError("切换难度后当前歌曲发生变化，拒绝演出其他歌曲")
-        if expected_song_id is not None and prepared.song_id != expected_song_id:
-            raise RuntimeError("指定歌曲与准备页实际歌曲不符，拒绝演出")
-        return prepared, frame
+        prepared = self.match_before_opening(frame, difficulty, "prepare", "preparation")
+        if prepared is not None:
+            if selected is not None and selected.song_id != prepared.song_id:
+                raise RuntimeError("切换难度后当前歌曲发生变化，拒绝演出其他歌曲")
+            if expected_song_id is not None and prepared.song_id != expected_song_id:
+                raise RuntimeError("指定歌曲与准备页实际歌曲不符，拒绝演出")
+        return prepared or selected, frame
 
     def prepare_bonus(self, consumption: str | int, report: dict, directory: Path, *, setup_playback=True, return_page="prepare", save_bonus_image=True):
         if setup_playback:
@@ -1986,31 +2012,53 @@ class SoloLive:
             try:
                 identity, frame = self.select(difficulty, song_mode,
                                               **({"song_name": song_name} if song_mode == "specified" else {}))
-                report["preparation_identity"] = identity.to_dict()
-                self.record_identity_check(report, "preparation")
+                if identity is not None:
+                    key = "selection_identity" if getattr(identity, "phase", None) == "song_select" else "preparation_identity"
+                    report[key] = identity.to_dict()
                 write_image(directory / "prepare.png", frame)
-                entry = self.repository.songs[identity.song_id]["charts"][difficulty]
-                report["chart"] = {key: entry[key] for key in ("music_id", "difficulty", "sha256", "path", "total_note_count")}
-                chart = parse_sus(self.repository.load_chart(identity.song_id, difficulty))
-                events = compile_touches(chart)
-                self.set_performance_trace_plan(events)
-                report["chart"]["duration"] = chart.duration
-                report["chart"]["planned_actions"] = len(events)
+                chart, events = None, None
+                native_start_target = [] if engine == "native" and report["native_startup_guard"] else None
+
+                def prepare_chart(actual):
+                    nonlocal chart, events
+                    if chart is not None:
+                        return chart
+                    entry = self.repository.songs[actual.song_id]["charts"][difficulty]
+                    chart = parse_sus(self.repository.load_chart(actual.song_id, difficulty))
+                    events = compile_touches(chart)
+                    self.set_performance_trace_plan(events)
+                    report["chart"] = {key: entry[key] for key in ("music_id", "difficulty", "sha256", "path", "total_note_count")}
+                    report["chart"].update(duration=chart.duration, planned_actions=len(events))
+                    if native_start_target is not None and events:
+                        native_start_target.extend((events[0].time, offset_ms))
+                    if native_player is not None:
+                        native_player.bind_plan(events, **self.tap_feedback_options(report, chart, tap_feedback_initial_step_ms))
+                    return chart
+
+                if identity is not None:
+                    prepare_chart(identity)
                 self.prepare_round(report, directory, bonus_snapshot, bonus_consumption, recovery_mode, recovery_count)
                 if engine == "native":
                     from .native_player import NativePlayer, NativeStartupRejected
+                    # 无曲名时只建立无触点连接，等开场绑定实际计划，沿用当前对象的释放责任。
+                    feedback = self.tap_feedback_options(report, chart, tap_feedback_initial_step_ms) if chart is not None else {}
                     native_player = NativePlayer(self.device.controller, events, directory, self.stop_requested,
                                                  latency_offsets=latency_offsets,
                                                  idle_observer=lambda: self.observe_native_play_state(directory),
-                                                 **self.tap_feedback_options(report, chart, tap_feedback_initial_step_ms),
+                                                 **feedback,
                                                  **self.native_observation_options(directory, observer=self.observe_native_play_state))
                     # 开场死亡也须清理同一个已准备对象，并保留零派发的释放证明。
                     report["playback"] = native_player.report
                     native_player.prepare()
-                self.log("点击开始后持续等待加载与开场封面；确认歌曲、标题和难度后同步首音")
+                if identity is None:
+                    self.log("准备页曲名未确认，将从开场封面或标题确认歌曲和难度，再校验谱面、同步首音")
+                else:
+                    self.log("准备开演，开场将再次核对歌曲和难度，再同步首音")
                 try:
-                    startup_options = ({"native_start_target": (events[0].time, offset_ms), "native_start_fastpath": True}
-                                       if native_player is not None and getattr(self, "native_startup_guard", False) and events else {})
+                    startup_options = ({"native_start_target": native_start_target, "native_start_fastpath": True}
+                                       if native_start_target is not None and (events or identity is None) else {})
+                    if identity is None:
+                        startup_options["on_final_identity"] = prepare_chart
                     epoch = self.start(chart, identity, report, directory, **startup_options)
                 except Exception:
                     startup_failed = True

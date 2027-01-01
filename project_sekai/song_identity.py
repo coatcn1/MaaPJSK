@@ -50,6 +50,17 @@ def thumbnail(image: np.ndarray) -> np.ndarray:
     return (gray / max(float(np.linalg.norm(gray)), 1e-6)).ravel()
 
 
+def inner_thumbnails(features: np.ndarray) -> np.ndarray:
+    # 部分封面共用上下黑边。去掉两端各 1/8 后重新归一化，避免黑边主导相关性。
+    middle = features.reshape(-1, 48, 48)[:, 6:-6, :].reshape(-1, 36 * 48)
+    centered = middle - middle.mean(axis=1, keepdims=True)
+    return centered / np.maximum(np.linalg.norm(centered, axis=1, keepdims=True), 1e-6)
+
+
+class UnconfirmedSong(ValueError):
+    """当前帧没有唯一歌曲。明确冲突、难度错误和缺谱不属于此类。"""
+
+
 COOPERATIVE_DIFFICULTIES = {
     "easy": ((872, 486), (65, 90)), "normal": ((952, 492), (90, 115)),
     "hard": ((1031, 496), (18, 38)), "expert": ((1109, 503), (155, 179)),
@@ -307,7 +318,8 @@ class SongMatcher:
                  read_actual_difficulty: Callable[[], str | None] | None = None,
                  read_group_title: Callable[[], Reading] | None = None) -> tuple[int, float, float, float]:
         cover = {"status": "unavailable", "song_id": None}
-        scores = self.features @ thumbnail(jacket) if len(self.ids) else np.empty(0)
+        observed_thumbnail = thumbnail(jacket)
+        scores = self.features @ observed_thumbnail if len(self.ids) else np.empty(0)
         ranked = np.argsort(scores)[::-1]
         if len(ranked):
             best = float(scores[ranked[0]])
@@ -322,6 +334,15 @@ class SongMatcher:
                 cover["feature_checks"] = checks
                 if len(verified) == 1:
                     cover.update(status="matched", song_id=verified[0], method="features")
+                elif not verified and best >= .98 and best > second:
+                    # 只复核整图高度相似的第一名。主体仍须在全库独立胜出，不能借此挑选同图条目。
+                    inner = inner_thumbnails(self.features) @ inner_thumbnails(observed_thumbnail)[0]
+                    winner = int(ranked[0])
+                    score = float(inner[winner])
+                    runner_up = float(np.max(np.delete(inner, winner)))
+                    cover.update(inner_score=score, inner_runner_up_score=runner_up)
+                    if score >= .85 and score - runner_up >= .06:
+                        cover.update(status="matched", song_id=self.ids[winner], method="inner_thumbnail")
         title_evidence = self._match_title(title)
         self.last_evidence = {"phase": phase, "cover": cover, "title": title_evidence}
         cover_id = cover["song_id"]
@@ -361,8 +382,9 @@ class SongMatcher:
                     raise ValueError("标题与同名封面候选身份冲突")
                 song_id = shared_id
         if song_id is None:
-            raise ValueError(f"歌曲封面与标题均未确认：封面={cover.get('score', 0):.3f}，"
-                             f"标题={title.text!r}，相似度={title_evidence['score']:.3f}，置信度={title.confidence:.3f}")
+            raise UnconfirmedSong(f"歌曲封面与标题均未确认：封面={cover.get('score', 0):.3f}，"
+                                  f"次选={cover.get('runner_up_score', 0):.3f}，标题={title.text!r}，"
+                                  f"相似度={title_evidence['score']:.3f}，置信度={title.confidence:.3f}")
         self.last_evidence["resolved_song_id"] = song_id
         self.last_evidence["identified_by"] = ("cover_and_title" if cover_id is not None and title_id is not None
                                                else "cover" if cover_id is not None else
@@ -411,6 +433,15 @@ class SongMatcher:
         text = cv2.cvtColor(255 - mask[y:y + height, x:x + width], cv2.COLOR_GRAY2BGR)
         text = cv2.copyMakeBorder(text, 5, 5, 6, 6, cv2.BORDER_CONSTANT, value=(255, 255, 255))
         return self.ocr.read(text, (0, 0, text.shape[1], text.shape[0]))
+
+    def _confirm_difficulty(self, badge, difficulty, requested):
+        confirmed = badge.confidence >= .7 and normalize_title(badge.text) == difficulty
+        self.last_evidence["difficulty"] = {"requested": requested, "text": badge.text,
+                                            "confidence": badge.confidence, "confirmed": confirmed}
+        if requested is None:
+            self.last_evidence["difficulty"].update(source="opening_badge", actual=difficulty)
+        if not confirmed:
+            raise ValueError(f"实际难度不一致：请求={difficulty}，实读={badge.text!r}，置信度={badge.confidence:.3f}")
 
     def match(self, frame: np.ndarray, difficulty: str | None, phase: str) -> Identity:
         requested = difficulty
@@ -496,7 +527,13 @@ class SongMatcher:
                 actual_badge.append(badge)
                 return difficulty if badge.confidence >= .7 and normalize_title(badge.text) == difficulty else None
             title_options["read_actual_difficulty"] = actual_difficulty
-        song_id, best, second, similarity = self.identify(jacket, title, phase, **title_options)
+        try:
+            song_id, best, second, similarity = self.identify(jacket, title, phase, **title_options)
+        except UnconfirmedSong:
+            # 只有歌曲身份可留待开场。即使曲名滚出了画面，准备页的难度条仍须独立核对。
+            if phase == "prepare":
+                self._confirm_difficulty(self.ocr.read(frame, difficulty_box), difficulty, requested)
+            raise
         title = self.last_evidence["title"]
         song = self.repository.songs[song_id]
         chart = song["charts"].get(difficulty, {})
@@ -507,13 +544,7 @@ class SongMatcher:
         elif phase not in {"song_select", "cooperative_select", "cooperative_prepare"}:
             badge = actual_badge[0] if actual_badge else (self.read_opening_text(frame, difficulty_box, badge=True) if phase in {"final", "cooperative_final"}
                      else self.ocr.read(frame, difficulty_box))
-            confirmed = badge.confidence >= .7 and normalize_title(badge.text) == difficulty
-            self.last_evidence["difficulty"] = {"requested": requested, "text": badge.text,
-                                                "confidence": badge.confidence, "confirmed": confirmed}
-            if requested is None:
-                self.last_evidence["difficulty"].update(source="opening_badge", actual=difficulty)
-            if not confirmed:
-                raise ValueError(f"实际难度不一致：请求={difficulty}，实读={badge.text!r}，置信度={badge.confidence:.3f}")
+            self._confirm_difficulty(badge, difficulty, requested)
         if difficulty not in song["charts"] and phase not in {"cooperative_prepare", "cooperative_final", "one_shot_final"}:
             raise ValueError(f"本地缺少歌曲 {song_id} 的 {difficulty} 谱面")
         if phase == "cooperative_prepare":

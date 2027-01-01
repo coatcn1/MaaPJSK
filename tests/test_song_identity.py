@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from project_sekai.ocr import Reading
-from project_sekai.song_identity import SongMatcher, write_image
+from project_sekai.song_identity import SongMatcher, thumbnail, write_image
 
 
 class SongIdentityTests(unittest.TestCase):
@@ -38,6 +38,33 @@ class SongIdentityTests(unittest.TestCase):
         matcher = self.matcher((.95, .45))
         self.assertEqual(self.identify(matcher, Reading("透明", .45))[0], 520)
         self.assertEqual(matcher.last_evidence["identified_by"], "cover")
+
+    def test_common_black_bands_require_the_same_unique_picture_across_the_library(self):
+        matcher = self.matcher((0, 0))
+        a = np.full((256, 256, 3), 255, np.uint8)
+        a[:32] = a[-32:] = 0
+        b = a.copy()
+        cv2.circle(a, (98, 128), 26, (133, 133, 133), -1)
+        cv2.circle(b, (156, 128), 26, (133, 133, 133), -1)
+        matcher.features = np.stack([thumbnail(a), thumbnail(b)])
+        self.assertGreater(float(matcher.features[0] @ matcher.features[1]), .94)
+        for phase in ("song_select", "prepare", "final", "cooperative_final", "one_shot_final"):
+            with self.subTest(phase=phase):
+                self.assertEqual(matcher.identify(a, Reading("天", .226), phase)[0], 520)
+                self.assertEqual(matcher.last_evidence["cover"]["method"], "inner_thumbnail")
+                self.assertEqual(matcher.identify(b, Reading("", 0), phase)[0], 90)
+        with self.assertRaisesRegex(ValueError, "冲突"):
+            matcher.identify(a, Reading("限りなく灰色へ", .99), "prepare")
+        matcher.features[1] = matcher.features[0]
+        with self.assertRaisesRegex(ValueError, "均未确认"):
+            matcher.identify(a, Reading("", 0.), "final")
+
+    def test_unconfirmed_preparation_title_still_checks_the_actual_difficulty(self):
+        matcher = self.matcher((.5, .49))
+        matcher.ocr.read.return_value = Reading("EXPERT", .99)
+        with patch("project_sekai.song_identity.thumbnail", return_value=np.array([1, 0])):
+            with self.assertRaisesRegex(ValueError, "实际难度不一致"):
+                matcher.match(np.zeros((720, 1280, 3), np.uint8), "master", "prepare")
 
     def test_conflicting_strong_cover_and_title_never_choose_either_song(self):
         matcher = self.matcher((.95, .45))

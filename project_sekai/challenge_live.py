@@ -273,14 +273,21 @@ class ChallengeLive(SoloLive):
         frame = self.wait_preparation()
         if self._auto_state(frame) or not is_light_mode(self.ocr.read(frame, (43, 647, 153, 685))):
             raise RuntimeError("挑战演出开演前 AUTO 或背景状态发生变化")
-        actual = self.matcher.match(frame, identity.difficulty, "prepare")
-        if actual.song_id != identity.song_id:
+        difficulty = identity.difficulty if identity is not None else self.last_report["requested_difficulty"]
+        actual = self.match_before_opening(frame, difficulty, "prepare", "ready")
+        if actual is not None and identity is not None and actual.song_id != identity.song_id:
             raise RuntimeError("挑战演出开演前歌曲发生变化")
+        return actual
 
     def start(self, chart, identity, report, directory, **kwargs):
         def ready():
-            self.confirm_ready(identity)
+            actual = self.confirm_ready(identity)
+            if identity is None and actual is not None:
+                # 此时才确认的歌曲也在开演前校验本地谱面，后续最终封面仍须与其一致。
+                report["ready_identity"] = actual.to_dict()
+                kwargs["on_final_identity"](actual)
             self.navigator.tap(1013, 563, "开始挑战演出")
+            return actual
 
         return super().start(chart, identity, report, directory, ready_action=ready, **kwargs)
 

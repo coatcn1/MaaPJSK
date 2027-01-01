@@ -227,7 +227,8 @@ class ProjectSekaiSoloLive(CustomAction):
                 count = settings.get("count", 0) if settings else 0
                 try:
                     report = getattr(workflow, "last_report", {}) if workflow else {}
-                    identity = report.get("preparation_identity", {})
+                    identity = (report.get("final_identity") or report.get("ready_identity")
+                                or report.get("preparation_identity") or report.get("selection_identity", {}))
                     title = identity.get("title")
                     difficulty = report.get("requested_difficulty", settings.get("difficulty") if settings else None)
                     details = []
