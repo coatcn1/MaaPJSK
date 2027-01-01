@@ -1,6 +1,6 @@
 # 开发与贡献
 
-开始修改前阅读 [AGENTS.md](AGENTS.md)、[CHANGELOG.md](CHANGELOG.md) 和受影响模块的说明，核对当前分支、远端与工作树，保留已有改动。使用方法见[使用指南](docs/usage.md)。
+修改前阅读 [AGENTS.md](AGENTS.md) 和相关模块说明，检查工作树并保留已有改动。需要追溯行为时查[更新记录](CHANGELOG.md)。使用方法见[使用指南](docs/usage.md)。
 
 ## 运行环境
 
@@ -32,6 +32,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-chart-settings
 
 设置页和通知样式从固定 MFA 标签导出到本项目 `.local/` 后应用覆盖，不修改相邻 MaaBanGDream 或其定制 MFA。构建器保留第三方许可证并检查原始库的兼容性哈希；升级固定 MFA 版本须重新确认，不能直接覆盖官方 DLL。
 
+minitouch 和 MaaBanGDream 复用组件的来源及许可证分别见 [minitouch](project_sekai/native/vendor/minitouch/) 和 [MaaBanGDream](third_party/maabangdream/)。修改或升级时保留来源与校验依据。
+
 可选紧凑通知样式的构建方式：
 
 ```powershell
@@ -60,7 +62,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<项目完整路径>\script
 
 脚本定位自己的仓库，部署到 `.local/mfa-generic/` 后打开 MFA，不自动开始任务。默认读取工作区上级 `.tools/MFAAvalonia` 与固定 Python 环境；其他机器可用 `-RuntimeSource` 和 `-Python` 指定位置。普通使用无需额外参数或专用候选启动器；开发版谱面修复的生效状态与回退方式见 [Native 与校准](docs/native-calibration.md)。
 
-源码和已运行的 Agent 是不同状态。修改后先停止任务并关闭本项目 MFA，再运行原命令；已有窗口不会被重部署。部署保留用户演奏设置、任务次数、消耗、Profile 和曲库，本地曲库共用仓库中的 `resource/charts/`。
+部署新代码前先确认本项目没有正在进行的演出，正常关闭目标 MFA 并核实退出，再用原命令部署。已运行的 Agent 不会热重载。部署保留演奏设置、任务次数、消耗、Profile 和曲库，本地曲库共用仓库中的 `resource/charts/`。
 
 仅部署时使用 `-StageOnly`，不会打开窗口；本项目 MFA 必须先关闭，其他项目的 MFA 可以继续运行。与其他 MFA 并行启动前先构建设置页。启动脚本核对带设备保护的 Core 哈希，连接时再检查其他 MFA 所选设备。`-VerifyAdbEndpoint` 仅供诊断保存的连接端点，正常启动不需要；不修改 PATH、PowerShell Profile 或创建额外命令入口。
 
@@ -68,7 +70,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<项目完整路径>\script
 
 ## 验证
 
-Python 逻辑先跑受影响测试。涉及任务入口、恢复、持久化、Native 或核心生命周期时执行完整回归；Native 改动先构建，MFA 页面另跑离屏检查。
+按改动范围选用验证命令，优先覆盖用户实际路径，不把当前测试数量设为门槛。
+
+- 纯文档检查本地链接、标题结构、代码围栏和差异。
+- Python 逻辑先跑受影响的测试。涉及任务入口、恢复、持久化、Native 或核心生命周期时跑完整 Python 回归。恢复场景按[受影响的流程](docs/task-recovery.md#回归范围)选择。
+- Native 改动先构建，再运行 Native 测试。涉及 MFA 页面另跑离屏检查。
 
 ```powershell
 & $pjskPython -X utf8 -B -m unittest discover -s tests -v
@@ -93,15 +99,12 @@ with tempfile.TemporaryDirectory(dir=".local") as work:
 
 修改家园地图或巡路后，在仓库根目录运行 `& $pjskPython -X utf8 scripts/check_mysekai_routes.py`。默认按各区实测的镜头朝向估算地标可见范围。追加 `--yaw 0` 可统一朝向，`--json` 会输出路径和未覆盖点。该估算可用于比较路线，实际定位、碰撞和采集仍需实机验证。
 
-纯文档修改检查本地链接、标题结构、代码围栏与差异。不要把当前测试数量作为永久门槛。
-
-自动测试、离线回放、部署哈希、连接检查与真实演出验收分别报告。设备测试沿用 [AGENTS.md](AGENTS.md) 的授权、进程互斥、资源消耗、防息屏和触点释放要求；用户要求停止后不自行恢复。独立 CLI `scripts/test_solo_live.py` 与 MFA 互斥，不作为普通启动替代。
+交付时只报告相关验证结果和缺口，区分离线验证、部署、连接和实机验收。设备测试遵守[设备与授权](AGENTS.md#设备与授权)要求，用户叫停后不自行恢复。独立 CLI `scripts/test_solo_live.py` 与 MFA 互斥，不替代普通启动。
 
 `main.py` 仅保留为旧版页面诊断入口。其 `inspect` 与 `auto-live --dry-run` 使用独立 ADB，不连接 MFA 控制器；即使只读操作也须遵守设备操作的授权与委派要求。
 
 ## 文档、提交与发行
 
-- README 保持功能概览和使用入口；详细使用写 `docs/`，开发命令写本文件，长期 Agent 约束写 `AGENTS.md`，修改记录写 `CHANGELOG.md`。
-- 沿用独立 `codex/<主题>` 分支，小而完整地提交；提交前检查差异、未跟踪文件及敏感信息。
-- 不提交本机路径、设备信息、配置、Profile、日志、截图、缓存、下载谱面或编译产物。
-- 提交、推送、合并和发行分别遵循用户授权及仓库门禁；Windows 打包和更新见[发行说明](docs/release-package.md)。
+- 文档分工、分支与授权见[项目约定](AGENTS.md#文档git-与发行)。行为或功能变更按日期写入 [CHANGELOG.md](CHANGELOG.md)。
+- 提交前核对分支、工作树、暂存差异、未跟踪文件及敏感信息。按单一目的提交，推送或合并前核对远端、目标分支和验证结果。
+- Windows 打包和更新见[发行说明](docs/release-package.md)。
