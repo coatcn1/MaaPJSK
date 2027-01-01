@@ -75,9 +75,21 @@ class AdRewardPages:
         score = cv2.matchTemplate(crop, template, cv2.TM_CCOEFF_NORMED)[0, 0]
         return bool(np.isfinite(score) and score >= self.threshold)
 
-    def text_is(self, frame, box, expected):
+    def text_is(self, frame, box, expected, *, minimum=.8):
         reading = self.ocr.read(frame, box)
-        return reading.confidence >= .8 and re.sub(r"\s+", "", reading.text) == expected
+        return reading.confidence >= minimum and re.sub(r"\s+", "", reading.text) == expected
+
+    def incomplete_notice(self, frame, bounds):
+        # 与返回标题提示共用标准单按钮框，但首行横跨整个弹窗，第二行只有「した。」。
+        if (abs(bounds[0] - 248) > 5 or abs(bounds[1] - 472) > 5
+                or not all(name in self.navigator.templates
+                           and self.navigator.match(frame, name)[0] < self.navigator.threshold
+                           for name in ("life_hud", "playing"))):
+            return False
+        return (self.text_is(frame, (294, 306, 986, 337),
+                             "CM視聴を完了できなかったため、報酬を受け取ることができませんで", minimum=.9)
+                and self.text_is(frame, (600, 335, 680, 365), "した。", minimum=.9)
+                and date_update_ok(frame, self.ocr) and not title_screen_visible(frame, self.navigator))
 
     def bonus_received(self, frame):
         # 体力到账只显示一行窄横幅。上下边缘、暗色遮罩和原 CM 按钮都要存在，不接管回复询问或道具确认。
@@ -161,9 +173,12 @@ class AdRewardPages:
                     return {"state": "reward_notice"}
                 return {"state": "unknown"}
         # 仅在游戏主窗口内复用登录弹窗校验。观看确认、播放器控件和普通 OK 不走此分支。
-        if (navigator is not None and dialog_bounds(frame) and new_data_notice(frame, navigator, self.ocr)
-                and date_update_ok(frame, self.ocr) and not title_screen_visible(frame, navigator)):
-            return {"state": "new_data"}
+        if navigator is not None and (bounds := dialog_bounds(frame)):
+            if new_data_notice(frame, navigator, self.ocr):
+                if date_update_ok(frame, self.ocr) and not title_screen_visible(frame, navigator):
+                    return {"state": "new_data"}
+            elif self.incomplete_notice(frame, bounds):
+                return {"state": "watch_incomplete"}
         hud_absent = (navigator is not None and not any(
             name in navigator.templates and navigator.match(frame, name)[0] >= navigator.threshold
             for name in ('life_hud', 'playing')))
@@ -315,13 +330,13 @@ class AdRewards:
         raise TimeoutError("广告导航未确认主页地图")
 
     def navigate(self):
-        entry = {"home", "street", "street_cm", "rewards", "reward_notice"}
+        entry = {"home", "street", "street_cm", "rewards", "reward_notice", "watch_incomplete"}
         if self.game_login is not None and "game_update" not in self.report:
             entry.add("new_data")
         state, frame = self.wait_state(entry)
-        if state["state"] == "reward_notice":
-            # 重新启动时只收起游戏已有的到账提示，不给新任务增加观看或返回计数。
-            state = {"state": self.clear_reward_notice(self.report, self.clock() + 8.)}
+        if state["state"] in ("reward_notice", "watch_incomplete"):
+            # 重新启动时只收起游戏已有的提示，不给新任务增加观看、未获奖或返回计数。
+            state = {"state": self.clear_reward_notice(self.report, self.clock() + 8., state["state"])}
             frame = self.last_frame
         if state["state"] == "new_data":
             # 任务重开时可能仍停在上次的游戏提示，不继承上次的广告或计数。
@@ -470,17 +485,25 @@ class AdRewards:
         package, activity = focused_app(self.device.checked_shell("dumpsys window"))
         return package == GAME and activity in GAME_ACTIVITIES
 
-    def clear_reward_notice(self, record, deadline):
-        # 只有游戏主窗口可以收起已到账横幅。留在播放器、回执成功或只看到奖励都不算回到列表。
+    def clear_reward_notice(self, record, deadline, notice):
+        # 未完成提示的 OK 与到账横幅的空白处不能混用。回执丢失也不能再次点 OK。
+        incomplete = notice == "watch_incomplete"
+        key = "incomplete_notice_requests" if incomplete else "reward_notice_requests"
+        point = (640, 424) if incomplete else REWARD_NOTICE_POINT
+        limit = 1 if incomplete else 2
         previous = self.last_frame
         last_home = None
         deadline = min(deadline, self.clock() + 8.)
-        self.log("已回到游戏，正在复核 CM 列表上的奖励到账提示")
+        self.log("正在复核游戏的 CM 观看未完成提示" if incomplete else "已回到游戏，正在复核 CM 列表上的奖励到账提示")
         while self.clock() < deadline:
-            self.pause(.35)
+            self.pause(min(.35, deadline - self.clock()))
             if not self._game_window():
                 raise RuntimeError("收起奖励提示前游戏已离开前台")
+            if self.clock() >= deadline:
+                break
             state = self.observe_game_return(self._game_window)
+            if self.clock() >= deadline:
+                break
             if state in ("rewards", "new_data"):
                 return state
             if state in ("home", "street", "street_cm") and record.get("reward_notice_requests"):
@@ -489,27 +512,34 @@ class AdRewards:
                 previous, last_home = None, state
                 continue
             last_home = None
-            if state not in ("unknown", "reward_notice"):
+            if state not in ("unknown", notice):
                 raise RuntimeError("广告奖励提示已切换到其他页面，停止点击")
-            current = self.last_frame if state == "reward_notice" else None
-            if (previous is None or current is None or record.get("reward_notice_requests", 0) >= 2
+            current = self.last_frame if state == notice else None
+            if (previous is None or current is None or record.get(key, 0) >= limit
                     or not same_content(previous[288:438, 320:960], current[288:438, 320:960])):
                 previous = current
                 continue
             if not self._game_window() or self.clock() >= deadline:
                 break
             self.check_stop()
-            record["reward_notice_requests"] = record.get("reward_notice_requests", 0) + 1
+            record[key] = record.get(key, 0) + 1
+            if incomplete and record.get("start_requested"):
+                record["reward_denied"] = True
             try:
-                self.device.tap(*REWARD_NOTICE_POINT)
+                self.device.tap(*point)
             except InterruptedError:
                 raise
             except (OSError, RuntimeError) as error:
                 self.check_stop()
                 self.log(f"收起广告奖励提示的回执异常，重新确认游戏页面（{error}）")
             self.persist()
+            if incomplete:
+                which = f"第 {record['index']} 次" if record.get("start_requested") else "上次"
+                self.log(f"游戏提示{which} CM 观看未完成，未获得奖励。正在确认列表，不补发观看请求")
             previous = None
-            self.pause(1.)
+            self.pause(min(1., deadline - self.clock()))
+        if incomplete:
+            raise TimeoutError("CM 观看未完成，未确认提示已收起并返回列表，停止后续观看请求")
         raise TimeoutError("未确认广告奖励提示已收起，停止后续观看请求")
 
     def _login_after_update(self, attempt, deadline):
@@ -676,7 +706,9 @@ class AdRewards:
                 else:
                     self.report['finish_reason'] = 'start_request_limit'
                     self.report['completed'] = True
-                    self.log(f'本次已请求开始 {self.report["started_ads"]} 次，结束本次点击循环；领取数量未确认')
+                    denied = sum(bool(ad.get("reward_denied")) for ad in self.report["ads"])
+                    detail = f"其中 {denied} 次游戏明确提示未获得奖励，" if denied else ""
+                    self.log(f'本次已请求开始 {self.report["started_ads"]} 次，{detail}结束本次点击循环，领取数量未确认')
             self.check_stop()
             return self.report
         except Exception as error:

@@ -11,6 +11,7 @@ config/maa_option.json
 charts/private/
 resource/charts/
 resource/models/song_title_ocr/
+resource/ad-window.dex
 **/bin/
 **/obj/
 *.pyd
